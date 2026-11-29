@@ -75,9 +75,9 @@ pub fn parse_block(node: &KdlNode) -> Result<Option<AgentSpec>> {
     };
 
     for child in children.nodes() {
-        if child.name().value() != "agent" {
+        if !matches!(child.name().value(), "agent" | "before-destroy") {
             bail!(
-                "workon config: unknown node '{}' in the workon block (only 'agent' is supported)\n\n\
+                "workon config: unknown node '{}' in the workon block (only 'agent' and 'before-destroy' are supported)\n\n\
                  See: {DECLARING_AN_AGENT_URL}",
                 child.name().value(),
             );

@@ -13,6 +13,7 @@ use crate::deps;
 use crate::discover::{self, WsRef};
 use crate::layout::{self, Config, ResolvedLayout};
 use crate::not_ready;
+use crate::predestroy::Gate;
 use crate::provision::{self, Provisioner, Resource};
 use crate::save_prompt::{should_save, SaveMode};
 use crate::session;
@@ -138,15 +139,16 @@ pub fn run_workspace(
     vcs: &dyn Vcs,
 ) -> Result<bool> {
     let WorkspaceOptions { skip_copy_ignored, label, resume, config, cfg } = opts;
+    Gate::load()?; // fail early; each teardown reads the gate afresh (see `Gate::load`)
     let ws = provision(project_dir, project_name, skip_copy_ignored, label, config, vcs)?;
     // The stdin lock is released at the end of this statement; teardown's save prompt reads stdin too.
     let open = not_ready::ask_open_anyway(&ws.failed_steps, &mut std::io::stdin().lock(), &mut std::io::stderr());
     if !open {
-        teardown(&ws, None, SaveMode::NoSave, vcs)?;
+        teardown(&ws, None, SaveMode::NoSave, vcs, &Gate::load()?)?;
         return Ok(false);
     }
     let session_id = attach(&ws, cfg, resume)?;
-    teardown(&ws, session_id.as_deref(), SaveMode::Prompt, vcs)?;
+    teardown(&ws, session_id.as_deref(), SaveMode::Prompt, vcs, &Gate::load()?)?;
     Ok(true)
 }
 
@@ -353,7 +355,14 @@ fn session_layout(cfg: &Config, ws_dir: &Path, resume: Option<&str>) -> Result<(
 /// drop its test DB, and remove the directory. `session_id` is `Some` only for
 /// the ephemeral flow, and only when workon knows the agent's session id — it
 /// drives the resume hint.
-fn teardown(ws: &Workspace, session_id: Option<&str>, save: SaveMode, vcs: &dyn Vcs) -> Result<TeardownOutcome> {
+fn teardown(
+    ws: &Workspace,
+    session_id: Option<&str>,
+    save: SaveMode,
+    vcs: &dyn Vcs,
+    gate: &Gate,
+) -> Result<TeardownOutcome> {
+    gate.check(&ws.project_dir, &ws.ws_dir)?;
     eprintln!();
     eprintln!("Cleaning up workspace {}...", ws.ws_id);
     if let Some(sid) = session_id {
@@ -609,9 +618,10 @@ pub fn cmd_path(reference: Option<&str>) -> Result<()> {
 pub fn cmd_destroy(reference: Option<&str>, no_save: bool, json: bool) -> Result<()> {
     let ws = load_workspace(reference)?;
     discover::assert_under_worktrees(&ws.ws_dir)?;
+    let gate = Gate::load()?;
     let vcs = crate::vcs::detect(&ws.project_dir)?;
     let save = if no_save { SaveMode::NoSave } else { SaveMode::Save };
-    let outcome = teardown(&ws, None, save, &*vcs)?;
+    let outcome = teardown(&ws, None, save, &*vcs, &gate)?;
     if json {
         let obj = serde_json::json!({
             "ws_id": ws.ws_id,
@@ -1520,7 +1530,7 @@ mod tests {
             "# local test overrides\nREDIS_URL=redis://localhost:6379/1\nDATABASE_URL=postgresql://localhost/mock\nSTRIPE_KEY=sk_test_fake\nEXTRA_TEST_VAR=1\n"
         );
 
-        let outcome = teardown(&ws, None, SaveMode::Save, &crate::vcs::GitBackend).unwrap();
+        let outcome = teardown(&ws, None, SaveMode::Save, &crate::vcs::GitBackend, &Gate::Open).unwrap();
         assert!(
             outcome.saved.is_empty(),
             "merged .env.test.local must still be treated as generated: {:?}",
@@ -1585,7 +1595,7 @@ mod tests {
 
         // The dropdb itself no-ops without a server, but teardown must still
         // iterate the resources and report them.
-        let outcome = teardown(&ws, None, SaveMode::NoSave, &crate::vcs::GitBackend).unwrap();
+        let outcome = teardown(&ws, None, SaveMode::NoSave, &crate::vcs::GitBackend, &Gate::Open).unwrap();
         assert_eq!(outcome.dropped.len(), 1);
         assert!(outcome.dropped[0].starts_with("mock_"));
     }
@@ -1608,7 +1618,7 @@ mod tests {
         .unwrap();
         let ws_dir = ws.ws_dir.clone();
 
-        let outcome = teardown(&ws, None, SaveMode::NoSave, &crate::vcs::GitBackend).unwrap();
+        let outcome = teardown(&ws, None, SaveMode::NoSave, &crate::vcs::GitBackend, &Gate::Open).unwrap();
         assert!(outcome.saved.is_empty());
         assert!(outcome.dropped.is_empty());
         // forget_workspace removes the git worktree synchronously.
@@ -1638,7 +1648,7 @@ mod tests {
         git(&ws.ws_dir, &["add", "-A"]);
         git(&ws.ws_dir, &["commit", "-q", "-m", "wip"]);
 
-        let outcome = teardown(&ws, None, SaveMode::Save, &crate::vcs::GitBackend).unwrap();
+        let outcome = teardown(&ws, None, SaveMode::Save, &crate::vcs::GitBackend, &Gate::Open).unwrap();
 
         let branch = format!("workon/{}", ws.ws_id);
         assert!(outcome.saved.contains(&branch), "reported saved: {:?}", outcome.saved);
@@ -1667,7 +1677,7 @@ mod tests {
         git(&ws.ws_dir, &["add", "-A"]);
         git(&ws.ws_dir, &["commit", "-q", "-m", "wip"]);
 
-        let outcome = teardown(&ws, None, SaveMode::NoSave, &crate::vcs::GitBackend).unwrap();
+        let outcome = teardown(&ws, None, SaveMode::NoSave, &crate::vcs::GitBackend, &Gate::Open).unwrap();
 
         assert!(outcome.saved.is_empty());
         let branch = format!("workon/{}", ws.ws_id);
@@ -1704,7 +1714,7 @@ mod tests {
         let provs: Vec<Box<dyn Provisioner>> = vec![Box::new(EnvTestingProvisioner)];
         let ws = provision_in(&worktrees, &repo, "proj", true, None, None, &crate::vcs::GitBackend, &provs).unwrap();
 
-        let outcome = teardown(&ws, None, SaveMode::Save, &crate::vcs::GitBackend).unwrap();
+        let outcome = teardown(&ws, None, SaveMode::Save, &crate::vcs::GitBackend, &Gate::Open).unwrap();
         assert!(outcome.saved.is_empty(), "generated .env.testing must not be saved as user work: {:?}", outcome.saved);
     }
 

@@ -17,6 +17,7 @@ pub mod mise_configs;
 pub mod mise_env;
 pub mod mux;
 pub mod not_ready;
+pub mod predestroy;
 pub mod provision;
 pub mod rails_launch;
 pub mod registered;

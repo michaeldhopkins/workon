@@ -93,6 +93,9 @@ pub enum Command {
         config: Option<String>,
     },
     /// Tear down a workspace, saving rescued work unless --no-save
+    #[command(
+        after_help = "Runs the default config's before-destroy command first, if it names one. A non-zero exit refuses the removal and keeps the workspace."
+    )]
     Destroy {
         /// Workspace id, --name nickname, or path; omit for the cwd's workspace
         #[arg(add = ArgValueCandidates::new(workspace::ref_candidates))]

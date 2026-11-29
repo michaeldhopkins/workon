@@ -257,3 +257,29 @@ impl World {
         proj
     }
 }
+
+impl World {
+    /// Writes `body` as the config `name` and pins it in `trusted.toml`, the way its owner would.
+    pub fn trusted_config(&self, name: &str, body: &str) {
+        let workon_dir = self.home().join(".config/workon");
+        std::fs::create_dir_all(workon_dir.join("configs")).expect("a configs dir");
+        let path = workon_dir.join("configs").join(format!("{name}.kdl"));
+        std::fs::write(&path, body).expect("a config");
+        let pin = format!(
+            "[[trusted]]\npath = {:?}\nsha256 = \"{}\"\n",
+            path.display().to_string(),
+            workon::trust::sha256_hex(body.as_bytes())
+        );
+        let manifest = workon_dir.join("trusted.toml");
+        let mut text = std::fs::read_to_string(&manifest).unwrap_or_default();
+        text.push_str(&pin);
+        std::fs::write(manifest, text).expect("a trust manifest");
+    }
+
+    /// The shipped layout with `declaration` added to its `workon` block, as the trusted default config.
+    pub fn default_config_declaring(&self, declaration: &str) {
+        let shipped = include_str!("../../layouts/workon.kdl");
+        assert!(shipped.contains("workon {\n"), "the shipped layout opens a workon block");
+        self.trusted_config("default", &shipped.replacen("workon {\n", &format!("workon {{\n    {declaration}\n"), 1));
+    }
+}

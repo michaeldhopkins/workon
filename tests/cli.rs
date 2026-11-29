@@ -1650,3 +1650,171 @@ fn create_installs_the_rails_suffix_in_an_ignore_everything_home_repo() {
     assert!(out.status.success(), "{out:?}\n{}", String::from_utf8_lossy(&out.stderr));
     assert!(world.home().join(".local/share/workon/rails_db_suffix.rb").is_file());
 }
+
+/// The `before-destroy` hook, through every route that removes a workspace. `destroy` is here;
+/// `-w`'s two teardowns are in `tui/mod.rs`. The hook is a stub on PATH (`gate`) that records
+/// how it was called.
+fn world_with_a_workspace(declaration: &str, gate_body: &str) -> (World, PathBuf, PathBuf) {
+    let world = World::new();
+    let proj = world.project(&[]);
+    let report = create_json(&world, &proj, "gated");
+    let ws = PathBuf::from(report["path"].as_str().unwrap());
+    world.stubs.set("gate", gate_body);
+    world.default_config_declaring(declaration);
+    (world, proj, ws)
+}
+
+fn destroy_args<'a>(ws: &'a Path, extra: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec!["destroy"];
+    args.extend_from_slice(extra);
+    args.push(ws.to_str().unwrap());
+    args
+}
+
+#[test]
+fn destroy_runs_the_before_destroy_command_with_the_path_last_and_then_removes() {
+    let (world, proj, ws) = world_with_a_workspace("before-destroy \"gate\" \"--check\"", "exit 0");
+    world.workon(&proj).args(destroy_args(&ws, &[])).assert().success();
+
+    let call = world.stubs.call("gate", "--check");
+    assert_eq!(call.args, ["--check".to_string(), ws.display().to_string()], "{call:?}");
+    assert_eq!(call.cwd, proj.canonicalize().unwrap(), "it runs from the project directory");
+    assert_removed_soon(&ws);
+}
+
+#[test]
+fn destroy_is_refused_when_the_command_exits_non_zero_and_shows_its_output() {
+    let (world, proj, ws) =
+        world_with_a_workspace("before-destroy \"gate\"", "echo 'pull 12 uses this workspace'; echo 'bad' >&2; exit 1");
+    let out = world.workon(&proj).args(destroy_args(&ws, &[])).assert().code(1).get_output().clone();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+
+    assert!(stderr.contains("refusing to remove"), "{stderr}");
+    assert!(stderr.contains("exited with status 1"), "{stderr}");
+    assert!(stderr.contains("pull 12 uses this workspace") && stderr.contains("bad"), "{stderr}");
+    assert!(stderr.contains("The workspace was kept."), "{stderr}");
+    assert!(!stderr.contains("Cleaning up"), "nothing was started: {stderr}");
+    assert!(ws.is_dir(), "the workspace is still there");
+    assert!(world.git(&proj, &["worktree", "list"]).contains(ws.file_name().unwrap().to_str().unwrap()));
+}
+
+#[test]
+fn destroy_no_save_and_json_are_gated_the_same_way() {
+    let (world, proj, ws) = world_with_a_workspace("before-destroy \"gate\"", "exit 3");
+    let out =
+        world.workon(&proj).args(destroy_args(&ws, &["--no-save", "--json"])).assert().code(1).get_output().clone();
+    assert!(out.stdout.is_empty(), "no JSON for a refused removal");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("exited with status 3"));
+    assert!(ws.is_dir());
+}
+
+#[test]
+fn destroy_is_refused_when_the_command_cannot_start() {
+    let (world, proj, ws) = world_with_a_workspace("before-destroy \"no-such-gate\"", "exit 0");
+    let stderr = String::from_utf8_lossy(
+        &world.workon(&proj).args(destroy_args(&ws, &[])).assert().code(1).get_output().stderr.clone(),
+    )
+    .into_owned();
+    assert!(stderr.contains("the before-destroy command (no-such-gate) could not be started"), "{stderr}");
+    assert!(ws.is_dir());
+}
+
+#[test]
+fn destroy_is_refused_when_the_command_is_killed() {
+    let (world, proj, ws) = world_with_a_workspace("before-destroy \"gate\"", "kill -9 $$");
+    let stderr = String::from_utf8_lossy(
+        &world.workon(&proj).args(destroy_args(&ws, &[])).assert().code(1).get_output().stderr.clone(),
+    )
+    .into_owned();
+    assert!(stderr.contains("was ended by signal 9"), "{stderr}");
+    assert!(ws.is_dir());
+}
+
+#[test]
+fn destroy_is_refused_when_the_command_times_out() {
+    let (world, proj, ws) =
+        world_with_a_workspace("before-destroy \"gate\" timeout-seconds=1", "echo waiting; sleep 30");
+    let began = std::time::Instant::now();
+    let stderr = String::from_utf8_lossy(
+        &world.workon(&proj).args(destroy_args(&ws, &[])).assert().code(1).get_output().stderr.clone(),
+    )
+    .into_owned();
+    assert!(stderr.contains("did not finish within 1 second and was stopped"), "{stderr}");
+    assert!(stderr.contains("waiting"), "{stderr}");
+    assert!(began.elapsed() < std::time::Duration::from_secs(20));
+    assert!(ws.is_dir());
+}
+
+/// The hook comes from the default config, so a workspace made under another config cannot opt out.
+#[test]
+fn a_workspace_created_under_another_config_is_still_gated() {
+    let world = World::new();
+    let proj = world.project(&[]);
+    world.trusted_config("other", include_str!("../layouts/workon.kdl"));
+    let out =
+        world.workon(&proj).args(["create", "-c", "other", "--json"]).assert().success().get_output().stdout.clone();
+    let ws = PathBuf::from(serde_json::from_slice::<serde_json::Value>(&out).unwrap()["path"].as_str().unwrap());
+    world.stubs.set("gate", "exit 1");
+    world.default_config_declaring("before-destroy \"gate\"");
+
+    let out = world.workon(&proj).args(destroy_args(&ws, &[])).assert().code(1).get_output().clone();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(stderr.contains("refusing to remove"), "{stderr}");
+    assert!(ws.is_dir());
+    assert_eq!(world.stubs.calls("gate").len(), 1);
+}
+
+/// A default config that cannot be read (here: edited since it was trusted) leaves the hook unknown.
+#[test]
+fn destroy_is_refused_when_the_default_config_cannot_be_read() {
+    let (world, proj, ws) = world_with_a_workspace("before-destroy \"gate\"", "exit 0");
+    let default = world.home().join(".config/workon/configs/default.kdl");
+    let edited = std::fs::read_to_string(&default).unwrap().replace("before-destroy \"gate\"", "// edited");
+    std::fs::write(&default, edited).unwrap();
+
+    let stderr = String::from_utf8_lossy(
+        &world.workon(&proj).args(destroy_args(&ws, &[])).assert().code(1).get_output().stderr.clone(),
+    )
+    .into_owned();
+    assert!(stderr.contains("refusing to run an untrusted config"), "{stderr}");
+    assert!(ws.is_dir());
+    assert!(world.stubs.calls("gate").is_empty());
+}
+
+#[test]
+fn a_malformed_declaration_refuses_the_removal_and_names_the_problem() {
+    let (world, proj, ws) = world_with_a_workspace("before-destroy \"./relative\"", "exit 0");
+    let stderr = String::from_utf8_lossy(
+        &world.workon(&proj).args(destroy_args(&ws, &[])).assert().code(1).get_output().stderr.clone(),
+    )
+    .into_owned();
+    assert!(stderr.contains("must be a name on PATH or an absolute path"), "{stderr}");
+    assert!(ws.is_dir());
+}
+
+/// The hook lives in the default config, so a named config that declares one is an error where it
+/// is used, not a hook that silently never runs.
+#[test]
+fn a_named_config_cannot_declare_before_destroy() {
+    let world = World::new();
+    let proj = world.project(&[]);
+    let shipped = include_str!("../layouts/workon.kdl");
+    world.trusted_config("team", &shipped.replacen("workon {\n", "workon {\n    before-destroy \"gate\"\n", 1));
+
+    let out = world.workon(&proj).args(["run", "-c", "team"]).assert().code(1).get_output().clone();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        stderr.contains("workon config: before-destroy belongs in the default config; 'team' cannot declare one"),
+        "{stderr}"
+    );
+}
+
+/// `-c default` is the default config.
+#[test]
+fn the_default_config_may_be_named_default_and_declare_before_destroy() {
+    let world = World::new();
+    let proj = world.project(&[]);
+    world.default_config_declaring("before-destroy \"gate\"");
+    let out = world.workon(&proj).args(["run", "-c", "default"]).output().unwrap();
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("cannot declare one"));
+}

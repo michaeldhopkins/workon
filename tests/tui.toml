@@ -32,6 +32,10 @@ call = "src/session.rs: Cmd::new(zellij)"
 why = "always `zellij` outside unit tests (session_exists, delete_session), which pass a stand-in"
 
 [[runtime]]
+call = "src/predestroy.rs: Command::new(&self.argv[0])"
+why = "the before-destroy command the owner's trusted config names, chosen at run time"
+
+[[runtime]]
 call = "src/exec.rs: Command::new(program)"
 why = "the command the user typed after `--`, chosen at run time and given the terminal as is"
 
@@ -84,6 +88,18 @@ what = "not-ready pause: n removes the workspace without launching, exit 3"
 test = "tests/tui/mod.rs::not_ready_pause_n_removes_the_workspace_without_launching"
 
 [[pty]]
+what = "-w's teardown after the session is gated by before-destroy: a refusal keeps the workspace"
+test = "tests/tui/mod.rs::w_keeps_the_workspace_when_the_before_destroy_command_refuses"
+
+[[pty]]
+what = "-w's teardown after the session runs before-destroy with the path, then removes on exit 0"
+test = "tests/tui/mod.rs::w_removes_the_workspace_when_the_before_destroy_command_allows"
+
+[[pty]]
+what = "not-ready pause: n is gated by before-destroy too, and a refusal keeps the workspace"
+test = "tests/tui/mod.rs::not_ready_pause_n_is_refused_when_the_before_destroy_command_refuses"
+
+[[pty]]
 what = "zellij run, send, and history drive a real zellij in the background"
 test = "tests/tui/mux.rs::zellij_run_send_and_history"
 
@@ -114,3 +130,11 @@ test = "src/not_ready.rs::a_failed_step_asks_and_only_n_or_no_declines"
 owed = [
     "a hung zellij (list-sessions times out) is killed with pkill and its socket removed before launch",
 ]
+
+[[pty]]
+what = "-w reads the hook again at teardown, so a declaration added mid-session still gates the removal"
+test = "tests/tui/mod.rs::w_reads_the_hook_again_at_teardown"
+
+[[pty]]
+what = "-w does not start under an untrusted default config"
+test = "tests/tui/mod.rs::w_does_not_start_under_an_untrusted_default_config"

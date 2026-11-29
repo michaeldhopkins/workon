@@ -71,6 +71,7 @@ impl JjBackend {
     /// Remove a workspace `jj workspace add` left half-created on failure: forget
     /// the entry, drop the git worktree plumbing, and delete the directory so a
     /// retry (or the next run) starts clean. Every step is best-effort.
+    /// Not gated by `before-destroy`: a workspace that failed to be created cannot be in use yet.
     fn cleanup_partial_workspace(&self, ws_id: &str, project_dir: &Path, ws_dir: &Path) {
         let _ = run_jj(project_dir, &["workspace", "forget", ws_id]);
         if let Some(git_dir) = absolute_git_dir(project_dir) {

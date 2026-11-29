@@ -228,3 +228,113 @@ fn w_resume_carries_the_transcript_into_the_new_workspace() {
     assert_eq!(copies.len(), 1, "one copy beside the original: {copies:?}");
     assert_eq!(std::fs::read_to_string(&copies[0]).unwrap(), "{\"transcript\":1}\n");
 }
+
+/// `-w`'s teardown after the session ends goes through the `before-destroy` hook: a refusal keeps
+/// the workspace and exits 1 with the command's output, and no cleanup starts.
+#[test]
+fn w_keeps_the_workspace_when_the_before_destroy_command_refuses() {
+    let world = World::new();
+    let proj = world.project(&[("README.md", "hello\n")]);
+    world.stubs.set("zellij", &zellij_that("echo work > notes.txt", NO_SESSIONS));
+    world.stubs.set("gate", "echo 'pull 12 uses this workspace'; exit 1");
+    world.default_config_declaring("before-destroy \"gate\"");
+
+    let mut tui = world.tui(&proj, &["-w"]);
+    assert_eq!(tui.wait_for_exit_code(), 1, "{}", tui.screen());
+
+    let screen = tui.screen();
+    assert!(screen.contains("refusing to remove") && screen.contains("pull 12 uses this workspace"), "{screen}");
+    assert!(!screen.contains("Cleaning up") && !screen.contains("Save under"), "{screen}");
+    let ws_dir = world.stubs.call("zellij", "--new-session-with-layout").cwd;
+    assert!(ws_dir.join("notes.txt").is_file(), "the workspace and its work are untouched");
+    assert_eq!(world.stubs.call("gate", ws_dir.to_str().unwrap()).args, [ws_dir.display().to_string()]);
+}
+
+#[test]
+fn w_removes_the_workspace_when_the_before_destroy_command_allows() {
+    let world = World::new();
+    let proj = world.project(&[("README.md", "hello\n")]);
+    world.stubs.set("zellij", &zellij_that("true", NO_SESSIONS));
+    world.stubs.set("gate", "exit 0");
+    world.default_config_declaring("before-destroy \"gate\"");
+
+    let mut tui = world.tui(&proj, &["-w"]);
+    assert!(tui.wait_for_exit(), "{}", tui.screen());
+
+    let ws_dir = world.stubs.call("zellij", "--new-session-with-layout").cwd;
+    assert_eq!(world.stubs.calls("gate").len(), 1);
+    assert_eq!(world.stubs.calls("gate")[0].args, [ws_dir.display().to_string()]);
+    assert_removed_soon(&ws_dir);
+}
+
+/// Declining the not-ready pause removes the workspace through the same teardown, so the hook gates it too.
+#[test]
+fn not_ready_pause_n_is_refused_when_the_before_destroy_command_refuses() {
+    let (world, proj) = world_whose_schema_load_fails();
+    world.stubs.set("gate", "echo 'in use'; exit 1");
+    world.default_config_declaring("before-destroy \"gate\"");
+
+    let mut tui = world.tui(&proj, &["-w"]);
+    tui.wait_for_text("Open it anyway? [Y/n]");
+    tui.press("n\r");
+    assert_eq!(tui.wait_for_exit_code(), 1, "{}", tui.screen());
+
+    let screen = tui.screen();
+    assert!(screen.contains("refusing to remove") && screen.contains("in use"), "{screen}");
+    let kept: Vec<_> = std::fs::read_dir(world.worktrees()).unwrap().flatten().collect();
+    assert_eq!(kept.len(), 1, "the workspace is kept");
+    assert!(kept[0].path().is_dir());
+}
+
+/// Waits (bounded) for `path` to exist.
+fn wait_for_file(path: &std::path::Path) {
+    let start = std::time::Instant::now();
+    while !path.exists() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "{} never appeared", path.display());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// The hook is read again when the session ends, not once at its start: a declaration added while
+/// the session is open still gates the removal.
+#[test]
+fn w_reads_the_hook_again_at_teardown() {
+    let world = World::new();
+    let proj = world.project(&[("README.md", "hello\n")]);
+    world.stubs.set(
+        "zellij",
+        &zellij_that("touch \"$HOME/launched\"; while [ ! -f \"$HOME/go\" ]; do sleep 0.1; done", NO_SESSIONS),
+    );
+    world.stubs.set("gate", "echo 'in use'; exit 1");
+
+    let mut tui = world.tui(&proj, &["-w"]);
+    wait_for_file(&world.home().join("launched"));
+    world.default_config_declaring("before-destroy \"gate\"");
+    std::fs::write(world.home().join("go"), "").unwrap();
+    assert_eq!(tui.wait_for_exit_code(), 1, "{}", tui.screen());
+
+    let screen = tui.screen();
+    assert!(screen.contains("refusing to remove") && screen.contains("in use"), "{screen}");
+    let kept: Vec<_> = std::fs::read_dir(world.worktrees()).unwrap().flatten().collect();
+    assert_eq!(kept.len(), 1, "the workspace is kept");
+}
+
+/// An unreadable default config stops `-w` before anything is created.
+#[test]
+fn w_does_not_start_under_an_untrusted_default_config() {
+    let world = World::new();
+    let proj = world.project(&[("README.md", "hello\n")]);
+    let configs = world.home().join(".config/workon/configs");
+    std::fs::create_dir_all(&configs).unwrap();
+    std::fs::write(configs.join("default.kdl"), include_str!("../../layouts/workon.kdl")).unwrap();
+
+    let mut tui = world.tui(&proj, &["-w"]);
+    assert_eq!(tui.wait_for_exit_code(), 1, "{}", tui.screen());
+    assert!(tui.screen().contains("refusing to run an untrusted config"), "{}", tui.screen());
+    assert!(world
+        .stubs
+        .calls("zellij")
+        .iter()
+        .all(|c| c.args.first().is_none_or(|a| a != "--new-session-with-layout")));
+    assert!(!world.worktrees().exists() || std::fs::read_dir(world.worktrees()).unwrap().next().is_none());
+}

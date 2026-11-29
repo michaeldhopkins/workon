@@ -44,16 +44,26 @@ pub struct Config {
     /// How many panes run [`Self::agent`]. Counted structurally while the
     /// document is parsed, so it can't disagree with what injection matches.
     agent_panes: usize,
+    /// The command to run before any workspace is removed, from the `workon` block.
+    pub before_destroy: Option<crate::predestroy::Hook>,
 }
 
 impl Config {
     /// Split a raw config into its agent declaration and the zellij remainder.
     pub fn parse(src: &str) -> Result<Config> {
         let mut doc = parse_kdl(src)?;
+        let blocks = doc.nodes().iter().filter(|n| n.name().value() == "workon").count();
+        if blocks > 1 {
+            bail!("workon config: more than one workon block. Declare at most one.");
+        }
+        if doc.nodes().iter().any(|n| n.name().value() == crate::predestroy::NODE) {
+            bail!("workon config: before-destroy belongs inside the workon block.");
+        }
         let agent = agent::from_document(&doc)?;
+        let before_destroy = crate::predestroy::from_document(&doc)?;
         doc.nodes_mut().retain(|n| n.name().value() != "workon");
         let agent_panes = agent.as_ref().map_or(0, |a| count_panes_running(&doc, &a.command));
-        Ok(Config { layout: doc.to_string(), agent, doc, agent_panes })
+        Ok(Config { layout: doc.to_string(), agent, doc, agent_panes, before_destroy })
     }
 
     /// Whether the layout actually runs the declared agent. A config can name an
@@ -249,7 +259,25 @@ fn build(content: String) -> Result<ResolvedLayout> {
 }
 
 fn read_config_from(workon_dir: &Path, config: Option<&str>) -> Result<Config> {
-    Config::parse(&read_config_source(workon_dir, config)?)
+    let parsed = Config::parse(&read_config_source(workon_dir, config)?)?;
+    // Only the default config's hook ever runs, so a named config declaring one would be a hook
+    // that silently never fires.
+    let named = config.filter(|name| *name != "default");
+    if let (Some(name), Some(_)) = (named, &parsed.before_destroy) {
+        bail!("workon config: before-destroy belongs in the default config; '{name}' cannot declare one");
+    }
+    Ok(parsed)
+}
+
+/// Whether anything is at `path`, a dangling symlink included. `is_file` says no to a dangling
+/// symlink, an unreadable directory or a directory in the file's place, and the default config
+/// would then be skipped and its before-destroy hook with it; anything but "not found" is an error.
+fn entry_exists(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("could not look at {}", path.display())),
+    }
 }
 
 fn read_config_source(workon_dir: &Path, config: Option<&str>) -> Result<String> {
@@ -257,11 +285,11 @@ fn read_config_source(workon_dir: &Path, config: Option<&str>) -> Result<String>
     match config {
         None | Some("default") => {
             let default_path = configs_dir.join("default.kdl");
-            if default_path.is_file() {
+            if entry_exists(&default_path)? {
                 return trust::read_trusted(workon_dir, &default_path);
             }
             let legacy = workon_dir.join("layout.kdl");
-            if legacy.is_file() {
+            if entry_exists(&legacy)? {
                 return trust::read_trusted(workon_dir, &legacy);
             }
             // The embedded layout ships inside the binary — nothing on disk can
@@ -386,6 +414,49 @@ mod tests {
 
     fn resolved_text(resolved: &ResolvedLayout) -> String {
         std::fs::read_to_string(resolved.path()).unwrap()
+    }
+
+    #[test]
+    fn a_default_config_that_cannot_be_read_is_an_error_not_a_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("configs")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("gone.kdl"), tmp.path().join("configs/default.kdl")).unwrap();
+        assert!(read_config_from(tmp.path(), None).is_err(), "a dangling default.kdl must not fall back");
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("configs/default.kdl")).unwrap();
+        assert!(read_config_from(tmp.path(), None).is_err(), "a directory in the config's place must not fall back");
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("configs"), "not a directory").unwrap();
+        let err = read_config_from(tmp.path(), None).unwrap_err().to_string();
+        assert!(err.contains("could not look at"), "an unstattable default is an error, not 'not found': {err}");
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("gone.kdl"), tmp.path().join("layout.kdl")).unwrap();
+        assert!(read_config_from(tmp.path(), None).is_err(), "a dangling legacy layout.kdl must not fall back");
+    }
+
+    #[test]
+    fn a_second_workon_block_or_a_stray_before_destroy_is_refused() {
+        let two = "workon {\n    before-destroy \"true\"\n}\nworkon {\n    agent \"claude\"\n}\nlayout {}\n";
+        let err = Config::parse(two).unwrap_err().to_string();
+        assert!(err.contains("more than one workon block"), "{err}");
+        let stray = "before-destroy \"true\"\nlayout {}\n";
+        let err = Config::parse(stray).unwrap_err().to_string();
+        assert!(err.contains("belongs inside the workon block"), "{err}");
+        assert!(Config::parse("workon {\n    before-destroy \"true\"\n}\nlayout {}\n").is_ok());
+    }
+
+    #[test]
+    fn the_default_config_may_be_named_default_and_declare_before_destroy() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_config(tmp.path(), "default", "workon {\n    before-destroy \"true\"\n}\nlayout {}\n");
+        let cfg = read_config_from(tmp.path(), Some("default")).unwrap();
+        assert!(cfg.before_destroy.is_some());
+        write_config(tmp.path(), "other", "workon {\n    before-destroy \"true\"\n}\nlayout {}\n");
+        let err = read_config_from(tmp.path(), Some("other")).unwrap_err().to_string();
+        assert!(err.contains("belongs in the default config"), "{err}");
     }
 
     #[test]

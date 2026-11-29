@@ -247,6 +247,30 @@ A config with **no `workon` block at all** is treated as the Claude layout worko
 
 > Session storage is still Claude-specific: on `--resume`, workon relocates the transcript from `~/.claude/projects/` into the new worktree. Other agents get their args injected but no transcript migration.
 
+### Checking before a workspace is removed
+
+The `workon` block may also name a command that decides whether a workspace can be removed:
+
+```kdl
+workon {
+    agent command="claude" {
+        new "--session-id" "{session_id}"
+        resume "-r" "{session_id}"
+    }
+    before-destroy "check-workspace" "--strict" timeout-seconds=30
+}
+```
+
+Before workon removes a workspace, on every route that does (`destroy`, and the teardown that ends `-w`, including declining the not-ready prompt), it runs the command with the workspace's absolute path added as the last argument. The arguments are an argv, not a shell string, so nothing in them or in the path is interpreted by a shell. The command runs from the project directory. A refusal and a failure look alike:
+
+- Exit 0 lets the removal go on.
+- Any other exit status refuses it. workon prints the command's output, says the workspace was kept, and exits 1.
+- A command that cannot start, is ended by a signal, or runs past `timeout-seconds` (default 60, at most 600; workon stops it and everything it started) refuses it too, with that reason. When the command finishes, workon also stops anything it left running in its process group.
+
+The first word must be a name on `PATH` or an absolute path. A `workon` block without an `agent` drives none, so write `agent` too if the config should still drive one.
+
+The command is read from the default config (see below), whatever config a workspace was created with, so a workspace cannot choose to skip it. If that config exists but cannot be read (it is not [trusted](#trusting-configs), or its `workon` block is malformed), removal is refused with that error, and `-w` refuses to start. A named config under `configs/` cannot declare `before-destroy`: it is an error there, since only the default config's command runs. There is no flag to skip the command: to remove a workspace anyway, take `before-destroy` out of the config and re-trust it.
+
 ### Where configs are loaded from
 
 The default config (no `-c` flag, or `-c default`) is resolved in this order:
