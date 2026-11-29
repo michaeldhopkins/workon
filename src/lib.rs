@@ -13,6 +13,7 @@ pub mod exec;
 mod forget_hint;
 pub mod home;
 pub mod layout;
+pub mod mise_configs;
 pub mod mise_env;
 pub mod mux;
 pub mod not_ready;
