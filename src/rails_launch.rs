@@ -30,7 +30,7 @@ pub fn for_launch(dir: &Path) -> Result<Prepared> {
         return prepared(dir);
     }
     let process_rubyopt = std::env::var("RUBYOPT").ok();
-    assemble(&HashMap::new(), &HashMap::new(), process_rubyopt.as_deref(), None)
+    assemble(&HashMap::new(), &HashMap::new(), process_rubyopt.as_deref(), false, None)
 }
 
 /// Mise env plus `.workon.json`, with the Rails hook refreshed or stripped.
@@ -46,13 +46,14 @@ pub(crate) fn prepared(ws_dir: &Path) -> Result<Prepared> {
     } else {
         None
     };
-    assemble(&mise, &session, process_rubyopt.as_deref(), script.as_deref())
+    assemble(&mise, &session, process_rubyopt.as_deref(), std::env::var_os(NAMES_VAR).is_some(), script.as_deref())
 }
 
 pub(crate) fn assemble(
     mise: &HashMap<String, String>,
     session: &HashMap<String, String>,
     process_rubyopt: Option<&str>,
+    process_names: bool,
     script: Option<&Path>,
 ) -> Result<Prepared> {
     let mut env = mise.clone();
@@ -72,8 +73,7 @@ pub(crate) fn assemble(
         env.insert("RUBYOPT".to_string(), rubyopt);
         // A shell inside a newer workspace carries its naming mode. This
         // workspace's databases were made without it, so it must not inherit it.
-        let leaked =
-            !session.contains_key(NAMES_VAR) && !env.contains_key(NAMES_VAR) && std::env::var_os(NAMES_VAR).is_some();
+        let leaked = process_names && !session.contains_key(NAMES_VAR) && !env.contains_key(NAMES_VAR);
         return Ok(Prepared { env, clear: if leaked { vec![NAMES_VAR.to_string()] } else { Vec::new() } });
     }
     let mut clear = Vec::new();
@@ -117,14 +117,34 @@ mod tests {
         use crate::provision::rails_suffix::NAMES_SERVER;
         let script = Path::new("/tmp/workon/rails_db_suffix.rb");
         let created = map(&[(SUFFIX_VAR, "_ws_abc"), (NAMES_VAR, NAMES_SERVER)]);
-        let ready = assemble(&HashMap::new(), &created, None, Some(script)).unwrap();
+        let ready = assemble(&HashMap::new(), &created, None, false, Some(script)).unwrap();
         assert_eq!(ready.env.get(NAMES_VAR).map(String::as_str), Some(NAMES_SERVER));
 
         // A workspace made before the setting existed must not gain it: its
         // databases carry the tagged names.
         let older = map(&[(SUFFIX_VAR, "_ws_abc")]);
-        let ready = assemble(&HashMap::new(), &older, None, Some(script)).unwrap();
+        let ready = assemble(&HashMap::new(), &older, None, false, Some(script)).unwrap();
         assert!(!ready.env.contains_key(NAMES_VAR));
+    }
+
+    #[test]
+    fn an_older_workspace_clears_a_naming_mode_only_the_parent_shell_carries() {
+        use crate::provision::rails_suffix::NAMES_SERVER;
+        let script = Path::new("/tmp/workon/rails_db_suffix.rb");
+        let older = map(&[(SUFFIX_VAR, "_ws_abc")]);
+        let ready = assemble(&HashMap::new(), &older, None, true, Some(script)).unwrap();
+        assert_eq!(ready.clear, vec![NAMES_VAR.to_string()]);
+
+        let quiet = assemble(&HashMap::new(), &older, None, false, Some(script)).unwrap();
+        assert!(quiet.clear.is_empty());
+
+        let stored = map(&[(SUFFIX_VAR, "_ws_abc"), (NAMES_VAR, NAMES_SERVER)]);
+        let kept = assemble(&HashMap::new(), &stored, None, true, Some(script)).unwrap();
+        assert!(kept.clear.is_empty());
+
+        let from_mise = map(&[(NAMES_VAR, NAMES_SERVER)]);
+        let kept = assemble(&from_mise, &older, None, true, Some(script)).unwrap();
+        assert!(kept.clear.is_empty());
     }
 
     #[test]
@@ -135,7 +155,7 @@ mod tests {
             ("RUBYOPT", "-r/old/rails_db_suffix.rb"),
             ("MIX_TEST_PARTITION", "_ws_abc"),
         ]);
-        let ready = assemble(&map(&[("RUBYOPT", "--yjit")]), &session, Some("-W0"), Some(script)).unwrap();
+        let ready = assemble(&map(&[("RUBYOPT", "--yjit")]), &session, Some("-W0"), false, Some(script)).unwrap();
         let rubyopt = ready.env.get("RUBYOPT").unwrap();
         assert!(rubyopt.starts_with("-r/tmp/workon/rails_db_suffix.rb"), "{rubyopt}");
         assert!(rubyopt.split_whitespace().any(|token| token == "-W0"), "{rubyopt}");
@@ -149,23 +169,25 @@ mod tests {
     #[test]
     fn a_missing_script_does_not_export_the_suffix() {
         let session = map(&[(SUFFIX_VAR, "_ws_abc")]);
-        let err = assemble(&HashMap::new(), &session, Some("-W0"), None).unwrap_err();
+        let err = assemble(&HashMap::new(), &session, Some("-W0"), false, None).unwrap_err();
         assert!(err.to_string().contains("not starting the session"), "{err}");
     }
 
     #[test]
     fn a_leaked_hook_is_stripped_and_an_unrelated_suffix_is_not() {
-        let leaked = assemble(&HashMap::new(), &HashMap::new(), Some("-W0 -r/leak/rails_db_suffix.rb"), None).unwrap();
+        let leaked =
+            assemble(&HashMap::new(), &HashMap::new(), Some("-W0 -r/leak/rails_db_suffix.rb"), false, None).unwrap();
         assert_eq!(leaked.env.get("RUBYOPT").map(String::as_str), Some("-W0"));
         assert!(leaked.clear.iter().any(|key| key == SUFFIX_VAR));
         assert!(!leaked.env.contains_key(SUFFIX_VAR));
 
-        let only_hook = assemble(&HashMap::new(), &HashMap::new(), Some("-r/leak/rails_db_suffix.rb"), None).unwrap();
+        let only_hook =
+            assemble(&HashMap::new(), &HashMap::new(), Some("-r/leak/rails_db_suffix.rb"), false, None).unwrap();
         assert!(!only_hook.env.contains_key("RUBYOPT"));
         assert!(only_hook.clear.iter().any(|key| key == "RUBYOPT"));
         assert!(only_hook.clear.iter().any(|key| key == SUFFIX_VAR));
 
-        let unrelated = assemble(&HashMap::new(), &HashMap::new(), Some("-W0"), None).unwrap();
+        let unrelated = assemble(&HashMap::new(), &HashMap::new(), Some("-W0"), false, None).unwrap();
         assert!(unrelated.clear.is_empty(), "{:?}", unrelated.clear);
         assert!(!unrelated.env.contains_key("RUBYOPT"));
     }
@@ -173,7 +195,7 @@ mod tests {
     #[test]
     fn mise_rubyopt_replaces_a_leaked_hook_and_still_clears_the_suffix() {
         let mise = map(&[("RUBYOPT", "--yjit")]);
-        let ready = assemble(&mise, &HashMap::new(), Some("-r/leak/rails_db_suffix.rb"), None).unwrap();
+        let ready = assemble(&mise, &HashMap::new(), Some("-r/leak/rails_db_suffix.rb"), false, None).unwrap();
         assert_eq!(ready.env.get("RUBYOPT").map(String::as_str), Some("--yjit"));
         assert!(!ready.clear.iter().any(|key| key == "RUBYOPT"));
         assert!(ready.clear.iter().any(|key| key == SUFFIX_VAR));
