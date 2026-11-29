@@ -405,6 +405,7 @@ pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 pub(crate) fn with_env_var<T>(var: &str, value: &Path, body: impl FnOnce() -> T) -> T {
+    #[allow(clippy::disallowed_methods)]
     let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let prior = std::env::var_os(var);
     // SAFETY: env mutation is serialized with `ENV_LOCK`, held across this call.
@@ -859,6 +860,7 @@ mod tests {
         let home = tmp.path().join("home");
         assert_eq!(with_env_var("WORKON_DATA_DIR", &workon, || data_dir().unwrap()), workon);
 
+        #[allow(clippy::disallowed_methods)]
         let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let prior_workon = std::env::var_os("WORKON_DATA_DIR");
         let prior_xdg = std::env::var_os("XDG_DATA_HOME");

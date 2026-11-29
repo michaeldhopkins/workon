@@ -180,6 +180,7 @@ mod tests {
     }
 
     fn with_data_and_rubyopt<T>(data: &Path, rubyopt: Option<&str>, body: impl FnOnce() -> T) -> T {
+        #[allow(clippy::disallowed_methods)]
         let _guard = rails_suffix::ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let prior_data = std::env::var_os("WORKON_DATA_DIR");
         let prior_ruby = std::env::var_os("RUBYOPT");

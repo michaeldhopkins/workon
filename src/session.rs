@@ -585,6 +585,7 @@ mod tests {
 
     #[test]
     fn socket_dir_honors_explicit_override() {
+        #[allow(clippy::disallowed_methods)]
         let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let prior = std::env::var_os("ZELLIJ_SOCKET_DIR");
         // SAFETY: env mutation is serialized with sibling test via ENV_MUTEX.
@@ -604,6 +605,7 @@ mod tests {
 
     #[test]
     fn session_socket_appends_session_name() {
+        #[allow(clippy::disallowed_methods)]
         let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let prior = std::env::var_os("ZELLIJ_SOCKET_DIR");
         // SAFETY: env mutation is serialized with sibling test via ENV_MUTEX.
@@ -772,6 +774,7 @@ mod tests {
 
     /// Point `var` at `value` for the length of `body`, under ENV_MUTEX.
     fn with_env<T>(var: &str, value: &Path, body: impl FnOnce() -> T) -> T {
+        #[allow(clippy::disallowed_methods)]
         let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let prior = std::env::var_os(var);
         // SAFETY: env mutation is serialized with sibling tests via ENV_MUTEX.

@@ -144,9 +144,11 @@ impl Config {
 /// thread inside that window loses its message (not its effect).
 pub(crate) fn parse_kdl(src: &str) -> Result<KdlDocument> {
     static HOOK_SWAP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    #[allow(clippy::disallowed_methods)]
     let _serialized = HOOK_SWAP.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
+    #[allow(clippy::disallowed_methods)]
     let parsed = std::panic::catch_unwind(|| src.parse::<KdlDocument>());
     std::panic::set_hook(hook);
     match parsed {
