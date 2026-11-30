@@ -37,6 +37,13 @@ jobs:
       - name: cargo check
         run: cargo check --locked
 
+      # release.yml builds a Windows binary; a Unix-only API reaches it only there, after the
+      # version tag is already wanted (v0.30.0, 2026-11-30).
+      - name: cargo check for Windows
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          cargo check --locked --target x86_64-pc-windows-msvc
+
       - name: Install multiplexers
         run: sh scripts/install-multiplexers.sh
 

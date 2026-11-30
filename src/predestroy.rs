@@ -22,6 +22,7 @@
 //! is refused with that error.
 
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(unix)]
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
@@ -97,15 +98,16 @@ impl Hook {
         let Ok(stderr) = capture.try_clone() else {
             return Outcome::CouldNotStart("could not create a file for its output".to_string());
         };
-        let spawned = Command::new(&self.argv[0])
+        let mut command = Command::new(&self.argv[0]);
+        command
             .args(&self.argv[1..])
             .arg(ws_dir)
             .current_dir(project_dir)
             .stdin(Stdio::null())
-            .process_group(0)
             .stdout(stdout)
-            .stderr(stderr)
-            .spawn();
+            .stderr(stderr);
+        lead_own_group(&mut command);
+        let spawned = command.spawn();
         let mut child = match spawned {
             Ok(child) => child,
             Err(e) => return Outcome::CouldNotStart(e.to_string()),
@@ -127,10 +129,13 @@ impl Hook {
             }
         };
         // A child the hook left running would outlive the directory the removal deletes next.
-        // SAFETY: `killpg` only sends a signal; `group` is the process group this hook leads.
-        unsafe { libc::killpg(group as libc::pid_t, libc::SIGKILL) };
+        send_to_group(group, Signal::Kill);
         let output = read_output(&mut capture);
-        match (status.code(), status.signal()) {
+        #[cfg(unix)]
+        let signal = status.signal();
+        #[cfg(not(unix))]
+        let signal: Option<i32> = None;
+        match (status.code(), signal) {
             (Some(code), _) => Outcome::Exited { code, output },
             (None, signal) => Outcome::Signaled { signal: signal.unwrap_or(0), output },
         }
@@ -140,18 +145,46 @@ impl Hook {
 /// Ends the hook and everything it started. The hook leads its own process group, so the signal
 /// reaches its children too; SIGTERM first gives a gate holding a lock a moment to clean up.
 fn stop_group(child: &mut std::process::Child, group: u32) {
-    let group = group as libc::pid_t;
-    // SAFETY: `killpg` only sends a signal; `group` is the process group this hook leads.
-    unsafe { libc::killpg(group, libc::SIGTERM) };
+    send_to_group(group, Signal::Term);
     let deadline = Instant::now() + TERM_GRACE;
     while grace_continues(Instant::now(), deadline, matches!(child.try_wait(), Ok(None))) {
         std::thread::sleep(POLL);
     }
-    // SAFETY: as above. Sent even when the leader has gone, for children that ignored SIGTERM.
-    unsafe { libc::killpg(group, libc::SIGKILL) };
+    // Sent even when the leader has gone, for children that ignored SIGTERM.
+    send_to_group(group, Signal::Kill);
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[derive(Clone, Copy)]
+enum Signal {
+    Term,
+    Kill,
+}
+
+/// The hook leads its own process group, so one signal reaches everything it started. Windows has
+/// no process groups to signal: there the hook alone is stopped (`Child::kill`), and a child it
+/// left running is not.
+#[cfg(unix)]
+fn lead_own_group(command: &mut Command) {
+    command.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn lead_own_group(_command: &mut Command) {}
+
+#[cfg(unix)]
+fn send_to_group(group: u32, signal: Signal) {
+    let number = match signal {
+        Signal::Term => libc::SIGTERM,
+        Signal::Kill => libc::SIGKILL,
+    };
+    // SAFETY: `killpg` only sends a signal; `group` is the process group this hook leads.
+    unsafe { libc::killpg(group as libc::pid_t, number) };
+}
+
+#[cfg(not(unix))]
+fn send_to_group(_group: u32, _signal: Signal) {}
 
 /// The grace loop runs only while the deadline is ahead and the hook is still alive; either one
 /// ending it is what lets a hook that exits on SIGTERM be released at once.
@@ -313,6 +346,7 @@ mod tests {
         assert!(err.contains("sets timeout-seconds more than once"), "{err}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_child_the_hook_leaves_running_is_stopped_when_the_hook_exits() {
         let dir = tempfile::tempdir().unwrap();
@@ -405,12 +439,14 @@ mod tests {
         assert!(!err.contains("output cut"), "{}", &err[err.len().saturating_sub(120)..]);
     }
 
+    #[cfg(unix)]
     /// Whether a process with `pid` still exists (a zombie counts as gone once init reaps it).
     fn alive(pid: i32) -> bool {
         // SAFETY: signal 0 only checks that the process exists; it sends nothing.
         unsafe { libc::kill(pid, 0) == 0 }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_timeout_stops_what_the_hook_started_too() {
         let dir = tempfile::tempdir().unwrap();
@@ -430,6 +466,7 @@ mod tests {
         assert!(!alive(pid), "the hook's own child {pid} outlived the refusal");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_term_trapping_hook_gets_a_moment_to_clean_up_before_the_kill() {
         let dir = tempfile::tempdir().unwrap();
@@ -456,10 +493,12 @@ mod tests {
         assert!(!grace_continues(later, now, false));
     }
 
+    #[cfg(unix)]
     fn spawn_in_own_group(script: &Path) -> std::process::Child {
         Command::new(script).stdin(Stdio::null()).process_group(0).spawn().unwrap()
     }
 
+    #[cfg(unix)]
     fn wait_for_file(path: &Path) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !path.exists() && Instant::now() < deadline {
@@ -468,6 +507,7 @@ mod tests {
         assert!(path.exists(), "{} never appeared", path.display());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_hook_that_exits_on_term_is_released_without_waiting_out_the_grace() {
         let dir = tempfile::tempdir().unwrap();
@@ -485,6 +525,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(1500), "waited out the grace: {:?}", started.elapsed());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_hook_that_ignores_term_gets_the_whole_grace_and_then_the_kill() {
         let dir = tempfile::tempdir().unwrap();
