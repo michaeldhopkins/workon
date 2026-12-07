@@ -1,6 +1,23 @@
 # cargo-mutants configuration. Method: the `rust-mutation-testing` skill;
 # workon's specifics (findings, why each exclusion) are in AGENTS.md.
 # Mutation runs happen before each release, outside CI.
+# local-mutants: audited 2026-11-24 (D6176)
+# reviewed-safe: src/deps.rs::check_version | runs path --version only on discovered tool paths
+# reviewed-safe: src/exec.rs::cmd_exec | executes user-supplied command in target workspace
+# reviewed-safe: src/mise_env.rs::mise_env_from | runs caller-supplied mise program with env --json
+# reviewed-safe: src/predestroy.rs::Hook::run | runs configured pre-destroy argv[0] in its own process group
+# reviewed-safe: src/predestroy.rs::send_to_group | signals child.id() process group spawned by Hook::run; straight-line wrapper
+# reviewed-safe: src/provision/rails_suffix.rs::install_checking | atomic rename/cleanup of .rb helper inside checked temp/state dir
+# reviewed-safe: src/session.rs::session_exists | runs zellij binary argument with list-sessions
+# reviewed-safe: src/session.rs::delete_session | runs zellij binary argument with delete-session
+# reviewed-safe: src/session.rs::recover_session | unlinks session_socket path; straight-line after excluded pattern helpers
+# reviewed-safe: src/session.rs::kill_server | cfg(not(test)) pkill after excluded anchored_server_pattern and regex_escape; cfg(test) kills only decoys
+# reviewed-safe: src/session.rs::zellij_version | runs zellij binary argument with --version
+# reviewed-safe: src/session.rs::preflight_socket | unlinks stale socket from session_socket
+# reviewed-safe: src/session.rs::preflight_responsive | runs zellij binary argument with list-sessions
+# reviewed-safe: src/vcs/jj.rs::JjBackend::cleanup_partial_workspace | removes temp ws_dir and worktree after excluded absolute_git_dir
+# reviewed-safe: src/vcs/jj.rs::<impl Vcs for JjBackend>::forget_workspace | removes worktree after excluded absolute_git_dir
+# reviewed-safe: src/workspace.rs::teardown | removes ws.ws_dir; tests pass tempdir workspace
 
 # Copy only what a fresh clone has. Without this every build directory gets
 # fuzz/target (1.1G) and the fixtures' installed deps (node_modules, vendor,
@@ -35,6 +52,13 @@ exclude_re = [
     # Linux and macOS, where it is never compiled, so any mutant of it reads
     # MISSED. Its Unix twin is mutated and caught by the exec CLI tests.
     '^src/exec\.rs:5[4-9]:.*replace run -> std::io::Result<ExitCode>',
+    # recover_session runs `pkill -9 -f <pattern>` for real in tests; replacing
+    # anchored_server_pattern or regex_escape with "" makes pkill match every process or every
+    # zellij server on the Mac (D6176).
+    '^src/session\.rs:\d+:\d+: .*\b(in|replace) (anchored_server_pattern|regex_escape)\b',
+    # absolute_git_dir returning Some("") makes cleanup_partial_workspace / forget_workspace
+    # run remove_dir_all("/worktrees/<id>") outside the temp repo (D6176).
+    '^src/vcs/jj\.rs:\d+:\d+: .*\b(in|replace) absolute_git_dir\b',
 ]
 
 # A hung mutant (a loop counter turned the wrong way) is stopped after this multiple of the
