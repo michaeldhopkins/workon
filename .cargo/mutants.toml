@@ -29,6 +29,15 @@ exclude_re = [
     # session); its decisions are session_exists and delete_session, tested
     # with a stand-in. Replacing the whole body changes only that hand-off.
     '^src/session\.rs:.*replace run -> Result<\(\)> with Ok\(\(\)\)',
+    # These build the pattern recover_session hands to `pkill -9 -f`. A mutant
+    # that returns an empty pattern makes it signal every process on the host,
+    # so a mutation run must never execute them.
+    '^src/session\.rs:.*replace anchored_server_pattern -> String with ',
+    '^src/session\.rs:.*replace regex_escape -> String with ',
+    # Its result decides which directory a worktree cleanup deletes. A mutant
+    # that returns the wrong path can delete a directory outside the project.
+    '^src/vcs/jj\.rs:.*replace absolute_git_dir -> ',
+    '^src/vcs/jj\.rs:.*delete ! in absolute_git_dir$',
     # The default body is `Vec::new()`, so `vec![]` is the same value.
     '^src/vcs/mod\.rs:.*replace Vcs::stranded_work -> Vec<String> with vec!\[\]$',
     # exec's Windows `run` is under `cfg(not(unix))`: mutation runs build on
