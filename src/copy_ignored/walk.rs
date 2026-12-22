@@ -1,8 +1,9 @@
 //! One walk of a directory that holds a skip entry.
 //!
-//! The directory is created first, with the source permissions. A child an entry
-//! names is left out. A real directory with an entry under it is walked the same
-//! way. Anything else is handed whole to the clone the default copy uses.
+//! The source is read first. The directory is created writable, its children are
+//! copied, and it then takes the source mode. A child an entry names is left out.
+//! A real directory with an entry under it is walked the same way. Anything else
+//! is handed whole to the clone the default copy uses.
 
 use std::path::Path;
 
@@ -26,15 +27,8 @@ pub(super) fn copy_partial(ctx: &mut CopyCtx<'_>, rel: &str, src: &Path, dst: &P
 }
 
 fn walk_skipped(ctx: &mut CopyCtx<'_>, rel: &str, src: &Path, dst: &Path, meta: &std::fs::Metadata) -> bool {
-    if std::fs::symlink_metadata(dst).is_err() {
-        match create_with_mode(dst, meta) {
-            Ok(()) => {}
-            Err(err) => {
-                warn_unless_silent(ctx, &format!("could not clone dir {rel}: {err}"));
-                return false;
-            }
-        }
-    }
+    // Read first. A mode applied before the children blocks every create, and a
+    // failed read must not leave the new directory behind.
     let mut children = match std::fs::read_dir(src).and_then(|read| read.collect::<std::io::Result<Vec<_>>>()) {
         Ok(children) => children,
         Err(err) => {
@@ -42,20 +36,30 @@ fn walk_skipped(ctx: &mut CopyCtx<'_>, rel: &str, src: &Path, dst: &Path, meta: 
             return false;
         }
     };
+    let created = std::fs::symlink_metadata(dst).is_err();
+    if created && let Err(err) = create_writable(dst) {
+        warn_unless_silent(ctx, &format!("could not clone dir {rel}: {err}"));
+        return false;
+    }
     children.sort_by_key(|child| child.file_name());
     for child in children {
         if ctx.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-            return true;
+            break;
         }
-        copy_child(ctx, rel, &child);
+        copy_child(ctx, rel, dst, &child);
+    }
+    if created && let Err(err) = std::fs::set_permissions(dst, meta.permissions()) {
+        warn_unless_silent(ctx, &format!("could not clone dir {rel}: {err}"));
+        return false;
     }
     true
 }
 
-fn copy_child(ctx: &mut CopyCtx<'_>, parent: &str, child: &std::fs::DirEntry) {
+fn copy_child(ctx: &mut CopyCtx<'_>, parent: &str, dst_dir: &Path, child: &std::fs::DirEntry) {
+    // `rel` is only for matching and warnings. The copy uses the entry's own path.
     let rel = format!("{parent}/{}", child.file_name().to_string_lossy());
-    let src = ctx.project_dir.join(&rel);
-    let dst = ctx.ws_dir.join(&rel);
+    let src = child.path();
+    let dst = dst_dir.join(child.file_name());
     let meta = match std::fs::symlink_metadata(&src) {
         Ok(meta) => meta,
         Err(err) => {
@@ -64,7 +68,6 @@ fn copy_child(ctx: &mut CopyCtx<'_>, parent: &str, child: &std::fs::DirEntry) {
         }
     };
     if covered(&rel, ctx.entries) {
-        mark_skipped(ctx, &rel, &src);
         return;
     }
     if meta.is_dir() && entry_beneath(&rel, ctx.entries) {
@@ -92,30 +95,25 @@ fn hand_whole(ctx: &CopyCtx<'_>, rel: &str, src: &Path, dst: &Path, ft: std::fs:
     false
 }
 
-fn create_with_mode(dst: &Path, meta: &std::fs::Metadata) -> std::io::Result<()> {
+fn create_writable(dst: &Path) -> std::io::Result<()> {
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::create_dir(dst)?;
-    std::fs::set_permissions(dst, meta.permissions())
+    // Readable only by us before the source mode goes on, so a private folder is never open to others.
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(dst)
 }
 
-fn mark_skipped(ctx: &mut CopyCtx<'_>, rel: &str, src: &Path) {
-    for (hit, entry) in ctx.matched.iter_mut().zip(ctx.entries.iter()) {
-        if *hit {
-            continue;
-        }
-        if crate::skip_copy::covers(&entry.path, rel) {
-            *hit = true;
-        } else if let Some(rest) = entry.path.strip_prefix(rel).and_then(|rest| rest.strip_prefix('/')) {
-            *hit = lexical_exists(src, rest);
-        }
-    }
+/// `path` names something under a directory the git list already showed, and
+/// that something is in `root`. A symlink is not entered, so a path through one
+/// matches nothing. Both ways out of the copy ask this before the warning.
+pub(super) fn in_source(root: &Path, listed: &[String], path: &str) -> bool {
+    let Some((top, _)) = path.split_once('/') else {
+        return false;
+    };
+    listed.iter().any(|file| crate::skip_copy::covers(top, file)) && exists_unfollowed(root, path)
 }
 
-/// `rel` exists under `root` without following a symlink. A link along the way
-/// is not a match, so an entry written inside a link matches nothing.
-fn lexical_exists(root: &Path, rel: &str) -> bool {
+fn exists_unfollowed(root: &Path, rel: &str) -> bool {
     let mut cur = root.to_path_buf();
     let parts: Vec<&str> = rel.split('/').filter(|part| !part.is_empty()).collect();
     for (i, part) in parts.iter().enumerate() {

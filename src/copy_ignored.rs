@@ -8,7 +8,8 @@
 //! A directory that holds a skip entry is walked once. Each child is left out
 //! when an entry names it, entered when it is a real directory with an entry
 //! under it, or handed whole to the same clone the default copy uses. The
-//! directory is created first, with its permissions.
+//! source is read before that directory is created, and its mode is applied
+//! after the children.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -105,23 +106,24 @@ pub(crate) fn read_skip_paths(path: &Path) -> Result<Vec<String>> {
 
 pub(crate) fn copy_gitignored_files(project_dir: &Path, ws_dir: &Path, entries: &[Entry]) -> Result<Vec<SkipHit>> {
     let listed = enumerate_gitignored_files(project_dir)?;
-    // Matches against git's own list need no stat. A skip inside a directory git
-    // named as one path is matched while that directory is walked, below.
-    let mut matched: Vec<bool> = skip_copy::report(entries, &listed).into_iter().map(|hit| hit.matched).collect();
     let files = crate::stale::without_stale_output(&listed);
     if skip_copy::without_skipped(&files, entries).is_empty() && !needs_walk(&files, entries) {
-        return Ok(report(entries, &matched));
+        return Ok(report(project_dir, &listed, entries));
     }
     announce_copy(copy_count(&files, entries));
     let cancelled = AtomicBool::new(false);
     let silent = AtomicBool::new(false);
-    do_copy_files(project_dir, ws_dir, &files, &cancelled, &silent, entries, &mut matched);
-    Ok(report(entries, &matched))
+    do_copy_files(project_dir, ws_dir, &files, &cancelled, &silent, entries);
+    Ok(report(project_dir, &listed, entries))
 }
 
-fn report(entries: &[Entry], matched: &[bool]) -> Vec<SkipHit> {
-    let hits: Vec<SkipHit> =
-        entries.iter().zip(matched).map(|(entry, on)| SkipHit { entry: entry.path.clone(), matched: *on }).collect();
+fn report(project_dir: &Path, listed: &[String], entries: &[Entry]) -> Vec<SkipHit> {
+    let mut hits = skip_copy::report(entries, listed);
+    for (hit, entry) in hits.iter_mut().zip(entries) {
+        if !hit.matched {
+            hit.matched = walk::in_source(project_dir, listed, &entry.path);
+        }
+    }
     for line in skip_copy::flag_warnings(entries, &hits) {
         eprintln!("{line}");
     }
@@ -189,10 +191,9 @@ pub(crate) fn do_copy_files(
     cancelled: &AtomicBool,
     silent: &AtomicBool,
     entries: &[Entry],
-    matched: &mut [bool],
 ) {
     let total = copy_count(files, entries);
-    let mut ctx = CopyCtx { project_dir, ws_dir, entries, matched, cancelled, silent, opts: clonetree::Options::new() };
+    let mut ctx = CopyCtx { project_dir, ws_dir, entries, cancelled, silent, opts: clonetree::Options::new() };
     let top_level = top_level_names(files);
     let mut cloned: HashSet<&str> = HashSet::new();
     let mut done: HashSet<&str> = HashSet::new();
@@ -232,7 +233,6 @@ struct CopyCtx<'a> {
     project_dir: &'a Path,
     ws_dir: &'a Path,
     entries: &'a [Entry],
-    matched: &'a mut [bool],
     cancelled: &'a AtomicBool,
     silent: &'a AtomicBool,
     opts: clonetree::Options,
@@ -788,6 +788,117 @@ mod tests {
         assert_eq!(std::fs::read_to_string(ws.join("vendor/subrepo/extra.rb")).unwrap(), "kept\n");
     }
 
+    /// A directory mode of `0o555` is readable and not writable, as in a Go
+    /// module cache. The copy has to read it before giving the new directory
+    /// that mode, or every child fails to land. `0o000` cannot be read: that is
+    /// reported, and the new directory is not created.
+    #[test]
+    fn a_read_only_directory_keeps_its_children_and_an_unreadable_one_leaves_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "cache/\n");
+        let cache = project.join("cache");
+        write(&cache.join("pkg/mod.txt"), "module\n");
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let (_hold, ws, _) = copy_with(&project, &["cache/pkg/typo".into()]);
+        let copied = std::fs::read_to_string(ws.join("cache/pkg/mod.txt"));
+        let mode = std::fs::symlink_metadata(ws.join("cache")).map(|meta| meta.permissions().mode() & 0o777);
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::set_permissions(ws.join("cache"), std::fs::Permissions::from_mode(0o755));
+        assert_eq!(copied.unwrap(), "module\n");
+        assert_eq!(mode.unwrap(), 0o555, "the walked directory keeps the source mode");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "cache/\n");
+        let cache = project.join("cache");
+        write(&cache.join("keep.txt"), "keep\n");
+        let locked = cache.join("locked");
+        write(&locked.join("file"), "x\n");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let cannot_read = std::fs::read_dir(&locked).is_err();
+        clear_warnings();
+        let (_hold, ws, hits) = copy_with(&project, &["cache/locked/typo".into()]);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::set_permissions(ws.join("cache/locked"), std::fs::Permissions::from_mode(0o755));
+        assert!(!hits[0].matched, "{hits:?}");
+        assert_eq!(std::fs::read_to_string(ws.join("cache/keep.txt")).unwrap(), "keep\n");
+        if cannot_read {
+            assert!(!ws.join("cache/locked").exists(), "an unreadable directory leaves nothing behind");
+            let warnings = take_warnings();
+            assert!(
+                warnings.iter().any(|line| line.contains("could not clone dir") && line.contains("locked")),
+                "{warnings:?}"
+            );
+        }
+    }
+
+    /// Linux allows a file name that is not UTF-8. The copy has to use that
+    /// name, not the replacement character `to_string_lossy` writes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_child_whose_name_is_not_utf8_is_copied() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "cache/\n");
+        let cache = project.join("cache");
+        write(&cache.join("keep.txt"), "keep\n");
+        git(&cache, &["init", "-q"]);
+        let name = std::ffi::OsStr::from_bytes(b"caf\xff.txt");
+        std::fs::write(cache.join(name), b"bytes\n").unwrap();
+
+        let (_hold, ws, _) = copy_with(&project, &["cache/typo".into()]);
+        assert_eq!(std::fs::read(ws.join("cache").join(name)).unwrap(), b"bytes\n");
+        assert_eq!(std::fs::read_to_string(ws.join("cache/keep.txt")).unwrap(), "keep\n");
+    }
+
+    /// The link and a path written through it are both listed. The path is not
+    /// there: `link` is not a directory, and the target is not followed.
+    #[test]
+    fn a_path_through_a_skipped_symlink_matches_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "w/\n");
+        write(&project.join("w/real/a"), "body\n");
+        symlink("real", project.join("w/link")).unwrap();
+
+        let (_hold, ws, hits) = copy_with(&project, &["w/link".into(), "w/link/a".into()]);
+        assert!(!ws.join("w/link").exists(), "the named link stays behind");
+        assert_eq!(std::fs::read_to_string(ws.join("w/real/a")).unwrap(), "body\n");
+        assert_eq!(
+            hits,
+            vec![
+                SkipHit { entry: "w/link".into(), matched: true },
+                SkipHit { entry: "w/link/a".into(), matched: false },
+            ]
+        );
+    }
+
+    /// Skipping a nested repository covers a path inside it. That path still
+    /// matched, whether the repository was the top name or a straggler.
+    #[test]
+    fn a_path_inside_a_skipped_directory_still_matches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "subrepo/\n");
+        let sub = project.join("subrepo");
+        write(&sub.join("tmp/cache"), "temp\n");
+        git(&sub, &["init", "-q"]);
+        let (_hold, ws, hits) = copy_with(&project, &["subrepo".into(), "subrepo/tmp".into()]);
+        assert!(!ws.join("subrepo").exists());
+        assert!(hits.iter().all(|hit| hit.matched), "{hits:?}");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let project = nested_repo(tmp.path());
+        let ws_tmp = tempfile::tempdir().unwrap();
+        let ws = ws_tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join("vendor")).unwrap();
+        let list = skip_copy::combine(&["vendor/subrepo".into(), "vendor/subrepo/tmp".into()], &[]).unwrap();
+        let hits = copy_gitignored_files(&project, &ws, &list).unwrap();
+        assert!(!ws.join("vendor/subrepo").exists());
+        assert!(hits.iter().all(|hit| hit.matched), "{hits:?}");
+    }
+
     /// What one copied path is. Symlinks are not followed.
     #[derive(Debug, PartialEq, Eq)]
     enum Snap {
@@ -871,6 +982,13 @@ mod tests {
         symlink("lib.txt", nested.join("link")).unwrap();
         symlink("nowhere", nested.join("gone")).unwrap();
         git(&nested, &["init", "-q"]);
+        // Read-only, with a file inside. Neither path is a skip prefix (`a`/`b`/`c`
+        // and the fixed skips), so both copies hand the folder to the same clone.
+        use std::os::unix::fs::PermissionsExt;
+        for ro in [root.join("ro"), nested.join("ro")] {
+            write(&ro.join("kept.txt"), "kept\n");
+            std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
         for (parts, kind) in items {
             if parts.is_empty() || parts.iter().any(|part| part.is_empty()) {
                 continue;
@@ -930,6 +1048,12 @@ mod tests {
             let (_skip_hold, skip_ws, _) = copy_with(&project, &skips);
             let expected = without_entries(inventory(&default_ws), &entries);
             let got = inventory(&skip_ws);
+            use std::os::unix::fs::PermissionsExt;
+            for root in [&project, &default_ws, &skip_ws] {
+                for rel in ["w/ro", "w/vendor/sub/ro"] {
+                    let _ = std::fs::set_permissions(root.join(rel), std::fs::Permissions::from_mode(0o755));
+                }
+            }
             proptest::prop_assert_eq!(got, expected);
         }
     }

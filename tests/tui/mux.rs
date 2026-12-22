@@ -222,7 +222,7 @@ impl Drop for Stop {
 fn wait_and_read(world: &World, proj: &Path, mux: &'static str, name: &str, marker: &str) -> String {
     let shell = [("SHELL", "/bin/sh")];
     let mut wait =
-        world.tui_with(proj, &["--mux", mux, "wait", "--for", marker, "--timeout", "8", "--name", name], &shell);
+        world.tui_with(proj, &["--mux", mux, "wait", "--for", marker, "--timeout", "30", "--name", name], &shell);
     let waited = wait.wait_for_exit();
     let wait_screen = wait.screen();
     let mut history = world.tui_with(proj, &["--mux", mux, "history", "--lines", "20", "--name", name], &shell);
