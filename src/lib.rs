@@ -13,6 +13,7 @@ pub mod discover;
 mod divergence;
 pub mod exec;
 mod forget_hint;
+mod generated;
 pub mod home;
 pub mod layout;
 pub mod mise_configs;

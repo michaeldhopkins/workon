@@ -43,6 +43,8 @@ const GIT_CLEAN_FLAGS: &[&str] = &[
     "status.relativePaths=true",
     "-c",
     "status.showUntrackedFiles=all",
+    "-c",
+    "log.showSignature=false",
 ];
 
 /// Record `ws_dir`'s own jj working copy (never the primary checkout) so
@@ -75,12 +77,41 @@ pub(crate) fn record_jj_working_copy_with_timeout(ws_dir: &Path, timeout: Durati
         .env_remove("JJ_PAGER")
         .args(["status"])
         .args(JJ_CLEAN_FLAGS)
-        .arg(r#"--config=templates.commit_summary="commit_id""#)
+        .arg(r#"--config=templates.commit_summary="self.commit_id()""#)
         .timeout(timeout)
         .run()
         .map_err(|err| anyhow::anyhow!("{}", one_line_run_error(&err)))?;
     let stdout = String::from_utf8(output.stdout).map_err(|_| anyhow::anyhow!("`jj status` output was not utf-8"))?;
-    parse::check_jj_status(&stdout, &output.stderr)
+    parse::check_jj_status(&stdout, &output.stderr, |rel| crate::generated::is_unmodified(ws_dir, rel))?;
+    let _ = jj_working_copy_commit_id_with_timeout(ws_dir, timeout)?;
+    Ok(())
+}
+
+/// Read `ws_dir`'s own working-copy commit id via jj's machine output (`-T`).
+pub(crate) fn jj_working_copy_commit_id(ws_dir: &Path) -> Result<String> {
+    jj_working_copy_commit_id_with_timeout(ws_dir, JJ_RECORD_TIMEOUT)
+}
+
+fn jj_working_copy_commit_id_with_timeout(ws_dir: &Path, timeout: Duration) -> Result<String> {
+    if !ws_dir.join(".jj").exists() {
+        bail!("missing .jj directory in {}", sanitize_single_line(&ws_dir.display().to_string()));
+    }
+    let out = Cmd::new("jj")
+        .in_dir(ws_dir)
+        .env_remove("JJ_PAGER")
+        .args(["log", "--ignore-working-copy"])
+        .args(JJ_CLEAN_FLAGS)
+        .args(["--no-graph", "-r", "@", "-T", r#"self.commit_id() ++ "\n""#])
+        .timeout(timeout)
+        .run()
+        .map_err(|err| anyhow::anyhow!("{}", one_line_run_error(&err)))?;
+    let text = String::from_utf8(out.stdout).map_err(|_| anyhow::anyhow!("jj log output was not utf-8"))?;
+    let mut ids = parse::parse_hex_ids(&text, "jj working copy")?;
+    match ids.len() {
+        1 => Ok(ids.remove(0)),
+        0 => bail!("jj working copy resolved to no commit"),
+        n => bail!("unexpected jj working copy commit count: {n}"),
+    }
 }
 
 /// Run `jj` with `--ignore-working-copy` and output-isolation flags, returning raw output.
@@ -124,7 +155,7 @@ pub(crate) fn run_jj_raw_utf8_one_line(dir: &Path, args: &[&str], label: &str) -
 /// Walk `revset`'s commit history via `jj op log` and `--at-operation`, isolated from
 /// user output config and failing closed on any unreadable id or command error.
 pub(crate) fn jj_revset_history_clean(project_dir: &Path, revset: &str) -> Result<Vec<String>> {
-    let op_stdout = run_jj_clean_utf8(project_dir, &["op", "log"], &["--no-graph", "-T", r#"id ++ "\n""#])?;
+    let op_stdout = run_jj_clean_utf8(project_dir, &["op", "log"], &["--no-graph", "-T", r#"self.id() ++ "\n""#])?;
     let op_ids = parse::parse_hex_ids(&op_stdout, "jj op")?;
     if op_ids.is_empty() {
         bail!("jj op log returned no operations");
@@ -138,7 +169,7 @@ pub(crate) fn jj_revset_history_clean(project_dir: &Path, revset: &str) -> Resul
             .env_remove("JJ_PAGER")
             .args(["--at-operation", op_id, "log", "--ignore-working-copy"])
             .args(JJ_CLEAN_FLAGS)
-            .args(["-r", &wrapped, "--no-graph", "-T", r#"commit_id ++ "\n""#])
+            .args(["-r", &wrapped, "--no-graph", "-T", r#"self.commit_id() ++ "\n""#])
             .run()
             .map_err(|err| anyhow::anyhow!("{}", one_line_run_error(&err)))?;
         let text = String::from_utf8(out.stdout).map_err(|_| anyhow::anyhow!("jj log output was not utf-8"))?;
@@ -155,54 +186,48 @@ pub(crate) fn jj_revset_history_clean(project_dir: &Path, revset: &str) -> Resul
     Ok(history)
 }
 
-/// Run read/inspect `git` ignoring user/system config that alters output format, color, or pager.
-pub(crate) fn run_git_clean_raw(dir: &Path, args: &[&str]) -> Result<RunOutput> {
-    Cmd::new("git")
-        .in_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_PAGER")
-        .args(GIT_CLEAN_FLAGS)
-        .args(args)
-        .run()
-        .map_err(|err| anyhow::anyhow!("{}", one_line_run_error(&err)))
+/// The one choke point every teardown/record `git` subprocess goes through.
+/// Keeps user/system config intact (such as `core.excludesFile` and
+/// `safe.directory`) while disabling pager, color, quoting, and signature text.
+fn run_git_cmd(dir: &Path, args: &[&str], stdin: Option<&[u8]>) -> std::result::Result<RunOutput, RunError> {
+    let mut cmd = Cmd::new("git").in_dir(dir).env_remove("GIT_PAGER").args(GIT_CLEAN_FLAGS).args(args);
+    if let Some(bytes) = stdin {
+        cmd = cmd.stdin(bytes);
+    }
+    cmd.run()
 }
 
-/// Run read/inspect `git` cleanly and decode UTF-8 stdout, failing on non-UTF-8.
+/// Run `git` with machine-output overrides, returning raw output.
+pub(crate) fn run_git_clean_raw(dir: &Path, args: &[&str]) -> Result<RunOutput> {
+    run_git_cmd(dir, args, None).map_err(|err| anyhow::anyhow!("{}", one_line_run_error(&err)))
+}
+
+/// Run `git` cleanly and decode UTF-8 stdout, failing on non-UTF-8.
 pub(crate) fn run_git_clean_utf8(dir: &Path, args: &[&str]) -> Result<String> {
     let out = run_git_clean_raw(dir, args)?;
+    String::from_utf8(out.stdout).map_err(|_| anyhow::anyhow!("git output was not utf-8"))
+}
+
+/// Run `git` cleanly with `stdin` bytes and decode UTF-8 stdout.
+pub(crate) fn run_git_clean_stdin_utf8(dir: &Path, args: &[&str], stdin: &[u8]) -> Result<String> {
+    let out = run_git_cmd(dir, args, Some(stdin)).map_err(|err| anyhow::anyhow!("{}", one_line_run_error(&err)))?;
     String::from_utf8(out.stdout).map_err(|_| anyhow::anyhow!("git output was not utf-8"))
 }
 
 /// Check `git merge-base --is-ancestor`, distinguishing exit 1 ("not an ancestor")
 /// from real errors (e.g. exit 128 on corrupt objects).
 pub(crate) fn run_git_clean_is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
-    let res = Cmd::new("git")
-        .in_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_PAGER")
-        .args(GIT_CLEAN_FLAGS)
-        .args(["merge-base", "--is-ancestor", ancestor, descendant])
-        .run();
-    match res {
+    match run_git_cmd(dir, &["merge-base", "--is-ancestor", ancestor, descendant], None) {
         Ok(_) => Ok(true),
         Err(RunError::NonZeroExit { status, .. }) if status.code() == Some(1) => Ok(false),
         Err(err) => bail!("{}", one_line_run_error(&err)),
     }
 }
 
-/// Run mutating `git` (e.g. `commit`/`branch`) keeping user identity config while
+/// Run mutating `git` (e.g. `commit`/`branch`) keeping user config while
 /// disabling color and pager, surfacing any failure as a single-line error.
 pub(crate) fn run_git_one_line(dir: &Path, args: &[&str]) -> Result<()> {
-    Cmd::new("git")
-        .in_dir(dir)
-        .env_remove("GIT_PAGER")
-        .args(["--no-pager", "-c", "color.ui=never"])
-        .args(args)
-        .run()
-        .map(|_| ())
-        .map_err(|err| anyhow::anyhow!("{}", one_line_run_error(&err)))
+    run_git_cmd(dir, args, None).map(|_| ()).map_err(|err| anyhow::anyhow!("{}", one_line_run_error(&err)))
 }
 
 /// Format any subprocess failure as one clean terminal-safe line.
@@ -432,6 +457,43 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let err = record_jj_working_copy(tmp.path()).unwrap_err().to_string();
         assert!(err.contains("missing .jj directory"), "{err}");
+    }
+
+    #[test]
+    fn jj_working_copy_commit_id_reads_commit_id_past_template_alias() {
+        if !vcs_runner::jj_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        Command::new("jj")
+            .args(["git", "init"])
+            .current_dir(tmp.path())
+            .env("HOME", tmp.path())
+            .env("XDG_CONFIG_HOME", tmp.path())
+            .env_remove("JJ_CONFIG")
+            .output()
+            .unwrap();
+        Command::new("jj")
+            .args(["config", "set", "--repo", "template-aliases.commit_id", "\"SHADOWED\""])
+            .current_dir(tmp.path())
+            .env("HOME", tmp.path())
+            .env("XDG_CONFIG_HOME", tmp.path())
+            .env_remove("JJ_CONFIG")
+            .output()
+            .unwrap();
+        record_jj_working_copy(tmp.path()).unwrap();
+        let first = jj_working_copy_commit_id(tmp.path()).unwrap();
+        assert!(first.len() >= 4 && first.bytes().all(|b| b.is_ascii_hexdigit()), "{first}");
+
+        std::fs::write(tmp.path().join("notes.txt"), "draft 1\n").unwrap();
+        record_jj_working_copy(tmp.path()).unwrap();
+        let second = jj_working_copy_commit_id(tmp.path()).unwrap();
+        assert_ne!(first, second);
+
+        std::fs::write(tmp.path().join("notes.txt"), "final version\n").unwrap();
+        record_jj_working_copy(tmp.path()).unwrap();
+        let third = jj_working_copy_commit_id(tmp.path()).unwrap();
+        assert_ne!(second, third);
     }
 
     #[test]

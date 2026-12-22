@@ -25,7 +25,7 @@ pub struct Prepared {
 /// the same way attach does. Anywhere else, only a hook leaked by a parent Rails
 /// session is removed. Mise's environment is not added to a plain session.
 pub fn for_launch(dir: &Path) -> Result<Prepared> {
-    let session = crate::workspace::read_meta(dir).session_env;
+    let session: HashMap<String, String> = crate::generated::read_meta(dir).session_env.into_iter().collect();
     if session.contains_key(SUFFIX_VAR) {
         return prepared(dir);
     }
@@ -36,7 +36,7 @@ pub fn for_launch(dir: &Path) -> Result<Prepared> {
 /// Mise env plus `.workon.json`, with the Rails hook refreshed or stripped.
 pub(crate) fn prepared(ws_dir: &Path) -> Result<Prepared> {
     let mise = crate::mise_env::mise_env("mise", ws_dir);
-    let session = crate::workspace::read_meta(ws_dir).session_env;
+    let session: HashMap<String, String> = crate::generated::read_meta(ws_dir).session_env.into_iter().collect();
     let process_rubyopt = std::env::var("RUBYOPT").ok();
     let script = if session.contains_key(SUFFIX_VAR) {
         Some(

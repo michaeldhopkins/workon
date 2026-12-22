@@ -158,3 +158,11 @@ test = "tests/tui/mod.rs::w_jj_save_prompt_keeps_late_file_written_at_prompt"
 [[pty]]
 what = "-w in a git repo keeps a late file written while waiting at the stranded-work prompt"
 test = "tests/tui/mod.rs::w_git_save_prompt_keeps_late_file_written_at_stranded_prompt"
+
+[[pty]]
+what = "-w in a jj repo keeps the workspace when an already-changed file is edited in place while waiting at each prompt"
+test = "tests/tui/mod.rs::w_prompt_edit_in_place_keeps_workspace_jj"
+
+[[pty]]
+what = "-w in a git repo keeps the workspace when an already-changed file is edited in place while waiting at each prompt"
+test = "tests/tui/mod.rs::w_prompt_edit_in_place_keeps_workspace_git"

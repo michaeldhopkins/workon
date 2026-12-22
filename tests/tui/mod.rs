@@ -479,3 +479,67 @@ fn w_git_save_prompt_keeps_late_file_written_at_stranded_prompt() {
     assert_ne!(tui.wait_for_exit_code(), 0, "{}", tui.screen());
     assert!(ws_dir.join("late.txt").is_file(), "late.txt written at git stranded prompt must not be lost");
 }
+
+#[test]
+fn w_prompt_edit_in_place_keeps_workspace_jj() {
+    if jj_bin().is_none() {
+        return;
+    }
+    for (stranded, answer) in [(false, "y\r"), (false, "n\r"), (true, "y\r"), (true, "n\r")] {
+        let Some((world, proj)) = jj_world() else { return };
+        let on_launch = if stranded {
+            "printf 'orphan\\n' > orphan.txt && jj new main -m stranded && printf 'draft 1\\n' > notes.txt"
+        } else {
+            "printf 'draft 1\\n' > notes.txt"
+        };
+        world.stubs.set("zellij", &zellij_that(on_launch, NO_SESSIONS));
+
+        let mut tui = world.tui(&proj, &["-w"]);
+        if stranded {
+            tui.wait_for_text("stranded:");
+        }
+        tui.wait_for_text("changed:  notes.txt");
+        tui.wait_for_text("? [Y/n]");
+        let ws_dir = world.stubs.call("zellij", "--new-session-with-layout").cwd;
+        std::fs::write(ws_dir.join("notes.txt"), "final version\n").unwrap();
+        tui.press(answer);
+
+        assert_ne!(tui.wait_for_exit_code(), 0, "stranded={stranded} answer={answer:?}\n{}", tui.screen());
+        assert_eq!(
+            std::fs::read_to_string(ws_dir.join("notes.txt")).unwrap(),
+            "final version\n",
+            "stranded={stranded} answer={answer:?}: edited file lost"
+        );
+    }
+}
+
+#[test]
+fn w_prompt_edit_in_place_keeps_workspace_git() {
+    for (stranded, answer) in [(false, "y\r"), (false, "n\r"), (true, "y\r"), (true, "n\r")] {
+        let world = World::new();
+        let proj = world.project(&[("README.md", "hello\n")]);
+        let on_launch = if stranded {
+            "printf 'orphan\\n' > orphan.txt && git add orphan.txt && git commit -m stranded && git checkout --detach origin/main && printf 'draft 1\\n' > notes.txt"
+        } else {
+            "printf 'draft 1\\n' > notes.txt"
+        };
+        world.stubs.set("zellij", &zellij_that(on_launch, NO_SESSIONS));
+
+        let mut tui = world.tui(&proj, &["-w"]);
+        if stranded {
+            tui.wait_for_text("stranded:");
+        }
+        tui.wait_for_text("changed:  notes.txt");
+        tui.wait_for_text("? [Y/n]");
+        let ws_dir = world.stubs.call("zellij", "--new-session-with-layout").cwd;
+        std::fs::write(ws_dir.join("notes.txt"), "final version\n").unwrap();
+        tui.press(answer);
+
+        assert_ne!(tui.wait_for_exit_code(), 0, "stranded={stranded} answer={answer:?}\n{}", tui.screen());
+        assert_eq!(
+            std::fs::read_to_string(ws_dir.join("notes.txt")).unwrap(),
+            "final version\n",
+            "stranded={stranded} answer={answer:?}: edited file lost"
+        );
+    }
+}

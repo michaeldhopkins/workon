@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::copy_ignored::CopyIgnored;
@@ -6,11 +6,11 @@ use crate::copy_ignored::CopyIgnored;
 use anyhow::{bail, Context, Result};
 use clap_complete::engine::CompletionCandidate;
 use rand::Rng;
-use serde::{Deserialize, Serialize};
 
 use crate::claude_trust;
 use crate::deps;
 use crate::discover::{self, WsRef};
+use crate::generated::{read_meta, write_meta, WorkspaceMeta, ENV_TEST_LOCAL, WORKON_JSON};
 use crate::layout::{self, Config, ResolvedLayout};
 use crate::not_ready;
 use crate::predestroy::Gate;
@@ -19,19 +19,6 @@ use crate::save_prompt::{resolve_unsaved_work, SaveMode, SaveVerdict, TeardownTa
 use crate::session;
 use crate::stale;
 use crate::vcs::Vcs;
-
-/// The per-workspace test DB env file. Workon writes it on setup and excludes
-/// it from the VCS — it must never be tracked or auto-saved as a real change.
-const ENV_TEST_LOCAL: &str = ".env.test.local";
-
-/// Per-workspace provenance file, written by `provision` inside the worktree.
-/// Holds only what provision chose or did and can't be inferred later. Removed
-/// with the worktree on teardown. See specs/non-interactive-workspaces.md.
-const WORKON_JSON: &str = ".workon.json";
-
-/// Files workon generates inside a workspace; ignored when deciding whether the
-/// workspace has meaningful changes worth offering to save.
-const GENERATED_FILES: &[&str] = &[ENV_TEST_LOCAL, ".env.testing", WORKON_JSON];
 
 /// The one agent whose on-disk session storage workon knows how to relocate.
 /// Which args an agent takes is config data now, but *where it keeps
@@ -76,56 +63,6 @@ struct Workspace {
     failed_steps: Vec<String>,
     /// Skip-list rows for `create --json`. Empty when the list was not applied.
     skip_copy: Vec<crate::skip_copy::SkipHit>,
-}
-
-/// On-disk contents of `.workon.json`. Every field is written explicitly (as
-/// `null` when absent) so the file is self-describing; missing fields on read
-/// (an older or partial file) decode to `None`.
-#[derive(Serialize, Deserialize, Default)]
-pub(crate) struct WorkspaceMeta {
-    #[serde(default)]
-    base: Option<String>,
-    #[serde(default)]
-    config: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    resources: Vec<Resource>,
-    #[serde(default)]
-    env: HashMap<String, String>,
-    /// Vars a provisioner asked to inject into the workspace session (not a
-    /// file); merged with mise env on attach. See `provision::Setup::session_env`.
-    #[serde(default)]
-    pub(crate) session_env: HashMap<String, String>,
-    /// Legacy single-DB field, read for back-compat and mapped to a
-    /// `PostgresDb` resource on load; new files write `resources` instead.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    created_db: Option<String>,
-}
-
-/// Atomically write `.workon.json` into the worktree (temp file + rename, the
-/// same recipe `claude_trust` uses) so a crash can't leave a torn file.
-fn write_meta(ws_dir: &Path, meta: &WorkspaceMeta) -> Result<()> {
-    let path = ws_dir.join(WORKON_JSON);
-    let json = serde_json::to_string_pretty(meta)?;
-    let tmp = tempfile::NamedTempFile::new_in(ws_dir)?;
-    std::fs::write(tmp.path(), json.as_bytes())?;
-    tmp.persist(&path)?;
-    Ok(())
-}
-
-/// Read `.workon.json` back. A missing file (older workspace, or none written)
-/// or a malformed one decodes to all-`None` — teardown then skips save
-/// detection rather than acting on bad provenance.
-pub(crate) fn read_meta(ws_dir: &Path) -> WorkspaceMeta {
-    let path = ws_dir.join(WORKON_JSON);
-    let Ok(content) = std::fs::read_to_string(&path) else {
-        return WorkspaceMeta::default();
-    };
-    serde_json::from_str(&content).unwrap_or_else(|e| {
-        eprintln!("workon: ignoring malformed {}: {e}", path.display());
-        WorkspaceMeta::default()
-    })
 }
 
 pub(crate) fn recorded_name(ws_dir: &Path) -> Option<String> {
@@ -272,6 +209,7 @@ fn provision_copied(
     let mut env: Vec<(String, String)> = Vec::new();
     let mut session_env: Vec<(String, String)> = Vec::new();
     let mut failed_steps = Vec::new();
+    let mut generated_hashes = BTreeMap::new();
     for p in provisioners {
         if p.detect(&ws_dir) {
             match p.setup(&ctx) {
@@ -284,7 +222,8 @@ fn provision_copied(
                         // (Rails/dotenv -> .env.test.local, Laravel -> .env.testing).
                         let file = s.env_file.as_deref().unwrap_or(ENV_TEST_LOCAL);
                         let path = ws_dir.join(file);
-                        if provision::write_env_file(&path, &s.env).is_ok() {
+                        if let Ok(written) = provision::write_env_file(&path, &s.env) {
+                            generated_hashes.insert(file.to_string(), crate::trust::sha256_hex(written.as_bytes()));
                             vcs.ignore_generated_file(project_dir, &ws_dir, file);
                         }
                         env.extend(s.env);
@@ -306,6 +245,8 @@ fn provision_copied(
         env: env.into_iter().collect(),
         session_env: session_env.into_iter().collect(),
         created_db: None,
+        generated_hashes,
+        meta_sha256: None,
     };
     match write_meta(&ws_dir, &meta) {
         Ok(()) => vcs.ignore_generated_file(project_dir, &ws_dir, WORKON_JSON),
@@ -399,7 +340,7 @@ fn teardown(
     gate.check(&ws.project_dir, &ws.ws_dir)?;
     let target =
         TeardownTarget { ws_id: &ws.ws_id, base: ws.base.as_deref(), project_dir: &ws.project_dir, ws_dir: &ws.ws_dir };
-    let saved = match resolve_unsaved_work(&target, &save, vcs, GENERATED_FILES) {
+    let saved = match resolve_unsaved_work(&target, &save, vcs) {
         SaveVerdict::Saved(names) => names,
         SaveVerdict::NothingToSave => Vec::new(),
         SaveVerdict::Unknown(reason) => bail!("{reason}"),
@@ -836,9 +777,9 @@ mod tests {
             config: Some("opencode".to_string()),
             name: Some("fix bug".to_string()),
             resources: vec![Resource::PostgresDb { name: "acme_ws_abc_test".into() }],
-            env: HashMap::from([("DATABASE_URL".to_string(), "postgresql://localhost/acme_ws_abc_test".to_string())]),
-            session_env: HashMap::from([("MIX_TEST_PARTITION".to_string(), "_ws_abc".to_string())]),
-            created_db: None,
+            env: BTreeMap::from([("DATABASE_URL".to_string(), "postgresql://localhost/acme_ws_abc_test".to_string())]),
+            session_env: BTreeMap::from([("MIX_TEST_PARTITION".to_string(), "_ws_abc".to_string())]),
+            ..Default::default()
         };
         write_meta(tmp.path(), &meta).unwrap();
 
@@ -863,7 +804,7 @@ mod tests {
         write_meta(
             tmp.path(),
             &WorkspaceMeta {
-                session_env: HashMap::from([("MIX_TEST_PARTITION".to_string(), "_ws_abc".to_string())]),
+                session_env: BTreeMap::from([("MIX_TEST_PARTITION".to_string(), "_ws_abc".to_string())]),
                 ..Default::default()
             },
         )
@@ -905,9 +846,9 @@ mod tests {
         // Teardown's changed-file filter must skip every file workon generates
         // (.workon.json, .env.test.local, and Laravel's .env.testing), else it
         // would look like unsaved work worth prompting to save.
-        assert!(GENERATED_FILES.contains(&WORKON_JSON));
-        assert!(GENERATED_FILES.contains(&ENV_TEST_LOCAL));
-        assert!(GENERATED_FILES.contains(&".env.testing"));
+        assert!(crate::generated::FILES.contains(&WORKON_JSON));
+        assert!(crate::generated::FILES.contains(&ENV_TEST_LOCAL));
+        assert!(crate::generated::FILES.contains(&crate::generated::ENV_TESTING));
     }
 
     #[test]
@@ -1669,9 +1610,7 @@ mod tests {
                 config: Some("opencode".into()),
                 name: Some("Fix Bug".into()),
                 resources: vec![Resource::PostgresDb { name: "myproj_ws_abc123_test".into() }],
-                env: HashMap::new(),
-                session_env: HashMap::new(),
-                created_db: None,
+                ..Default::default()
             },
         )
         .unwrap();

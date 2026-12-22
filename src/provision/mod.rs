@@ -312,10 +312,13 @@ pub(crate) fn merge_env(existing: &str, vars: &[(String, String)]) -> String {
 }
 
 /// Merge `vars` into the dotenv file at `path`, creating it when absent and
-/// keeping any other settings a copied gitignored file already held.
-pub(crate) fn write_env_file(path: &Path, vars: &[(String, String)]) -> std::io::Result<()> {
+/// keeping any other settings a copied gitignored file already held. Returns
+/// the exact text written so callers can record its digest.
+pub(crate) fn write_env_file(path: &Path, vars: &[(String, String)]) -> std::io::Result<String> {
     let existing = std::fs::read_to_string(path).unwrap_or_default();
-    std::fs::write(path, merge_env(&existing, vars))
+    let content = merge_env(&existing, vars);
+    std::fs::write(path, &content)?;
+    Ok(content)
 }
 
 /// The ordered provisioner registry. Order matters (future: venv repair before

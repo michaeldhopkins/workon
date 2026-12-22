@@ -44,48 +44,48 @@ pub(crate) fn check_full_sparse_tree(stdout: &str) -> Result<()> {
     bail!("sparse workspace patterns are active ({})", sanitize_single_line(&patterns.join(", ")));
 }
 
-/// Detect an `Untracked paths:` section in `jj status` stdout.
-pub(crate) fn untracked_paths_reason(stdout: &str) -> Option<String> {
+/// Detect an `Untracked paths:` section in `jj status` stdout. Requires at
+/// least one `? ` line after the heading so a tracked filename containing
+/// `\nUntracked paths:` never triggers a false positive, and skips paths
+/// matched by `is_unmodified_generated`.
+pub(crate) fn untracked_paths_reason(
+    stdout: &str,
+    mut is_unmodified_generated: impl FnMut(&str) -> bool,
+) -> Option<String> {
     let mut in_untracked = false;
     let mut paths = Vec::new();
     for raw in stdout.lines() {
-        let clean = sanitize_single_line(raw);
         if !in_untracked {
-            if clean == "Untracked paths:" {
+            if raw == "Untracked paths:" {
                 in_untracked = true;
             }
             continue;
         }
         if let Some(rest) = raw.strip_prefix("? ") {
-            let path = sanitize_single_line(rest);
-            if !path.is_empty() {
-                paths.push(path);
+            if is_unmodified_generated(rest) {
+                continue;
             }
-        } else if !clean.is_empty() {
-            break;
+            let path = sanitize_single_line(rest);
+            paths.push(if path.is_empty() { "(whitespace path)".to_string() } else { path });
+        } else if !raw.trim().is_empty() {
+            in_untracked = false;
         }
     }
-    if !in_untracked {
-        return None;
-    }
-    if paths.is_empty() {
-        Some("untracked files not snapshotted by jj".to_string())
-    } else {
-        Some(format!("untracked files not snapshotted by jj: {}", paths.join(", ")))
-    }
+    (!paths.is_empty()).then(|| format!("untracked files not snapshotted by jj: {}", paths.join(", ")))
 }
 
 /// Verify `jj status` output completed cleanly with no refused snapshot or
 /// untracked paths.
-pub(crate) fn check_jj_status(stdout: &str, stderr: &str) -> Result<()> {
+pub(crate) fn check_jj_status(
+    stdout: &str,
+    stderr: &str,
+    is_unmodified_generated: impl FnMut(&str) -> bool,
+) -> Result<()> {
     if let Some(reason) = refused_snapshot_reason(stderr) {
         bail!("{reason}");
     }
-    if let Some(reason) = untracked_paths_reason(stdout) {
+    if let Some(reason) = untracked_paths_reason(stdout, is_unmodified_generated) {
         bail!("{reason}");
-    }
-    if !stdout.lines().any(|line| line.starts_with("Working copy")) {
-        bail!("unexpected `jj status` output");
     }
     Ok(())
 }
@@ -174,11 +174,20 @@ fn split_nul_terminated_bytes<'a>(bytes: &'a [u8], context: &str) -> Result<Vec<
     Ok(body.split(|&b| b == b'\0').collect())
 }
 
-/// Parse `git status --porcelain=v1 -uall -z` bytes, rejecting any malformed,
-/// non-UTF-8, or truncated entry.
-pub(crate) fn parse_git_status_z(bytes: &[u8]) -> Result<Vec<String>> {
+/// One record from `git status --porcelain=v1 -uall -z`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GitStatusEntry {
+    pub x: u8,
+    pub y: u8,
+    pub path: String,
+    pub old_path: Option<String>,
+}
+
+/// Parse `git status --porcelain=v1 -uall -z` bytes into structured records,
+/// rejecting any malformed, non-UTF-8, or truncated entry.
+pub(crate) fn parse_git_status_entries_z(bytes: &[u8]) -> Result<Vec<GitStatusEntry>> {
     let entries = split_nul_terminated_bytes(bytes, "git status")?;
-    let mut paths = Vec::new();
+    let mut out = Vec::new();
     let mut i = 0;
     while i < entries.len() {
         let entry = entries[i];
@@ -193,9 +202,8 @@ pub(crate) fn parse_git_status_z(bytes: &[u8]) -> Result<Vec<String>> {
         if path.is_empty() {
             bail!("empty path in git status");
         }
-        paths.push(path.to_string());
         i += 1;
-        if x == b'R' || x == b'C' {
+        let old_path = if x == b'R' || x == b'C' {
             let Some(old_bytes) = entries.get(i) else {
                 bail!("truncated rename in git status");
             };
@@ -205,9 +213,19 @@ pub(crate) fn parse_git_status_z(bytes: &[u8]) -> Result<Vec<String>> {
                 bail!("empty rename source in git status");
             }
             i += 1;
-        }
+            Some(old.to_string())
+        } else {
+            None
+        };
+        out.push(GitStatusEntry { x, y, path: path.to_string(), old_path });
     }
-    Ok(paths)
+    Ok(out)
+}
+
+/// Parse `git status --porcelain=v1 -uall -z` paths, rejecting any malformed,
+/// non-UTF-8, or truncated entry.
+pub(crate) fn parse_git_status_z(bytes: &[u8]) -> Result<Vec<String>> {
+    Ok(parse_git_status_entries_z(bytes)?.into_iter().map(|e| e.path).collect())
 }
 
 /// Parse `git diff --name-status -z` bytes, rejecting unknown status codes or
@@ -280,15 +298,29 @@ mod tests {
     }
 
     #[test]
-    fn check_jj_status_rejects_untracked_refused_and_missing_marker() {
-        assert!(check_jj_status("The working copy has no changes.\nWorking copy  (@) : abcdef\n", "").is_ok());
+    fn check_jj_status_rejects_untracked_refused_and_requires_question_line() {
+        assert!(
+            check_jj_status("The working copy has no changes.\nWorking copy  (@) : abcdef\n", "", |_| false).is_ok()
+        );
+        // Empty `Untracked paths:` heading (e.g. from filename "foo\nUntracked paths:") does not trigger.
+        let fake_heading = "Working copy changes:\nA foo\nUntracked paths:\nWorking copy  (@) : abcdef\n";
+        assert!(check_jj_status(fake_heading, "", |_| false).is_ok());
+        // Fake heading before a real Untracked paths section does not mask the real one.
+        let fake_then_real = "Working copy changes:\nA foo\nUntracked paths:\nM bar\nUntracked paths:\n? real.txt\n";
+        let err = check_jj_status(fake_then_real, "", |_| false).unwrap_err().to_string();
+        assert!(err.contains("real.txt"), "{err}");
+
         let untracked = "Working copy  (@) : abcdef\nUntracked paths:\n? new2.txt\n";
-        let err = check_jj_status(untracked, "").unwrap_err().to_string();
+        let err = check_jj_status(untracked, "", |_| false).unwrap_err().to_string();
         assert!(err.contains("new2.txt"), "{err}");
         let untracked_middle = "Untracked paths:\n? a.txt\n? b.txt\nWorking copy  (@) : abcdef\n";
-        let err = check_jj_status(untracked_middle, "").unwrap_err().to_string();
+        let err = check_jj_status(untracked_middle, "", |_| false).unwrap_err().to_string();
         assert!(err.contains("a.txt") && err.contains("b.txt"), "{err}");
-        assert!(check_jj_status("", "").is_err());
+        // Unmodified generated file is ignored when predicate returns true.
+        assert!(check_jj_status("Untracked paths:\n? .workon.json\n", "", |p| p == ".workon.json").is_ok());
+        // Whitespace-only untracked path is still caught.
+        let ws_err = check_jj_status("Untracked paths:\n?  \n", "", |_| false).unwrap_err().to_string();
+        assert!(ws_err.contains("untracked files not snapshotted by jj:"), "{ws_err}");
     }
 
     #[test]
@@ -400,10 +432,23 @@ mod tests {
                 stdout.push('\n');
             }
             stdout.push_str("Working copy  (@) : deadbeef\n");
-            let reason = untracked_paths_reason(&stdout).expect("untracked detected");
+            let reason = untracked_paths_reason(&stdout, |_| false).expect("untracked detected");
             for f in &files {
                 prop_assert!(reason.contains(f), "{reason} missing {f}");
             }
+        }
+
+        #[test]
+        fn untracked_paths_requires_question_line_and_honors_ignore_predicate(
+            prefix in "[a-zA-Z0-9 ._-]{0,20}",
+            ignored in "[a-z0-9._-]{1,12}",
+        ) {
+            let without_question = format!("Working copy changes:\nA {prefix}\nUntracked paths:\nWorking copy  (@) : deadbeef\n");
+            prop_assert_eq!(untracked_paths_reason(&without_question, |_| false), None);
+
+            let only_ignored = format!("Untracked paths:\n? {ignored}\n");
+            prop_assert_eq!(untracked_paths_reason(&only_ignored, |p| p == ignored), None);
+            prop_assert!(untracked_paths_reason(&only_ignored, |_| false).is_some());
         }
 
         #[test]

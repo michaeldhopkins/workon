@@ -90,6 +90,7 @@ owed = []
   "git_status_z_round_trips_and_consumes_renames",
   "git_diff_name_status_z_round_trips_entries",
   "untracked_paths_reason_captures_every_untracked_file",
+  "untracked_paths_requires_question_line_and_honors_ignore_predicate",
   "hex_id_parser_accepts_only_valid_ids",
 ]
 "src/zellij_reply.rs" = ["a_listing_finds_exactly_the_sessions_named_first_on_a_line"]
@@ -97,6 +98,7 @@ owed = []
 [effectful]
 "src/divergence.rs" = "runs jj to read one workspace's stack; stack_touches_divergence and the stack revset have properties divergence_outside_the_stack_leaves_the_workspace_active, one_stack_change_id_among_divergent_ids_is_enough and a_workspace_name_round_trips_through_the_revset_string"
 "src/exec.rs" = "replaces the process with the user's command in the workspace"
+"src/generated.rs" = "reads and writes .workon.json and verifies generated files on disk; seal_meta and verified_generated_hashes have property sealed_meta_round_trips_and_rejects_any_edit"
 "src/background.rs" = "deletes a directory on a background thread"
 "src/claude_trust.rs" = "reads and rewrites ~/.claude.json"
 "src/fuzz_api.rs" = "fuzzing shims compiled only under --cfg fuzzing; the fuzz targets are its properties"
@@ -122,6 +124,7 @@ owed = []
 "src/trust.rs" = "reads and writes the trust manifest and the configs it hashes"
 "src/vcs/git.rs" = "runs git"
 "src/vcs/jj.rs" = "runs jj and git"
+"src/vcs/jj_stack.rs" = "runs jj to read unsaved stack diffs, commit metadata, and per-workspace orphans"
 "src/vcs/record.rs" = "runs jj status and git status/commit/branch; sanitize_single_line, flatten_stderr and refused_snapshot_reason have properties sanitize_single_line_strips_newlines_controls_and_escapes, flattened_error_is_always_a_single_clean_line and refused_snapshot_reason_detects_refusals_past_earlier_warnings"
 "src/vcs/trunk.rs" = "runs jj; its one pure function, unresolved_trunk, has the property the_unresolved_trunk_error_matches_what_the_repo_holds"
 "src/vcs/mod.rs" = "detects the repository's VCS and edits .git/info/exclude"

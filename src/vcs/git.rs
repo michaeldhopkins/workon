@@ -1,9 +1,13 @@
+use std::io::ErrorKind;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
+use sha2::{Digest, Sha256};
 use vcs_runner::{run_git, run_git_utf8};
 
 use super::{detect_git_remote, parse, path_str, record, StrandedCommit, Vcs};
+
+const HASH_OBJECT_BATCH: usize = 256;
 
 pub struct GitBackend;
 
@@ -24,6 +28,66 @@ impl GitBackend {
         )?;
         Ok(if contained.trim().is_empty() { ahead } else { Vec::new() })
     }
+
+    fn inspect_unnamed(&self, base: &str, ws_dir: &Path) -> Result<(Vec<String>, Vec<StrandedCommit>)> {
+        let unnamed = self.unnamed_commits(base, ws_dir)?;
+        if unnamed.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let diff_out = record::run_git_clean_raw(
+            ws_dir,
+            &["diff", "--no-ext-diff", "--color=never", "--name-status", "-z", &format!("{base}...HEAD")],
+        )?;
+        let mut diff_files = parse::parse_git_diff_name_status_z(&diff_out.stdout)?;
+        if diff_files.is_empty() {
+            for sha in &unnamed {
+                let per = record::run_git_clean_raw(
+                    ws_dir,
+                    &["diff-tree", "-m", "--no-commit-id", "--name-status", "-r", "-z", sha],
+                )?;
+                diff_files.extend(parse::parse_git_diff_name_status_z(&per.stdout)?);
+            }
+        }
+        if !diff_files.is_empty() {
+            return Ok((diff_files, Vec::new()));
+        }
+        let mut commits = Vec::new();
+        for sha in &unnamed {
+            let contained = record::run_git_clean_utf8(
+                ws_dir,
+                &["for-each-ref", "--contains", sha, "--format=%(refname)", "refs/heads", "refs/remotes"],
+            )?;
+            if contained.trim().is_empty() {
+                let log_out = record::run_git_clean_raw(ws_dir, &["log", "-1", "-z", "--format=%h%x00%s", sha])?;
+                commits.push(parse::parse_git_stranded_record(&log_out.stdout)?);
+            }
+        }
+        Ok((Vec::new(), commits))
+    }
+}
+
+fn feed_field(hasher: &mut Sha256, tag: &[u8], data: &[u8]) {
+    hasher.update(tag);
+    hasher.update((data.len() as u64).to_le_bytes());
+    hasher.update(data);
+}
+
+fn hash_regular_paths(ws_dir: &Path, paths: &[&str], hasher: &mut Sha256) -> Result<()> {
+    for chunk in paths.chunks(HASH_OBJECT_BATCH) {
+        let mut args = vec!["hash-object", "--no-filters", "--"];
+        args.extend(chunk);
+        let out = record::run_git_clean_utf8(ws_dir, &args)?;
+        let oids: Vec<&str> = out.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        if oids.len() != chunk.len() {
+            bail!("git hash-object returned {} hashes for {} files", oids.len(), chunk.len());
+        }
+        for (path, oid) in chunk.iter().zip(oids) {
+            parse::validate_hex_id(oid, "git hash-object")?;
+            feed_field(hasher, b"file", path.as_bytes());
+            feed_field(hasher, b"oid", oid.as_bytes());
+        }
+    }
+    Ok(())
 }
 
 impl Vcs for GitBackend {
@@ -59,35 +123,73 @@ impl Vcs for GitBackend {
         Ok(())
     }
 
+    fn workspace_state(&self, _ws_id: &str, _project_dir: &Path, ws_dir: &Path) -> Result<String> {
+        let head_raw = record::run_git_clean_utf8(ws_dir, &["rev-parse", "HEAD"])?;
+        let head = head_raw.trim();
+        parse::validate_hex_id(head, "git HEAD")?;
+
+        let status_out = record::run_git_clean_raw(ws_dir, &["status", "--porcelain=v1", "-uall", "-z"])?;
+        let entries = parse::parse_git_status_entries_z(&status_out.stdout)?;
+
+        let mut hasher = Sha256::new();
+        feed_field(&mut hasher, b"head", head.as_bytes());
+        feed_field(&mut hasher, b"status", &status_out.stdout);
+
+        if entries.iter().any(|e| e.x != b' ' && e.x != b'?') {
+            let staged = record::run_git_clean_raw(ws_dir, &["diff-index", "--cached", "--raw", "-z", "HEAD"])?;
+            feed_field(&mut hasher, b"staged", &staged.stdout);
+        }
+
+        let mut regular_paths: Vec<&str> = Vec::new();
+        for entry in &entries {
+            let full = ws_dir.join(&entry.path);
+            match std::fs::symlink_metadata(&full) {
+                Err(err)
+                    if err.kind() == ErrorKind::NotFound
+                        && (entry.y == b'D' || (entry.x == b'D' && entry.y == b' ')) =>
+                {
+                    feed_field(&mut hasher, b"deleted", entry.path.as_bytes());
+                }
+                Err(err) => {
+                    bail!("cannot read {}: {err}", record::sanitize_single_line(&entry.path));
+                }
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let target = std::fs::read_link(&full)?;
+                    let out = record::run_git_clean_stdin_utf8(
+                        ws_dir,
+                        &["hash-object", "--stdin"],
+                        target.as_os_str().as_encoded_bytes(),
+                    )?;
+                    let oid = out.trim();
+                    parse::validate_hex_id(oid, "git hash-object")?;
+                    feed_field(&mut hasher, b"symlink", entry.path.as_bytes());
+                    feed_field(&mut hasher, b"oid", oid.as_bytes());
+                }
+                Ok(meta) if meta.file_type().is_file() => regular_paths.push(&entry.path),
+                Ok(_) => bail!("cannot hash non-file path: {}", record::sanitize_single_line(&entry.path)),
+            }
+        }
+        hash_regular_paths(ws_dir, &regular_paths, &mut hasher)?;
+        Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    }
+
     fn changed_files(&self, _ws_id: &str, base: &str, _project_dir: &Path, ws_dir: &Path) -> Result<Vec<String>> {
         let status_out = record::run_git_clean_raw(ws_dir, &["status", "--porcelain=v1", "-uall", "-z"])?;
         let mut files = parse::parse_git_status_z(&status_out.stdout)?;
-
-        let unnamed = self.unnamed_commits(base, ws_dir)?;
-        if !unnamed.is_empty() {
-            let diff_out = record::run_git_clean_raw(
-                ws_dir,
-                &["diff", "--no-ext-diff", "--color=never", "--name-status", "-z", &format!("{base}...HEAD")],
-            )?;
-            let mut diff_files = parse::parse_git_diff_name_status_z(&diff_out.stdout)?;
-            if diff_files.is_empty() {
-                for sha in &unnamed {
-                    let per = record::run_git_clean_raw(
-                        ws_dir,
-                        &["diff-tree", "--no-commit-id", "--name-status", "-r", "-z", sha],
-                    )?;
-                    diff_files.extend(parse::parse_git_diff_name_status_z(&per.stdout)?);
-                }
-                if diff_files.is_empty() {
-                    bail!("unnamed commits ahead of {base} exist with no file differences");
-                }
-            }
-            files.extend(diff_files);
-        }
-
+        files.extend(self.inspect_unnamed(base, ws_dir)?.0);
         files.sort();
         files.dedup();
         Ok(files)
+    }
+
+    fn unbranched_empty_commits(
+        &self,
+        _ws_id: &str,
+        base: &str,
+        _project_dir: &Path,
+        ws_dir: &Path,
+    ) -> Result<Vec<StrandedCommit>> {
+        Ok(self.inspect_unnamed(base, ws_dir)?.1)
     }
 
     fn save_work(&self, ws_id: &str, _base: &str, project_dir: &Path, ws_dir: &Path) -> Result<String> {
@@ -665,5 +767,87 @@ mod tests {
         assert!(branches.contains("workon/ws-s-"), "branch should exist, got {branches:?}");
 
         backend.forget_workspace("ws-s", &repo, &ws).unwrap();
+    }
+
+    #[test]
+    fn workspace_state_tracks_edits_symlinks_deletes_and_rejects_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (_origin, repo) = init_repo_with_remote(tmp.path());
+        let ws = tmp.path().join("wt");
+        let backend = GitBackend;
+        backend.create_workspace(&repo, &ws, "ws-state", "main").unwrap();
+
+        let s_clean = backend.workspace_state("ws-state", &repo, &ws).unwrap();
+        std::fs::write(ws.join("notes.txt"), "draft 1\n").unwrap();
+        let s_draft = backend.workspace_state("ws-state", &repo, &ws).unwrap();
+        assert_ne!(s_clean, s_draft);
+
+        // Same path, different content -> state must change.
+        std::fs::write(ws.join("notes.txt"), "final version\n").unwrap();
+        let s_final = backend.workspace_state("ws-state", &repo, &ws).unwrap();
+        assert_ne!(s_draft, s_final);
+
+        // Dangling symlink and retargeted symlink hash cleanly and differ.
+        std::os::unix::fs::symlink("missing-a", ws.join("dangling")).unwrap();
+        let s_sym_a = backend.workspace_state("ws-state", &repo, &ws).unwrap();
+        std::fs::remove_file(ws.join("dangling")).unwrap();
+        std::os::unix::fs::symlink("missing-b", ws.join("dangling")).unwrap();
+        let s_sym_b = backend.workspace_state("ws-state", &repo, &ws).unwrap();
+        assert_ne!(s_sym_a, s_sym_b);
+
+        // Deleted tracked file hashes cleanly without failing.
+        std::fs::remove_file(ws.join("README.md")).unwrap();
+        let s_deleted = backend.workspace_state("ws-state", &repo, &ws).unwrap();
+        assert_ne!(s_sym_b, s_deleted);
+
+        // Staged-only change while keeping worktree content identical -> state changes.
+        git_c(&ws, &["add", "notes.txt"]);
+        let s_staged = backend.workspace_state("ws-state", &repo, &ws).unwrap();
+        assert_ne!(s_deleted, s_staged);
+
+        // Unreadable file fails closed.
+        let locked = ws.join("locked.txt");
+        std::fs::write(&locked, "secret").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&locked).is_err() {
+            assert!(backend.workspace_state("ws-state", &repo, &ws).is_err());
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        backend.forget_workspace("ws-state", &repo, &ws).unwrap();
+    }
+
+    #[test]
+    fn unbranched_empty_commits_reports_empty_and_merge_commits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_origin, repo) = init_repo_with_remote(tmp.path());
+        git_c(&repo, &["branch", "side"]);
+        git_c(&repo, &["checkout", "side"]);
+        std::fs::write(repo.join("side.txt"), "side\n").unwrap();
+        git_c(&repo, &["add", "side.txt"]);
+        git_c(&repo, &["commit", "-m", "side"]);
+        git_c(&repo, &["checkout", "main"]);
+
+        let ws = tmp.path().join("wt");
+        let backend = GitBackend;
+        let base = backend.create_workspace(&repo, &ws, "ws-empty", "main").unwrap();
+
+        git_c(&ws, &["commit", "--allow-empty", "-m", "empty note"]);
+        assert!(backend.changed_files("ws-empty", &base, &repo, &ws).unwrap().is_empty());
+        let commits = backend.unbranched_empty_commits("ws-empty", &base, &repo, &ws).unwrap();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].summary, "empty note");
+
+        // Zero-net-diff -s ours merge sees side.txt via `diff-tree -m`.
+        let ws2 = tmp.path().join("wt2");
+        let base2 = backend.create_workspace(&repo, &ws2, "ws-merge", "main").unwrap();
+        git_c(&ws2, &["merge", "-s", "ours", "--no-ff", "side", "-m", "merge ours"]);
+        let changed = backend.changed_files("ws-merge", &base2, &repo, &ws2).unwrap();
+        assert!(changed.contains(&"side.txt".to_string()), "{changed:?}");
+        assert!(backend.unbranched_empty_commits("ws-merge", &base2, &repo, &ws2).unwrap().is_empty());
+
+        backend.forget_workspace("ws-empty", &repo, &ws).unwrap();
+        backend.forget_workspace("ws-merge", &repo, &ws2).unwrap();
     }
 }

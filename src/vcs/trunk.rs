@@ -101,6 +101,9 @@ impl Vcs for PinnedBase {
     fn record_working_copy(&self, ws_dir: &Path) -> Result<()> {
         self.inner.record_working_copy(ws_dir)
     }
+    fn workspace_state(&self, ws_id: &str, project_dir: &Path, ws_dir: &Path) -> Result<String> {
+        self.inner.workspace_state(ws_id, project_dir, ws_dir)
+    }
     fn changed_files(&self, ws_id: &str, base: &str, project_dir: &Path, ws_dir: &Path) -> Result<Vec<String>> {
         self.inner.changed_files(ws_id, base, project_dir, ws_dir)
     }
@@ -109,6 +112,15 @@ impl Vcs for PinnedBase {
     }
     fn forget_workspace(&self, ws_id: &str, project_dir: &Path, ws_dir: &Path) -> Result<()> {
         self.inner.forget_workspace(ws_id, project_dir, ws_dir)
+    }
+    fn unbranched_empty_commits(
+        &self,
+        ws_id: &str,
+        base: &str,
+        project_dir: &Path,
+        ws_dir: &Path,
+    ) -> Result<Vec<super::StrandedCommit>> {
+        self.inner.unbranched_empty_commits(ws_id, base, project_dir, ws_dir)
     }
     fn stranded_work(
         &self,

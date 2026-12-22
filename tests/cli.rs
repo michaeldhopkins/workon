@@ -2961,3 +2961,472 @@ fn destroy_matrix_git_user_config_by_work_kind() {
         }
     }
 }
+
+/// Defect 1 reproduction: git teardown must honor the user's global `core.excludesFile`
+/// (e.g. ignoring `.DS_Store`) consistently across `status`, `add`, and `commit`.
+#[test]
+fn destroy_respects_git_core_excludes_file_when_clean_and_dirty() {
+    let world = World::new();
+    let ignore = world.home().join(".gitignore_global");
+    std::fs::write(&ignore, ".DS_Store\n").unwrap();
+    write_git_user_config_append(&world, &format!("[core]\n\texcludesFile = {}\n", ignore.display()));
+    let proj = world.project(&[("README.md", "hi\n")]);
+
+    // 1. Clean git worktree containing only a globally ignored file (.DS_Store).
+    let out = world.workon(&proj).args(["create", "--name", "ds-clean"]).assert().success().get_output().stdout.clone();
+    let clean_ws = PathBuf::from(String::from_utf8_lossy(&out).lines().last().unwrap());
+    std::fs::write(clean_ws.join(".DS_Store"), "finder\n").unwrap();
+
+    let destroyed = world.workon(&proj).args(["destroy", clean_ws.to_str().unwrap(), "--json"]).output().unwrap();
+    assert!(
+        destroyed.status.success(),
+        "clean worktree with .DS_Store failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&destroyed.stdout),
+        String::from_utf8_lossy(&destroyed.stderr),
+    );
+    let report: serde_json::Value = serde_json::from_slice(&destroyed.stdout).unwrap();
+    assert_eq!(report["saved"], serde_json::json!([]), "{report}");
+    assert_removed_soon(&clean_ws);
+
+    // 2. Dirty git worktree containing both .DS_Store and real.txt.
+    let out = world.workon(&proj).args(["create", "--name", "ds-dirty"]).assert().success().get_output().stdout.clone();
+    let dirty_ws = PathBuf::from(String::from_utf8_lossy(&out).lines().last().unwrap());
+    let ws_id = dirty_ws.file_name().unwrap().to_string_lossy().strip_prefix("proj-").unwrap().to_string();
+    std::fs::write(dirty_ws.join(".DS_Store"), "finder\n").unwrap();
+    std::fs::write(dirty_ws.join("real.txt"), "keep\n").unwrap();
+
+    let destroyed = world.workon(&proj).args(["destroy", dirty_ws.to_str().unwrap(), "--json"]).output().unwrap();
+    assert!(
+        destroyed.status.success(),
+        "dirty worktree with .DS_Store failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&destroyed.stdout),
+        String::from_utf8_lossy(&destroyed.stderr),
+    );
+    let report: serde_json::Value = serde_json::from_slice(&destroyed.stdout).unwrap();
+    let branch = format!("workon/{ws_id}");
+    assert_eq!(report["saved"], serde_json::json!([branch]), "{report}");
+    assert_removed_soon(&dirty_ws);
+    assert_eq!(world.git(&proj, &["show", &format!("{branch}:real.txt")]), "keep\n");
+}
+
+fn non_colocated_jj_world(bin: &Path) -> (World, PathBuf) {
+    let world = World::new();
+    world.stubs.set("jj", &format!("exec '{}' \"$@\"", bin.display()));
+    let bare = world.path().join("origin.git");
+    let seed = world.path().join("seed");
+    world.git(&world.path(), &["init", "-q", "--bare", "--initial-branch=main", bare.to_str().unwrap()]);
+    world.git(&world.path(), &["clone", "-q", bare.to_str().unwrap(), seed.to_str().unwrap()]);
+    std::fs::write(seed.join("README.md"), "hi\n").unwrap();
+    world.git(&seed, &["add", "README.md"]);
+    world.git(&seed, &["commit", "-q", "-m", "init"]);
+    world.git(&seed, &["push", "-q", "origin", "main"]);
+
+    let proj = world.path().join("proj");
+    jj_in(&world, &world.path(), &["git", "clone", "--no-colocate", bare.to_str().unwrap(), proj.to_str().unwrap()]);
+    jj_in(&world, &proj, &["bookmark", "track", "main@origin"]);
+    assert!(!proj.join(".git").exists(), "expected non-colocated jj repo");
+    (world, proj)
+}
+
+/// Defect 3 reproduction (non-colocated jj): clean workspaces destroy cleanly under both
+/// `snapshot.auto-track = "none()"` and `"all()"`, while an edited `.workon.json` is kept/saved.
+#[test]
+fn destroy_non_colocated_jj_clean_and_edited_workon_json() {
+    let Some(bin) = jj_bin() else { return };
+
+    // 1. Clean non-colocated workspace under snapshot.auto-track = "none()"
+    {
+        let (world, proj) = non_colocated_jj_world(&bin);
+        write_jj_user_config(&world, "[snapshot]\nauto-track = \"none()\"\n");
+        let created = world.workon(&proj).args(["create", "--name", "noncoloc", "--json"]).output().unwrap();
+        assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
+        let info: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
+        let ws_dir = PathBuf::from(info["path"].as_str().unwrap());
+
+        let destroyed = world.workon(&proj).args(["destroy", ws_dir.to_str().unwrap(), "--json"]).output().unwrap();
+        assert!(
+            destroyed.status.success(),
+            "clean non-colocated auto-track=none() failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&destroyed.stdout),
+            String::from_utf8_lossy(&destroyed.stderr),
+        );
+        let report: serde_json::Value = serde_json::from_slice(&destroyed.stdout).unwrap();
+        assert_eq!(report["saved"], serde_json::json!([]), "{report}");
+        assert_removed_soon(&ws_dir);
+    }
+
+    // 2. Edited .workon.json under snapshot.auto-track = "all()" must be saved, not dropped.
+    {
+        let (world, proj) = non_colocated_jj_world(&bin);
+        let created = world.workon(&proj).args(["create", "--name", "edited-meta", "--json"]).output().unwrap();
+        assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
+        let info: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
+        let ws_id = info["ws_id"].as_str().unwrap().to_string();
+        let ws_dir = PathBuf::from(info["path"].as_str().unwrap());
+        let orig = std::fs::read_to_string(ws_dir.join(".workon.json")).unwrap();
+        std::fs::write(ws_dir.join(".workon.json"), format!("{orig}\n// user note\n")).unwrap();
+
+        let destroyed = world.workon(&proj).args(["destroy", ws_dir.to_str().unwrap(), "--json"]).output().unwrap();
+        assert!(
+            destroyed.status.success(),
+            "edited .workon.json save failed: {}",
+            String::from_utf8_lossy(&destroyed.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&destroyed.stdout).unwrap();
+        let bookmark = format!("workon/{ws_id}");
+        assert_eq!(report["saved"], serde_json::json!([bookmark]), "{report}");
+        assert_removed_soon(&ws_dir);
+        let saved_meta = jj_in(
+            &world,
+            &proj,
+            &["--ignore-working-copy", "--no-pager", "file", "show", ".workon.json", "-r", &bookmark],
+        );
+        assert!(saved_meta.contains("// user note"), "{saved_meta}");
+    }
+
+    // 3. Edited .workon.json under snapshot.auto-track = "none()" must fail closed and keep workspace.
+    {
+        let (world, proj) = non_colocated_jj_world(&bin);
+        write_jj_user_config(&world, "[snapshot]\nauto-track = \"none()\"\n");
+        let created = world.workon(&proj).args(["create", "--name", "edited-untracked", "--json"]).output().unwrap();
+        assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
+        let info: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
+        let ws_dir = PathBuf::from(info["path"].as_str().unwrap());
+        let orig = std::fs::read_to_string(ws_dir.join(".workon.json")).unwrap();
+        let mut parsed: serde_json::Value = serde_json::from_str(&orig).unwrap();
+        parsed["note"] = serde_json::json!("keep");
+        std::fs::write(ws_dir.join(".workon.json"), serde_json::to_string_pretty(&parsed).unwrap()).unwrap();
+
+        let out = world
+            .workon(&proj)
+            .args(["destroy", ws_dir.to_str().unwrap(), "--json"])
+            .assert()
+            .failure()
+            .get_output()
+            .clone();
+        assert!(out.stdout.is_empty());
+        let line = single_error_line(&out.stderr);
+        assert!(line.contains(".workon.json"), "{line}");
+        assert!(std::fs::read_to_string(ws_dir.join(".workon.json")).unwrap().contains("\"keep\""));
+
+        // Non-JSON edits also fail closed even though `.workon.json` fails JSON parsing.
+        std::fs::write(ws_dir.join(".workon.json"), format!("{orig}\n// user note\n")).unwrap();
+        let out_raw = world
+            .workon(&proj)
+            .args(["destroy", ws_dir.to_str().unwrap(), "--json"])
+            .assert()
+            .failure()
+            .get_output()
+            .clone();
+        assert!(out_raw.stdout.is_empty());
+        let stderr_raw = String::from_utf8_lossy(&out_raw.stderr);
+        assert!(stderr_raw.contains(".workon.json") && stderr_raw.contains("untracked files"), "{stderr_raw}");
+        assert!(std::fs::read_to_string(ws_dir.join(".workon.json")).unwrap().contains("// user note"));
+    }
+}
+
+/// Defect 3 reproduction (env files): user-created `.env.testing` / `.env.test.local` in a repo
+/// that did not generate them, and user edits to a generated tracked `.env.testing`, must be saved.
+#[test]
+fn destroy_saves_user_created_or_edited_generated_files() {
+    // 1. Non-Laravel repo: user creates `.env.testing` and `.env.test.local` manually.
+    {
+        let world = World::new();
+        let proj = world.project(&[("README.md", "plain repo\n")]);
+        let out = world
+            .workon(&proj)
+            .args(["create", "--name", "userenv", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let info: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        let ws_id = info["ws_id"].as_str().unwrap().to_string();
+        let ws_dir = PathBuf::from(info["path"].as_str().unwrap());
+        std::fs::write(ws_dir.join(".env.testing"), "MY_TEST_KEY=keep\n").unwrap();
+        std::fs::write(ws_dir.join(".env.test.local"), "LOCAL_KEY=keep\n").unwrap();
+
+        let destroyed = world.workon(&proj).args(["destroy", ws_dir.to_str().unwrap(), "--json"]).output().unwrap();
+        assert!(destroyed.status.success(), "{}", String::from_utf8_lossy(&destroyed.stderr));
+        let report: serde_json::Value = serde_json::from_slice(&destroyed.stdout).unwrap();
+        let branch = format!("workon/{ws_id}");
+        assert_eq!(report["saved"], serde_json::json!([branch]), "{report}");
+        assert_removed_soon(&ws_dir);
+        assert_eq!(world.git(&proj, &["show", &format!("{branch}:.env.testing")]), "MY_TEST_KEY=keep\n");
+        assert_eq!(world.git(&proj, &["show", &format!("{branch}:.env.test.local")]), "LOCAL_KEY=keep\n");
+    }
+
+    // 2. Laravel repo with tracked `.env.testing`: untouched is ignored; edited is saved.
+    {
+        let world = World::new();
+        let proj = world.project(&[
+            ("artisan", "#!/usr/bin/env php\n"),
+            ("phpunit.xml", "<env name=\"DB_CONNECTION\" value=\"pgsql\"/>\n"),
+            (".env.testing", "APP_ENV=testing\n"),
+        ]);
+
+        let clean_out = world
+            .workon(&proj)
+            .args(["create", "--name", "laravel-clean", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let clean_info: serde_json::Value = serde_json::from_slice(&clean_out).unwrap();
+        let clean_ws = PathBuf::from(clean_info["path"].as_str().unwrap());
+        let clean_destroy =
+            world.workon(&proj).args(["destroy", clean_ws.to_str().unwrap(), "--json"]).output().unwrap();
+        assert!(clean_destroy.status.success(), "{}", String::from_utf8_lossy(&clean_destroy.stderr));
+        let clean_report: serde_json::Value = serde_json::from_slice(&clean_destroy.stdout).unwrap();
+        assert_eq!(clean_report["saved"], serde_json::json!([]), "{clean_report}");
+        assert_removed_soon(&clean_ws);
+
+        let edit_out = world
+            .workon(&proj)
+            .args(["create", "--name", "laravel-edit", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let edit_info: serde_json::Value = serde_json::from_slice(&edit_out).unwrap();
+        let edit_id = edit_info["ws_id"].as_str().unwrap().to_string();
+        let edit_ws = PathBuf::from(edit_info["path"].as_str().unwrap());
+        let mut content = std::fs::read_to_string(edit_ws.join(".env.testing")).unwrap();
+        content.push_str("CUSTOM_VAR=from-user\n");
+        std::fs::write(edit_ws.join(".env.testing"), &content).unwrap();
+
+        let edit_destroy = world.workon(&proj).args(["destroy", edit_ws.to_str().unwrap(), "--json"]).output().unwrap();
+        assert!(edit_destroy.status.success(), "{}", String::from_utf8_lossy(&edit_destroy.stderr));
+        let edit_report: serde_json::Value = serde_json::from_slice(&edit_destroy.stdout).unwrap();
+        let branch = format!("workon/{edit_id}");
+        assert_eq!(edit_report["saved"], serde_json::json!([branch]), "{edit_report}");
+        assert_removed_soon(&edit_ws);
+        assert!(world.git(&proj, &["show", &format!("{branch}:.env.testing")]).contains("CUSTOM_VAR=from-user"));
+    }
+}
+
+/// Defect 4 reproduction: git empty unbranched commits and zero-net-diff merge commits on detached
+/// HEAD are saved by branching HEAD rather than refusing forever.
+#[test]
+fn destroy_saves_git_empty_and_merge_commits_on_detached_head() {
+    let world = World::new();
+    let proj = world.project(&[("README.md", "init\n")]);
+    world.git(&proj, &["branch", "side"]);
+    world.git(&proj, &["checkout", "-q", "side"]);
+    world.git(&proj, &["commit", "-q", "--allow-empty", "-m", "empty side commit"]);
+    world.git(&proj, &["branch", "side_with_file"]);
+    world.git(&proj, &["checkout", "-q", "side_with_file"]);
+    std::fs::write(proj.join("side.txt"), "from side\n").unwrap();
+    world.git(&proj, &["add", "side.txt"]);
+    world.git(&proj, &["commit", "-q", "-m", "side file"]);
+    world.git(&proj, &["checkout", "-q", "main"]);
+
+    // 1. Empty commit alone
+    {
+        let out = world
+            .workon(&proj)
+            .args(["create", "--name", "empty-only", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let info: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        let ws_id = info["ws_id"].as_str().unwrap().to_string();
+        let ws_dir = PathBuf::from(info["path"].as_str().unwrap());
+        world.git(&ws_dir, &["commit", "-q", "--allow-empty", "-m", "wip note"]);
+
+        let destroyed = world.workon(&proj).args(["destroy", ws_dir.to_str().unwrap(), "--json"]).output().unwrap();
+        assert!(destroyed.status.success(), "{}", String::from_utf8_lossy(&destroyed.stderr));
+        let report: serde_json::Value = serde_json::from_slice(&destroyed.stdout).unwrap();
+        let branch = format!("workon/{ws_id}");
+        assert_eq!(report["saved"], serde_json::json!([branch]), "{report}");
+        assert_removed_soon(&ws_dir);
+        assert_eq!(world.git(&proj, &["log", "-1", "--format=%s", &branch]).trim(), "wip note");
+    }
+
+    // 2. Empty commit + uncommitted file
+    {
+        let out = world
+            .workon(&proj)
+            .args(["create", "--name", "empty-plus-file", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let info: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        let ws_id = info["ws_id"].as_str().unwrap().to_string();
+        let ws_dir = PathBuf::from(info["path"].as_str().unwrap());
+        world.git(&ws_dir, &["commit", "-q", "--allow-empty", "-m", "wip note 2"]);
+        std::fs::write(ws_dir.join("notes.txt"), "extra\n").unwrap();
+
+        let destroyed = world.workon(&proj).args(["destroy", ws_dir.to_str().unwrap(), "--json"]).output().unwrap();
+        assert!(destroyed.status.success(), "{}", String::from_utf8_lossy(&destroyed.stderr));
+        let report: serde_json::Value = serde_json::from_slice(&destroyed.stdout).unwrap();
+        let branch = format!("workon/{ws_id}");
+        assert_eq!(report["saved"], serde_json::json!([branch]), "{report}");
+        assert_removed_soon(&ws_dir);
+        assert_eq!(world.git(&proj, &["show", &format!("{branch}:notes.txt")]), "extra\n");
+        assert_eq!(world.git(&proj, &["log", "-1", "--format=%s", &format!("{branch}~1")]).trim(), "wip note 2");
+    }
+
+    // 3. Zero-net-diff merge commit on detached HEAD
+    {
+        let out = world
+            .workon(&proj)
+            .args(["create", "--name", "empty-merge", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let info: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        let ws_id = info["ws_id"].as_str().unwrap().to_string();
+        let ws_dir = PathBuf::from(info["path"].as_str().unwrap());
+        world.git(&ws_dir, &["merge", "-q", "--no-ff", "side", "-m", "merge side"]);
+
+        let destroyed = world.workon(&proj).args(["destroy", ws_dir.to_str().unwrap(), "--json"]).output().unwrap();
+        assert!(destroyed.status.success(), "{}", String::from_utf8_lossy(&destroyed.stderr));
+        let report: serde_json::Value = serde_json::from_slice(&destroyed.stdout).unwrap();
+        let branch = format!("workon/{ws_id}");
+        assert_eq!(report["saved"], serde_json::json!([branch]), "{report}");
+        assert_removed_soon(&ws_dir);
+        assert_eq!(world.git(&proj, &["log", "-1", "--format=%s", &branch]).trim(), "merge side");
+    }
+
+    // 4. Zero-net-diff merge commit (`-s ours`) of a branch with file changes (`diff-tree -m` finds diffs)
+    {
+        let out = world
+            .workon(&proj)
+            .args(["create", "--name", "ours-merge", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let info: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        let ws_id = info["ws_id"].as_str().unwrap().to_string();
+        let ws_dir = PathBuf::from(info["path"].as_str().unwrap());
+        world.git(&ws_dir, &["merge", "-q", "-s", "ours", "--no-ff", "side_with_file", "-m", "merge ours"]);
+
+        let destroyed = world.workon(&proj).args(["destroy", ws_dir.to_str().unwrap(), "--json"]).output().unwrap();
+        assert!(destroyed.status.success(), "{}", String::from_utf8_lossy(&destroyed.stderr));
+        let report: serde_json::Value = serde_json::from_slice(&destroyed.stdout).unwrap();
+        let branch = format!("workon/{ws_id}");
+        assert_eq!(report["saved"], serde_json::json!([branch]), "{report}");
+        assert_removed_soon(&ws_dir);
+        assert_eq!(world.git(&proj, &["log", "-1", "--format=%s", &branch]).trim(), "merge ours");
+    }
+}
+
+/// Defect 5 reproduction: a jj-tracked filename containing `\nUntracked paths:` without
+/// following `? ` lines must not false-positive as untracked files.
+#[test]
+fn destroy_allows_jj_tracked_filename_containing_untracked_paths_heading() {
+    let Some(repo) = JjRepo::new() else { return };
+    let (ws_id, ws_dir) = jj_create_named(&repo, "heading-name", Some("main"));
+    let weird = "foo\nUntracked paths:";
+    std::fs::write(ws_dir.join(weird), "keep me\n").unwrap();
+
+    let out = repo.world.workon(&repo.proj).args(["destroy", ws_dir.to_str().unwrap(), "--json"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "false positive on filename containing newline heading: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let bookmark = format!("workon/{ws_id}");
+    assert_eq!(report["saved"], serde_json::json!([bookmark]), "{report}");
+    assert_removed_soon(&ws_dir);
+    let list_json = jj_in(
+        &repo.world,
+        &repo.proj,
+        &[
+            "--ignore-working-copy",
+            "--no-pager",
+            "file",
+            "list",
+            "-r",
+            &bookmark,
+            "-T",
+            r#"stringify(self.path()).escape_json() ++ "\n""#,
+        ],
+    );
+    let paths: Vec<String> = list_json.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert!(paths.iter().any(|p| p == weird), "expected {weird:?} in {paths:?}");
+    let saved_diff =
+        jj_in(&repo.world, &repo.proj, &["--ignore-working-copy", "--no-pager", "show", &bookmark, "--git"]);
+    assert!(saved_diff.contains("+keep me"), "{saved_diff}");
+}
+
+/// Defect 2 (fail-closed) reproduction: if the workspace state fingerprint cannot be
+/// computed (e.g. `git hash-object` cannot read a `chmod 000` file, or `jj log` fails),
+/// teardown refuses to delete the workspace even when the user would decline saving.
+#[test]
+fn destroy_keeps_workspace_when_state_cannot_be_computed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Git: unreadable file blocks `git hash-object`, keeping the workspace even on `-w` with `n`.
+    {
+        let world = World::new();
+        let proj = world.project(&[("README.md", "hi\n")]);
+        world.stubs.set(
+            "zellij",
+            "case \"$1\" in\n\
+             --version) echo 'zellij 0.43.1' ;;\n\
+             list-sessions) echo 'No active zellij sessions found.' >&2; exit 1 ;;\n\
+             --new-session-with-layout) printf 'secret work\\n' > locked.txt && chmod 000 locked.txt ;;\n\
+             esac",
+        );
+        let probe = world.path().join("perm_probe");
+        std::fs::write(&probe, "x").unwrap();
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let can_fail = std::fs::File::open(&probe).is_err();
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        if can_fail {
+            let res = world.workon(&proj).arg("-w").write_stdin("n\n").output().unwrap();
+            let ws_dir = world.stubs.call("zellij", "--new-session-with-layout").cwd;
+            let locked = ws_dir.join("locked.txt");
+            assert!(
+                !res.status.success(),
+                "expected failure when state cannot be computed, stderr={}",
+                String::from_utf8_lossy(&res.stderr)
+            );
+            assert!(locked.is_file(), "locked.txt must be kept on disk");
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+
+    // 2. jj: if `jj log` fails when computing the state id, destroy keeps the workspace.
+    if let Some(bin) = jj_bin()
+        && let Some(repo) = JjRepo::new()
+    {
+        let (_ws_id, ws_dir) = jj_create_named(&repo, "state-fail", Some("main"));
+        std::fs::write(ws_dir.join("notes.txt"), "keep\n").unwrap();
+        // Let `jj sparse list` and `jj status` run normally, then fail on reading `@`'s commit id.
+        repo.world.stubs.set(
+            "jj",
+            &format!(
+                "case \"$*\" in *\"self.commit_id()\"*|*\"-r @\"*) echo 'Error: cannot read working copy commit' >&2; exit 1 ;; esac\n\
+                 exec '{}' \"$@\"",
+                bin.display()
+            ),
+        );
+        let res = repo
+            .world
+            .workon(&repo.proj)
+            .args(["destroy", ws_dir.to_str().unwrap(), "--json"])
+            .assert()
+            .failure()
+            .get_output()
+            .clone();
+        assert!(res.stdout.is_empty());
+        assert!(ws_dir.join("notes.txt").is_file());
+    }
+}

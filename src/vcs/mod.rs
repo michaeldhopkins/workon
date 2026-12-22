@@ -1,5 +1,6 @@
 mod git;
 pub(crate) mod jj;
+mod jj_stack;
 pub(crate) mod parse;
 pub(crate) mod record;
 mod trunk;
@@ -48,6 +49,11 @@ pub trait Vcs: Send + Sync {
     /// unsaved work (never the primary checkout).
     fn record_working_copy(&self, ws_dir: &Path) -> Result<()>;
 
+    /// Content-based fingerprint of the entire workspace after recording it, used
+    /// to detect any edit (including in-place edits to already-changed files)
+    /// while waiting at the interactive save prompt.
+    fn workspace_state(&self, ws_id: &str, project_dir: &Path, ws_dir: &Path) -> Result<String>;
+
     /// Files in the workspace whose work would be lost on teardown — i.e.
     /// changes not already reachable from a bookmark/branch or a remote. Work
     /// you've already named or pushed is excluded, so a clean "finish, bookmark,
@@ -59,6 +65,17 @@ pub trait Vcs: Send + Sync {
     /// returning a single-line human confirmation on success.
     fn save_work(&self, ws_id: &str, base: &str, project_dir: &Path, ws_dir: &Path) -> Result<String>;
     fn forget_workspace(&self, ws_id: &str, project_dir: &Path, ws_dir: &Path) -> Result<()>;
+
+    /// Unbranched commits ahead of `base` on the current stack that produced no
+    /// changed file paths (such as empty or zero-diff merge commits on detached
+    /// `HEAD`), so teardown branches `HEAD` to preserve them instead of refusing.
+    fn unbranched_empty_commits(
+        &self,
+        ws_id: &str,
+        base: &str,
+        project_dir: &Path,
+        ws_dir: &Path,
+    ) -> Result<Vec<StrandedCommit>>;
 
     /// Stranded non-empty commits that **this workspace** abandoned off its
     /// stack and that are still unsaved (no bookmark/branch, not pushed,
@@ -171,6 +188,9 @@ mod tests {
         fn record_working_copy(&self, _: &Path) -> Result<()> {
             Ok(())
         }
+        fn workspace_state(&self, _: &str, _: &Path, _: &Path) -> Result<String> {
+            Ok(String::new())
+        }
         fn changed_files(&self, _: &str, _: &str, _: &Path, _: &Path) -> Result<Vec<String>> {
             Ok(Vec::new())
         }
@@ -179,6 +199,9 @@ mod tests {
         }
         fn forget_workspace(&self, _: &str, _: &Path, _: &Path) -> Result<()> {
             Ok(())
+        }
+        fn unbranched_empty_commits(&self, _: &str, _: &str, _: &Path, _: &Path) -> Result<Vec<StrandedCommit>> {
+            Ok(Vec::new())
         }
         fn ignore_generated_file(&self, _: &Path, _: &Path, _: &str) {}
     }
