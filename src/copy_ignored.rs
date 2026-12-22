@@ -398,6 +398,17 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn a_walk_is_needed_only_for_a_folder_that_is_kept_with_something_skipped_inside() {
+        let entries = |paths: &[&str]| -> Vec<Entry> {
+            paths.iter().map(|path| Entry { path: (*path).to_string(), from_flag: false }).collect()
+        };
+        let files = vec!["target/debug/app".to_string()];
+        assert!(needs_walk(&files, &entries(&["target/debug"])));
+        assert!(!needs_walk(&files, &entries(&["target", "target/debug"])));
+        assert!(!needs_walk(&files, &entries(&["vendor/cache"])));
+    }
+
     fn git(dir: &Path, args: &[&str]) {
         let status = Command::new("git")
             .args(args)
