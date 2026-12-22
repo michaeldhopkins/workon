@@ -111,6 +111,7 @@ owed = []
 "src/resolve.rs" = "reads the current directory and the repository root"
 "src/session.rs" = "drives zellij and ps; its parsers (parse_descendants, anchored_server_pattern) are fuzzed by ps_tree and encoders"
 "src/copy_ignored.rs" = "copies gitignored files into a workspace; which paths to leave out is decided in skip_copy"
+"src/copy_ignored/walk.rs" = "walks a directory that holds a skip entry and copies each remaining child"
 "src/trust.rs" = "reads and writes the trust manifest and the configs it hashes"
 "src/vcs/git.rs" = "runs git"
 "src/vcs/jj.rs" = "runs jj and git"

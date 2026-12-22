@@ -2259,15 +2259,7 @@ mod tests {
         let cancelled = AtomicBool::new(true);
         let silent = AtomicBool::new(false);
         let files = crate::copy_ignored::enumerate_gitignored_files(&project).unwrap();
-        crate::copy_ignored::do_copy_files(
-            &project,
-            &ws,
-            &files,
-            &cancelled,
-            &silent,
-            &[],
-            &std::collections::HashSet::new(),
-        );
+        crate::copy_ignored::do_copy_files(&project, &ws, &files, &cancelled, &silent, &[], &mut []);
 
         assert!(!ws.join("a.key").exists(), "no files should be copied when cancelled");
         assert!(!ws.join("b.key").exists());
@@ -2309,15 +2301,7 @@ mod tests {
         let cancelled = AtomicBool::new(false);
         let silent = AtomicBool::new(true);
         let files = crate::copy_ignored::enumerate_gitignored_files(&project).unwrap();
-        crate::copy_ignored::do_copy_files(
-            &project,
-            &ws,
-            &files,
-            &cancelled,
-            &silent,
-            &[],
-            &std::collections::HashSet::new(),
-        );
+        crate::copy_ignored::do_copy_files(&project, &ws, &files, &cancelled, &silent, &[], &mut []);
 
         assert_eq!(std::fs::read_to_string(ws.join("secret.key")).unwrap(), "value");
     }

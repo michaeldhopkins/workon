@@ -4,15 +4,56 @@
 //! that already exists in the workspace is left alone. That is what keeps the
 //! workspace's own `.jj` and `.git` as the VCS wrote them. The skip list only
 //! removes paths from what this copy would otherwise bring across.
+//!
+//! A directory that holds a skip entry is walked once. Each child is left out
+//! when an entry names it, entered when it is a real directory with an entry
+//! under it, or handed whole to the same clone the default copy uses. The
+//! directory is created first, with its permissions.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(test)]
+thread_local! {
+    static LISTED_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WARNINGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A stat or directory read of a listed path done while deciding how to copy it.
+/// The default copy, and a skip that lies under no listed path, never calls this:
+/// the entry check comes before any stat.
+fn note_listed_open() {
+    #[cfg(test)]
+    LISTED_OPENS.with(|n| n.set(n.get() + 1));
+}
+
+#[cfg(test)]
+fn reset_listed_opens() {
+    LISTED_OPENS.with(|n| n.set(0));
+}
+
+#[cfg(test)]
+fn listed_opens() -> usize {
+    LISTED_OPENS.with(|n| n.get())
+}
+
+#[cfg(test)]
+fn clear_warnings() {
+    WARNINGS.with(|w| w.borrow_mut().clear());
+}
+
+#[cfg(test)]
+fn take_warnings() -> Vec<String> {
+    WARNINGS.with(|w| std::mem::take(&mut *w.borrow_mut()))
+}
+
 use anyhow::{bail, Context, Result};
 use vcs_runner::run_git_utf8;
 
 use crate::skip_copy::{self, Entry, SkipHit};
+
+mod walk;
 
 /// What `provision` asks the copy to do. `skip_all` is `--skip-copy-ignored`:
 /// the list is not applied, and nothing gitignored is copied.
@@ -64,22 +105,49 @@ pub(crate) fn read_skip_paths(path: &Path) -> Result<Vec<String>> {
 
 pub(crate) fn copy_gitignored_files(project_dir: &Path, ws_dir: &Path, entries: &[Entry]) -> Result<Vec<SkipHit>> {
     let listed = enumerate_gitignored_files(project_dir)?;
-    // One list for the report and the copy. A nested repository is one directory
-    // in git's listing; open it only when a skip entry lies inside it.
-    let (expanded, symlinks) = expand_listed(project_dir, &listed, entries);
-    let hits = skip_copy::report(entries, &expanded);
+    // Matches against git's own list need no stat. A skip inside a directory git
+    // named as one path is matched while that directory is walked, below.
+    let mut matched: Vec<bool> = skip_copy::report(entries, &listed).into_iter().map(|hit| hit.matched).collect();
+    let files = crate::stale::without_stale_output(&listed);
+    if skip_copy::without_skipped(&files, entries).is_empty() && !needs_walk(&files, entries) {
+        return Ok(report(entries, &matched));
+    }
+    announce_copy(copy_count(&files, entries));
+    let cancelled = AtomicBool::new(false);
+    let silent = AtomicBool::new(false);
+    do_copy_files(project_dir, ws_dir, &files, &cancelled, &silent, entries, &mut matched);
+    Ok(report(entries, &matched))
+}
+
+fn report(entries: &[Entry], matched: &[bool]) -> Vec<SkipHit> {
+    let hits: Vec<SkipHit> =
+        entries.iter().zip(matched).map(|(entry, on)| SkipHit { entry: entry.path.clone(), matched: *on }).collect();
     for line in skip_copy::flag_warnings(entries, &hits) {
         eprintln!("{line}");
     }
-    let files = skip_copy::without_skipped(&crate::stale::without_stale_output(&expanded), entries);
-    if files.is_empty() {
-        return Ok(hits);
+    hits
+}
+
+/// How many paths the notice counts. With nothing kept, a walk may still copy
+/// an empty directory git did not list, so the notice uses the unfiltered list.
+fn copy_count(files: &[String], entries: &[Entry]) -> usize {
+    let kept = skip_copy::without_skipped(files, entries).len();
+    if kept == 0 {
+        files.len()
+    } else {
+        kept
     }
-    announce_copy(files.len());
-    let cancelled = AtomicBool::new(false);
-    let silent = AtomicBool::new(false);
-    do_copy_files(project_dir, ws_dir, &files, &cancelled, &silent, entries, &symlinks);
-    Ok(hits)
+}
+
+fn needs_walk(files: &[String], entries: &[Entry]) -> bool {
+    files.iter().any(|path| {
+        let top = top_of(path);
+        !covered(top, entries) && entry_beneath(top, entries)
+    })
+}
+
+fn covered(path: &str, entries: &[Entry]) -> bool {
+    entries.iter().any(|entry| skip_copy::covers(&entry.path, path))
 }
 
 fn announce_copy(total: usize) {
@@ -103,96 +171,6 @@ fn entry_beneath(dir: &str, entries: &[Entry]) -> bool {
     entries.iter().any(|entry| lies_beneath(dir, &entry.path))
 }
 
-/// Replace a listed real directory with the files inside it when a skip entry
-/// lies strictly inside that directory. A symlink is never opened.
-fn expand_listed(project: &Path, listed: &[String], entries: &[Entry]) -> (Vec<String>, HashSet<String>) {
-    let mut files = Vec::new();
-    let mut symlinks = HashSet::new();
-    for path in listed {
-        expand_one(project, path, entries, &mut files, &mut symlinks);
-    }
-    (files, symlinks)
-}
-
-fn expand_one(project: &Path, path: &str, entries: &[Entry], files: &mut Vec<String>, symlinks: &mut HashSet<String>) {
-    let Ok(meta) = std::fs::symlink_metadata(project.join(path)) else {
-        files.push(path.to_string());
-        return;
-    };
-    if meta.file_type().is_symlink() {
-        // An entry written as though it were inside the link matches nothing,
-        // and the link itself is what gets copied.
-        if entry_beneath(path, entries) {
-            symlinks.insert(path.to_string());
-        }
-        files.push(path.to_string());
-        return;
-    }
-    if meta.is_dir() && entry_beneath(path, entries) {
-        match walk_real_dir(project, path) {
-            Ok((walked, links)) => {
-                files.extend(walked);
-                symlinks.extend(links);
-            }
-            Err(_) => files.push(path.to_string()),
-        }
-        return;
-    }
-    files.push(path.to_string());
-}
-
-/// Files and symlinks under `rel`, which is a real directory. An empty directory
-/// is kept as itself so a skip of that path still matches. Symlinks are leaves.
-fn walk_real_dir(project: &Path, rel: &str) -> std::io::Result<(Vec<String>, HashSet<String>)> {
-    let mut files = Vec::new();
-    let mut symlinks = HashSet::new();
-    walk_children(project, rel, &mut files, &mut symlinks)?;
-    if files.is_empty() {
-        files.push(rel.to_string());
-    }
-    Ok((files, symlinks))
-}
-
-fn walk_children(
-    project: &Path,
-    rel: &str,
-    files: &mut Vec<String>,
-    symlinks: &mut HashSet<String>,
-) -> std::io::Result<()> {
-    let mut entries = std::fs::read_dir(project.join(rel))?.collect::<std::io::Result<Vec<_>>>()?;
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
-        record_child(project, rel, &entry, files, symlinks)?;
-    }
-    Ok(())
-}
-
-fn record_child(
-    project: &Path,
-    parent: &str,
-    entry: &std::fs::DirEntry,
-    files: &mut Vec<String>,
-    symlinks: &mut HashSet<String>,
-) -> std::io::Result<()> {
-    let child = format!("{parent}/{}", entry.file_name().to_string_lossy());
-    let file_type = entry.file_type()?;
-    if file_type.is_symlink() {
-        symlinks.insert(child.clone());
-        files.push(child);
-        return Ok(());
-    }
-    if file_type.is_dir() {
-        let before = files.len();
-        walk_children(project, &child, files, symlinks)?;
-        if files.len() == before {
-            files.push(child);
-        }
-        return Ok(());
-    }
-    files.push(child);
-    Ok(())
-}
-
 pub(crate) fn enumerate_gitignored_files(project_dir: &Path) -> Result<Vec<String>> {
     let stdout = run_git_utf8(project_dir, &["ls-files", "--others", "--ignored", "--exclude-standard"])
         .map_err(|err| anyhow::anyhow!("failed to list gitignored files: {err}"))?;
@@ -211,21 +189,29 @@ pub(crate) fn do_copy_files(
     cancelled: &AtomicBool,
     silent: &AtomicBool,
     entries: &[Entry],
-    symlinks: &HashSet<String>,
+    matched: &mut [bool],
 ) {
-    let total = files.len();
-    let ctx = CopyCtx { project_dir, ws_dir, entries, symlinks, cancelled, silent, opts: clonetree::Options::new() };
+    let total = copy_count(files, entries);
+    let mut ctx = CopyCtx { project_dir, ws_dir, entries, matched, cancelled, silent, opts: clonetree::Options::new() };
     let top_level = top_level_names(files);
     let mut cloned: HashSet<&str> = HashSet::new();
+    let mut done: HashSet<&str> = HashSet::new();
     for name in &top_level {
         if ctx.cancelled.load(Ordering::Relaxed) {
             return;
         }
-        if copy_top(&ctx, name) {
-            cloned.insert(name);
+        match copy_top(&mut ctx, name) {
+            TopCopy::Cloned => {
+                cloned.insert(name);
+                done.insert(name);
+            }
+            TopCopy::Done => {
+                done.insert(name);
+            }
+            TopCopy::Open => {}
         }
     }
-    let Some(copied) = copy_stragglers(&ctx, files, &cloned) else {
+    let Some(copied) = copy_stragglers(&mut ctx, files, &done) else {
         return;
     };
     if !ctx.silent.load(Ordering::Relaxed) {
@@ -233,11 +219,20 @@ pub(crate) fn do_copy_files(
     }
 }
 
+/// `Cloned` counts in the summary. `Done` is a skip or a walk, and is not copied again.
+/// `Open` leaves the paths under this name to the per-file pass, as a directory that
+/// already exists in the workspace does.
+enum TopCopy {
+    Cloned,
+    Done,
+    Open,
+}
+
 struct CopyCtx<'a> {
     project_dir: &'a Path,
     ws_dir: &'a Path,
     entries: &'a [Entry],
-    symlinks: &'a HashSet<String>,
+    matched: &'a mut [bool],
     cancelled: &'a AtomicBool,
     silent: &'a AtomicBool,
     opts: clonetree::Options,
@@ -263,34 +258,40 @@ fn top_of(path: &str) -> &str {
     }
 }
 
-/// `true` when `name` was copied, so the paths under it are not copied again.
-/// A path in `symlinks` is recreated as the link it is, and is never opened.
-fn copy_top(ctx: &CopyCtx<'_>, name: &str) -> bool {
+/// The entry check comes before any stat of `name`. An empty list, or a skip that
+/// lies under no listed path, then does what the copy did before the skip list:
+/// `exists`, then `is_dir` and a whole-directory clone, or `is_file` and a copy.
+fn copy_top(ctx: &mut CopyCtx<'_>, name: &str) -> TopCopy {
     let src = ctx.project_dir.join(name);
     let dst = ctx.ws_dir.join(name);
+    if covered(name, ctx.entries) {
+        return TopCopy::Done;
+    }
     if dst.exists() {
-        return false;
+        return TopCopy::Open;
     }
-    if ctx.symlinks.contains(name) {
-        // Failure falls through to the straggler pass, which prints the warning.
-        // `is_dir` would follow the link, so this does not.
-        return copy_symlink(&src, &dst).is_ok();
+    if !entry_beneath(name, ctx.entries) {
+        if src.is_dir() {
+            return if clonetree::clone_tree(&src, &dst, &ctx.opts).is_ok() { TopCopy::Cloned } else { TopCopy::Open };
+        }
+        return if src.is_file() && std::fs::copy(&src, &dst).is_ok() { TopCopy::Cloned } else { TopCopy::Open };
     }
-    if src.is_dir() {
-        // A whole-directory clone would copy skipped files that are no longer in `files`.
-        return !skip_copy::blocks_clone(name, ctx.entries) && clonetree::clone_tree(&src, &dst, &ctx.opts).is_ok();
+    note_listed_open();
+    if walk::copy_partial(ctx, name, &src, &dst) {
+        TopCopy::Cloned
+    } else {
+        TopCopy::Done
     }
-    src.is_file() && std::fs::copy(&src, &dst).is_ok()
 }
 
 /// `None` when copying was cancelled before the summary line.
-fn copy_stragglers(ctx: &CopyCtx<'_>, files: &[String], cloned: &HashSet<&str>) -> Option<usize> {
+fn copy_stragglers(ctx: &mut CopyCtx<'_>, files: &[String], done: &HashSet<&str>) -> Option<usize> {
     let mut copied = 0usize;
     for rel_path in files {
         if ctx.cancelled.load(Ordering::Relaxed) {
             return None;
         }
-        if cloned.contains(top_of(rel_path)) {
+        if done.contains(top_of(rel_path)) {
             continue;
         }
         if copy_straggler(ctx, rel_path) {
@@ -300,17 +301,26 @@ fn copy_stragglers(ctx: &CopyCtx<'_>, files: &[String], cloned: &HashSet<&str>) 
     Some(copied)
 }
 
-fn copy_straggler(ctx: &CopyCtx<'_>, rel_path: &str) -> bool {
+fn copy_straggler(ctx: &mut CopyCtx<'_>, rel_path: &str) -> bool {
+    if covered(rel_path, ctx.entries) {
+        return false;
+    }
     let dst = ctx.ws_dir.join(rel_path);
+    let src = ctx.project_dir.join(rel_path);
+    // A nested repository git listed as one directory, whose parent already
+    // exists in the workspace. The entry check still comes before the stat.
+    if entry_beneath(rel_path, ctx.entries) {
+        if dst.exists() {
+            return false;
+        }
+        note_listed_open();
+        return walk::copy_partial(ctx, rel_path, &src, &dst);
+    }
     if dst.exists() {
         return false;
     }
-    let src = ctx.project_dir.join(rel_path);
-    if ctx.symlinks.contains(rel_path) {
-        return copied_file(ctx, rel_path, copy_symlink(&src, &dst));
-    }
     if src.is_dir() {
-        return copy_dir_straggler(ctx, rel_path, &src, &dst);
+        return clone_dir(ctx, rel_path, &src, &dst);
     }
     if src.is_file() {
         return copy_file_straggler(ctx, rel_path, &src, &dst);
@@ -318,13 +328,7 @@ fn copy_straggler(ctx: &CopyCtx<'_>, rel_path: &str) -> bool {
     false
 }
 
-fn copy_dir_straggler(ctx: &CopyCtx<'_>, rel_path: &str, src: &Path, dst: &Path) -> bool {
-    // Nested git repos (e.g. bundler git gem checkouts) appear as directory
-    // entries in `git ls-files --others`. Clone them whole, unless a skip
-    // entry is that directory or inside it.
-    if skip_copy::blocks_clone(rel_path, ctx.entries) {
-        return false;
-    }
+fn clone_dir(ctx: &CopyCtx<'_>, rel_path: &str, src: &Path, dst: &Path) -> bool {
     if let Some(parent) = dst.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -357,6 +361,8 @@ fn copied_file(ctx: &CopyCtx<'_>, rel_path: &str, result: std::io::Result<()>) -
 fn warn_unless_silent(ctx: &CopyCtx<'_>, message: &str) {
     if !ctx.silent.load(Ordering::Relaxed) {
         eprintln!("\rWarning: {message}");
+        #[cfg(test)]
+        WARNINGS.with(|w| w.borrow_mut().push(message.to_string()));
     }
 }
 
@@ -675,5 +681,256 @@ mod tests {
         assert_link(&ws.join("link"), "real");
         assert!(!ws.join("link/inside.txt").exists(), "the link is not opened");
         assert!(!ws.join("real").exists(), "the target is not gitignored, so it is not copied");
+    }
+
+    /// An empty skip list, or a skip that lies under no listed path, clones each
+    /// gitignored directory whole. It does not stat the files inside first.
+    #[test]
+    fn an_empty_list_or_a_skip_elsewhere_does_not_stat_listed_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "node_modules/\nnotes.txt\n");
+        write(&project.join("notes.txt"), "note");
+        for i in 0..6 {
+            write(&project.join(format!("node_modules/pkg{i}/index.js")), "module.exports = {}\n");
+        }
+        std::fs::create_dir_all(project.join("node_modules/empty")).unwrap();
+        symlink("index.js", project.join("node_modules/pkg0/link")).unwrap();
+
+        reset_listed_opens();
+        let (_hold, ws) = copied(&project, &[]);
+        assert_eq!(listed_opens(), 0, "the default copy stats nothing before the clone");
+        assert_eq!(std::fs::read_to_string(ws.join("node_modules/pkg0/index.js")).unwrap(), "module.exports = {}\n");
+        assert_link(&ws.join("node_modules/pkg0/link"), "index.js");
+        assert!(ws.join("node_modules/empty").is_dir());
+        assert_eq!(std::fs::read_to_string(ws.join("notes.txt")).unwrap(), "note");
+
+        reset_listed_opens();
+        let (_hold, ws) = copied(&project, &["notes.txt".into()]);
+        assert_eq!(listed_opens(), 0, "a skip elsewhere still clones node_modules with no stat per file");
+        assert!(!ws.join("notes.txt").exists());
+        assert_eq!(std::fs::read_to_string(ws.join("node_modules/pkg3/index.js")).unwrap(), "module.exports = {}\n");
+        assert_link(&ws.join("node_modules/pkg0/link"), "index.js");
+        assert!(ws.join("node_modules/empty").is_dir());
+    }
+
+    /// A skip inside a gitignored directory must not switch that directory onto
+    /// the per-file copier. Sibling links stay links, dangling ones included,
+    /// and a link to `..` is not followed.
+    #[test]
+    fn a_skip_inside_a_directory_copies_sibling_links_as_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "node_modules/\n");
+        let modules = project.join("node_modules");
+        write(&modules.join("pkg/cli.js"), "module.exports = {}\n");
+        write(&modules.join("keep.txt"), "keep\n");
+        write(&modules.join("unwanted/secret"), "no\n");
+        std::fs::create_dir_all(modules.join(".bin")).unwrap();
+        symlink("../pkg/cli.js", modules.join(".bin/tool")).unwrap();
+        symlink("..", modules.join("up")).unwrap();
+        symlink("missing", modules.join("gone")).unwrap();
+        std::fs::create_dir_all(modules.join("empty")).unwrap();
+
+        let (_hold, ws, hits) = copy_with(&project, &["node_modules/unwanted".into()]);
+        assert_eq!(hits, vec![SkipHit { entry: "node_modules/unwanted".into(), matched: true }]);
+        assert!(!ws.join("node_modules/unwanted").exists(), "the named path stays behind");
+        assert_eq!(std::fs::read_to_string(ws.join("node_modules/keep.txt")).unwrap(), "keep\n");
+        assert_eq!(std::fs::read_to_string(ws.join("node_modules/pkg/cli.js")).unwrap(), "module.exports = {}\n");
+        assert_link(&ws.join("node_modules/.bin/tool"), "../pkg/cli.js");
+        assert_link(&ws.join("node_modules/up"), "..");
+        assert_link(&ws.join("node_modules/gone"), "missing");
+        assert!(ws.join("node_modules/empty").is_dir(), "an empty sibling directory is copied");
+        assert!(!ws.join("node_modules/up/.git").exists(), "the directory link is copied as a link");
+    }
+
+    /// A skip that names nothing under an empty directory still leaves that
+    /// directory in place, with its permissions. A directory that cannot be
+    /// read is warned about, the same way a clone that fails is warned about.
+    #[test]
+    fn a_missed_skip_under_an_empty_directory_keeps_the_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let project = nested_repo(tmp.path());
+        let empty = project.join("vendor/subrepo/tmp");
+        std::fs::remove_file(empty.join("cache")).unwrap();
+        std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o750)).unwrap();
+
+        let (_hold, ws, hits) = copy_with(&project, &["vendor/subrepo/tmp/typo".into()]);
+        assert_eq!(hits, vec![SkipHit { entry: "vendor/subrepo/tmp/typo".into(), matched: false }]);
+        assert!(ws.join("vendor/subrepo/tmp").is_dir(), "the empty directory stays");
+        let mode = std::fs::metadata(ws.join("vendor/subrepo/tmp")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o750, "the walked directory keeps the source permissions");
+        assert_eq!(std::fs::read_to_string(ws.join("vendor/subrepo/lib.rb")).unwrap(), "module Lib; end\n");
+        assert!(ws.join("vendor/subrepo/tmp").read_dir().unwrap().next().is_none(), "tmp is empty");
+        assert_link(&ws.join("vendor/subrepo/link"), "lib.rb");
+        assert!(ws.join("vendor/subrepo/.git/HEAD").is_file(), "the nested .git is copied");
+        assert!(ws.join("vendor/subrepo/.git/refs/tags").is_dir(), "an empty directory inside .git stays");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let project = nested_repo(tmp.path());
+        let locked = project.join("vendor/subrepo/locked");
+        write(&locked.join("file"), "x\n");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let cannot_read = std::fs::read_dir(&locked).is_err();
+        clear_warnings();
+        let (_hold, ws, hits) = copy_with(&project, &["vendor/subrepo/locked/typo".into()]);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::set_permissions(ws.join("vendor/subrepo/locked"), std::fs::Permissions::from_mode(0o755));
+        assert!(!hits[0].matched, "an unreadable directory confirms no match: {hits:?}");
+        if cannot_read {
+            let warnings = take_warnings();
+            assert!(
+                warnings.iter().any(|line| line.contains("could not clone dir") && line.contains("locked")),
+                "a directory that cannot be read is reported: {warnings:?}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(ws.join("vendor/subrepo/lib.rb")).unwrap(), "module Lib; end\n");
+        assert_eq!(std::fs::read_to_string(ws.join("vendor/subrepo/extra.rb")).unwrap(), "kept\n");
+    }
+
+    /// What one copied path is. Symlinks are not followed.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Snap {
+        File { bytes: Vec<u8>, mode: u32 },
+        Dir { mode: u32 },
+        Link { target: PathBuf },
+    }
+
+    fn mode_of(meta: &std::fs::Metadata) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o777
+    }
+
+    fn inventory(root: &Path) -> std::collections::BTreeMap<String, Snap> {
+        let mut out = std::collections::BTreeMap::new();
+        inventory_at(root, root, &mut out);
+        out
+    }
+
+    fn inventory_at(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, Snap>) {
+        let Ok(read) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut children = read.collect::<std::io::Result<Vec<_>>>().unwrap_or_default();
+        children.sort_by_key(|entry| entry.file_name());
+        for entry in children {
+            let path = entry.path();
+            let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                let target = std::fs::read_link(&path).unwrap_or_default();
+                out.insert(rel, Snap::Link { target });
+                continue;
+            }
+            if meta.is_dir() {
+                out.insert(rel.clone(), Snap::Dir { mode: mode_of(&meta) });
+                inventory_at(root, &path, out);
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap_or_default();
+            out.insert(rel, Snap::File { bytes, mode: mode_of(&meta) });
+        }
+    }
+
+    fn without_entries(
+        tree: std::collections::BTreeMap<String, Snap>,
+        entries: &[Entry],
+    ) -> std::collections::BTreeMap<String, Snap> {
+        tree.into_iter().filter(|(path, _)| !entries.iter().any(|entry| skip_copy::covers(&entry.path, path))).collect()
+    }
+
+    /// Build `w/` from `items`. Each item is path components and a kind: 0 file,
+    /// 1 empty directory, 2 dangling link, 3 link to `sib`, 4 nested repository.
+    /// An ancestor is a file or a link, so a child cannot be created under it.
+    fn parent_is_not_dir(path: &Path) -> bool {
+        let mut cursor = path.parent();
+        while let Some(dir) = cursor {
+            if let Ok(meta) = std::fs::symlink_metadata(dir)
+                && !meta.is_dir()
+            {
+                return true;
+            }
+            cursor = dir.parent();
+        }
+        false
+    }
+
+    fn build_random_tree(project: &Path, items: &[(Vec<String>, u8)]) {
+        let root = project.join("w");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(root.join("empty")).unwrap();
+        write(&root.join("file.txt"), "body\n");
+        symlink("file.txt", root.join("link")).unwrap();
+        symlink("missing", root.join("gone")).unwrap();
+        let nested = root.join("vendor/sub");
+        write(&nested.join("lib.txt"), "lib\n");
+        write(&nested.join("keep.txt"), "keep\n");
+        std::fs::create_dir_all(nested.join("empty")).unwrap();
+        symlink("lib.txt", nested.join("link")).unwrap();
+        symlink("nowhere", nested.join("gone")).unwrap();
+        git(&nested, &["init", "-q"]);
+        for (parts, kind) in items {
+            if parts.is_empty() || parts.iter().any(|part| part.is_empty()) {
+                continue;
+            }
+            let rel = parts.join("/");
+            let path = root.join(&rel);
+            if std::fs::symlink_metadata(&path).is_ok() || parent_is_not_dir(&path) {
+                continue;
+            }
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            match kind % 5 {
+                0 => write(&path, &rel),
+                1 => std::fs::create_dir_all(&path).unwrap(),
+                2 => symlink("missing", &path).unwrap(),
+                3 => symlink("sib", &path).unwrap(),
+                _ => {
+                    std::fs::create_dir_all(&path).unwrap();
+                    write(&path.join("inside.txt"), &rel);
+                    git(&path, &["init", "-q"]);
+                }
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(16))]
+        /// Copying with a skip list is the default copy with those paths removed:
+        /// links, dangling links, empty directories and nested repositories included.
+        #[test]
+        fn copy_with_a_skip_list_matches_the_default_copy_without_those_paths(
+            items in proptest::collection::vec(
+                (proptest::collection::vec("[a-c]", 1..4), proptest::num::u8::ANY),
+                0..6,
+            ),
+            skip_at in proptest::collection::vec(0..8usize, 0..3),
+            typo in proptest::bool::ANY,
+        ) {
+            let tmp = tempfile::tempdir().unwrap();
+            let project = repo(tmp.path(), "w/\n");
+            build_random_tree(&project, &items);
+            let mut skips = vec!["w/file.txt".to_string(), "w/vendor/sub/keep.txt".to_string()];
+            if typo {
+                skips.push("w/empty/typo".to_string());
+                skips.push("w/vendor/sub/empty/typo".to_string());
+            }
+            for at in skip_at {
+                if let Some((parts, _)) = items.get(at % items.len().max(1))
+                    && !parts.is_empty()
+                {
+                    skips.push(format!("w/{}", parts.join("/")));
+                }
+            }
+            let entries = skip_copy::combine(&skips, &[]).unwrap();
+            let (_default_hold, default_ws) = copied(&project, &[]);
+            let (_skip_hold, skip_ws, _) = copy_with(&project, &skips);
+            let expected = without_entries(inventory(&default_ws), &entries);
+            let got = inventory(&skip_ws);
+            proptest::prop_assert_eq!(got, expected);
+        }
     }
 }

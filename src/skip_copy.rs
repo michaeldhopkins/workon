@@ -95,12 +95,6 @@ pub(crate) fn flag_warnings(entries: &[Entry], hits: &[SkipHit]) -> Vec<String> 
     lines
 }
 
-/// A top-level directory must be copied file by file when an entry is that directory or inside it.
-/// Cloning it whole would bring the skipped paths along.
-pub(crate) fn blocks_clone(top: &str, entries: &[Entry]) -> bool {
-    entries.iter().any(|entry| covers(top, &entry.path))
-}
-
 /// `skip_copy` from the global workon config. An empty file is an empty list.
 pub(crate) fn parse_config(text: &str) -> Result<Vec<String>> {
     if text.trim().is_empty() {
@@ -212,15 +206,6 @@ mod tests {
         assert_eq!(parse_config("skip_copy = [\"target\", \"node_modules\"]\n").unwrap(), ["target", "node_modules"]);
         let err = parse_config("skip-copy = [\"target\"]\n").unwrap_err().to_string();
         assert!(err.contains("unknown"), "{err}");
-    }
-
-    #[test]
-    fn a_clone_is_blocked_when_an_entry_is_inside_the_directory() {
-        let entries = combine(&["build/sub".into()], &["target".into()]).unwrap();
-        assert!(blocks_clone("build", &entries));
-        assert!(blocks_clone("target", &entries));
-        assert!(!blocks_clone("target2", &entries));
-        assert!(!blocks_clone("secret.key", &entries));
     }
 
     proptest::proptest! {
