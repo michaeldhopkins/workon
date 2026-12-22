@@ -100,17 +100,18 @@ fn create_writable(dst: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     // Readable only by us before the source mode goes on, so a private folder is never open to others.
-    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(dst)
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dst)
 }
 
-/// `path` names something under a directory the git list already showed, and
-/// that something is in `root`. A symlink is not entered, so a path through one
+/// `path` lies inside something git listed whole (a nested repository), and it is in
+/// `root`. A symlink is not entered, so a path through one
 /// matches nothing. Both ways out of the copy ask this before the warning.
 pub(super) fn in_source(root: &Path, listed: &[String], path: &str) -> bool {
-    let Some((top, _)) = path.split_once('/') else {
-        return false;
-    };
-    listed.iter().any(|file| crate::skip_copy::covers(top, file)) && exists_unfollowed(root, path)
+    listed.iter().any(|file| crate::skip_copy::covers(file, path)) && exists_unfollowed(root, path)
 }
 
 fn exists_unfollowed(root: &Path, rel: &str) -> bool {

@@ -875,6 +875,21 @@ mod tests {
         );
     }
 
+    /// A tracked file beside an ignored one is not copied by this step, so naming it
+    /// skips nothing, and the caller is told so.
+    #[test]
+    fn a_tracked_path_beside_an_ignored_one_matches_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "config/master.key\n");
+        write(&project.join("config/database.yml"), "tracked\n");
+        write(&project.join("config/master.key"), "key\n");
+        git(&project, &["add", "config/database.yml"]);
+
+        let (_hold, ws, hits) = copy_with(&project, &["config/database.yml".into()]);
+        assert!(!hits[0].matched, "{hits:?}");
+        assert!(ws.join("config/master.key").exists());
+    }
+
     /// Skipping a nested repository covers a path inside it. That path still
     /// matched, whether the repository was the top name or a straggler.
     #[test]
