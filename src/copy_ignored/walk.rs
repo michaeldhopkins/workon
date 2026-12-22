@@ -100,11 +100,14 @@ fn create_writable(dst: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     // Readable only by us before the source mode goes on, so a private folder is never open to others.
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(dst)
+    {
+        let mut builder = std::fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(dst)
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir(dst)
 }
 
 /// `path` lies inside something git listed whole (a nested repository), and it is in
