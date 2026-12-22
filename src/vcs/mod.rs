@@ -1,5 +1,6 @@
 mod git;
 pub(crate) mod jj;
+pub(crate) mod record;
 mod trunk;
 pub use self::trunk::PinnedBase;
 
@@ -27,12 +28,16 @@ pub trait Vcs: Send + Sync {
     fn create_workspace(&self, project_dir: &Path, ws_dir: &Path, ws_id: &str, trunk: &str) -> Result<String>;
     fn pre_copy_sync(&self, project_dir: &Path);
 
+    /// Record the workspace's own working copy before teardown checks for
+    /// unsaved work (never the primary checkout).
+    fn record_working_copy(&self, ws_dir: &Path) -> Result<()>;
+
     /// Files in the workspace whose work would be lost on teardown — i.e.
     /// changes not already reachable from a bookmark/branch or a remote. Work
     /// you've already named or pushed is excluded, so a clean "finish, bookmark,
     /// leave" flow reports nothing and the save prompt stays silent. `base` is
     /// the pinned branch-point commit returned by `create_workspace`.
-    fn changed_files(&self, ws_id: &str, base: &str, project_dir: &Path, ws_dir: &Path) -> Vec<String>;
+    fn changed_files(&self, ws_id: &str, base: &str, project_dir: &Path, ws_dir: &Path) -> Result<Vec<String>>;
 
     /// Bookmark/branch the unsaved in-stack work under `workon/<ws_id>`.
     fn save_work(&self, ws_id: &str, base: &str, project_dir: &Path, ws_dir: &Path) -> Result<()>;
@@ -140,8 +145,11 @@ mod tests {
             Ok("base".into())
         }
         fn pre_copy_sync(&self, _: &Path) {}
-        fn changed_files(&self, _: &str, _: &str, _: &Path, _: &Path) -> Vec<String> {
-            Vec::new()
+        fn record_working_copy(&self, _: &Path) -> Result<()> {
+            Ok(())
+        }
+        fn changed_files(&self, _: &str, _: &str, _: &Path, _: &Path) -> Result<Vec<String>> {
+            Ok(Vec::new())
         }
         fn save_work(&self, _: &str, _: &str, _: &Path, _: &Path) -> Result<()> {
             Ok(())

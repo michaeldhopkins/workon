@@ -10,22 +10,18 @@ pub struct GitBackend;
 impl GitBackend {
     /// Whether the worktree's HEAD has commits ahead of the pinned `base` that no
     /// branch or remote ref contains — i.e. committed work teardown would orphan.
-    fn has_unnamed_commits(&self, base: &str, ws_dir: &Path) -> bool {
-        let ahead = run_git_utf8(ws_dir, &["rev-list", &format!("{base}..HEAD")])
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false);
-        if !ahead {
-            return false;
+    fn has_unnamed_commits(&self, base: &str, ws_dir: &Path) -> Result<bool> {
+        let ahead = super::record::run_git_utf8_one_line(ws_dir, &["rev-list", &format!("{base}..HEAD")])?;
+        if ahead.trim().is_empty() {
+            return Ok(false);
         }
         // If any local branch or remote ref already contains HEAD, the work is
         // saved (named or pushed) and shouldn't prompt.
-        let contained = run_git_utf8(
+        let contained = super::record::run_git_utf8_one_line(
             ws_dir,
             &["for-each-ref", "--contains", "HEAD", "--format=%(refname)", "refs/heads", "refs/remotes"],
-        )
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
-        !contained
+        )?;
+        Ok(contained.trim().is_empty())
     }
 }
 
@@ -56,7 +52,11 @@ impl Vcs for GitBackend {
         // git worktrees have their own index; no sync needed.
     }
 
-    fn changed_files(&self, _ws_id: &str, base: &str, _project_dir: &Path, ws_dir: &Path) -> Vec<String> {
+    fn record_working_copy(&self, ws_dir: &Path) -> Result<()> {
+        super::record::run_git_one_line(ws_dir, &["status", "--porcelain"])
+    }
+
+    fn changed_files(&self, _ws_id: &str, base: &str, _project_dir: &Path, ws_dir: &Path) -> Result<Vec<String>> {
         // Two sources of would-vanish work in a worktree (jj only has the
         // second, since it auto-snapshots): a dirty tree, and commits on the
         // detached HEAD that no branch or remote names.
@@ -66,32 +66,34 @@ impl Vcs for GitBackend {
         // trim: `git status --porcelain` emits " M path" for modified-unstaged
         // files; trimming the leading space corrupts line.get(3..). Generated
         // files are already dropped via .git/info/exclude.
-        if let Ok(out) = run_git(ws_dir, &["status", "--porcelain"]) {
-            files.extend(out.stdout_lossy().lines().filter_map(|line| line.get(3..).map(|p| p.to_string())));
-        }
+        let out = run_git(ws_dir, &["status", "--porcelain"])
+            .map_err(|err| anyhow::anyhow!("{}", super::record::one_line_run_error(&err)))?;
+        files.extend(out.stdout_lossy().lines().filter_map(|line| line.get(3..).map(|p| p.to_string())));
 
         // 2. Committed work not reachable from any branch or remote — lost when
         // the worktree is removed (reflog only). Diff against the pinned base.
-        if self.has_unnamed_commits(base, ws_dir)
-            && let Ok(out) = run_git(ws_dir, &["diff", "--name-only", &format!("{base}...HEAD")])
-        {
+        if self.has_unnamed_commits(base, ws_dir)? {
+            let out = run_git(ws_dir, &["diff", "--name-only", &format!("{base}...HEAD")])
+                .map_err(|err| anyhow::anyhow!("{}", super::record::one_line_run_error(&err)))?;
             files.extend(out.stdout_lossy().lines().map(str::to_string));
         }
 
         files.sort();
         files.dedup();
-        files
+        Ok(files)
     }
 
     fn save_work(&self, ws_id: &str, _base: &str, project_dir: &Path, ws_dir: &Path) -> Result<()> {
-        // Commit any uncommitted changes; a clean tree just means the work is
-        // already committed on the detached HEAD (still unnamed until we branch).
-        let _ = run_git(ws_dir, &["add", "-A"]);
-        let _ = run_git(ws_dir, &["commit", "-m", &format!("wip: workon/{ws_id}")]);
+        let status = run_git(ws_dir, &["status", "--porcelain"])
+            .map_err(|err| anyhow::anyhow!("{}", super::record::one_line_run_error(&err)))?;
+        if !status.stdout_lossy().trim().is_empty() {
+            super::record::run_git_one_line(ws_dir, &["add", "-A"])?;
+            super::record::run_git_one_line(ws_dir, &["commit", "-m", &format!("wip: workon/{ws_id}")])?;
+        }
 
-        let hash = run_git_utf8(ws_dir, &["rev-parse", "HEAD"]).context("failed to get commit hash")?;
+        let hash = super::record::run_git_utf8_one_line(ws_dir, &["rev-parse", "HEAD"])?;
 
-        run_git(project_dir, &["branch", &format!("workon/{ws_id}"), &hash]).context("failed to create branch")?;
+        super::record::run_git_one_line(project_dir, &["branch", &format!("workon/{ws_id}"), &hash])?;
 
         eprintln!("Saved as branch workon/{ws_id}");
         Ok(())
@@ -134,7 +136,7 @@ impl Vcs for GitBackend {
 
     fn save_stranded(&self, project_dir: &Path, ws_id: &str, commit_id: &str) -> Result<()> {
         let name = format!("workon/{ws_id}-{commit_id}");
-        run_git(project_dir, &["branch", &name, commit_id]).context("failed to branch stranded commit")?;
+        super::record::run_git_one_line(project_dir, &["branch", &name, commit_id])?;
         eprintln!("Saved stranded commit {commit_id} as branch {name}");
         Ok(())
     }
@@ -375,7 +377,7 @@ mod tests {
 
         let backend = GitBackend;
         let base = base_of(&repo, "origin/main");
-        assert!(backend.changed_files("ws-test", &base, &repo, &repo).is_empty());
+        assert!(backend.changed_files("ws-test", &base, &repo, &repo).unwrap().is_empty());
     }
 
     #[test]
@@ -387,7 +389,7 @@ mod tests {
 
         let backend = GitBackend;
         let base = base_of(&repo, "origin/main");
-        let files = backend.changed_files("ws-test", &base, &repo, &repo);
+        let files = backend.changed_files("ws-test", &base, &repo, &repo).unwrap();
         assert_eq!(files, vec!["new_file.txt"]);
     }
 
@@ -404,7 +406,7 @@ mod tests {
 
         let backend = GitBackend;
         let base = base_of(&repo, "origin/main");
-        let files = backend.changed_files("ws-test", &base, &repo, &repo);
+        let files = backend.changed_files("ws-test", &base, &repo, &repo).unwrap();
         assert_eq!(files, vec!["README.md"]);
     }
 
@@ -432,12 +434,12 @@ mod tests {
         // Before excluding, the generated file shows up as a change.
         let backend = GitBackend;
         let base = base_of(&repo, "origin/main");
-        assert_eq!(backend.changed_files("ws-test", &base, &repo, &repo), vec![".env.test.local"]);
+        assert_eq!(backend.changed_files("ws-test", &base, &repo, &repo).unwrap(), vec![".env.test.local"]);
 
         backend.ignore_generated_file(&repo, &repo, ".env.test.local");
 
         assert!(
-            backend.changed_files("ws-test", &base, &repo, &repo).is_empty(),
+            backend.changed_files("ws-test", &base, &repo, &repo).unwrap().is_empty(),
             "excluded file should not surface in git status"
         );
     }
@@ -522,7 +524,7 @@ mod tests {
         git_c(&ws, &["add", "."]);
         git_c(&ws, &["commit", "-m", "feature work"]);
 
-        let changed = backend.changed_files("ws-x", &base, &repo, &ws);
+        let changed = backend.changed_files("ws-x", &base, &repo, &ws).unwrap();
         assert!(
             changed.contains(&"feature.txt".to_string()),
             "unnamed committed work should be detected, got {changed:?}"
@@ -547,7 +549,7 @@ mod tests {
         git_c(&ws, &["commit", "-m", "feature work"]);
         git_c(&ws, &["checkout", "-b", "feature"]);
 
-        assert!(backend.changed_files("ws-x", &base, &repo, &ws).is_empty(), "work on a branch is saved");
+        assert!(backend.changed_files("ws-x", &base, &repo, &ws).unwrap().is_empty(), "work on a branch is saved");
 
         backend.forget_workspace("ws-x", &repo, &ws).unwrap();
     }
@@ -629,7 +631,7 @@ mod tests {
         git_c(&ws, &["commit", "-m", "in-progress work"]);
 
         assert!(
-            !backend.changed_files("ws-c", &base, &repo, &ws).is_empty(),
+            !backend.changed_files("ws-c", &base, &repo, &ws).unwrap().is_empty(),
             "current-stack work is handled by changed_files"
         );
         assert!(

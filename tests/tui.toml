@@ -138,3 +138,15 @@ test = "tests/tui/mod.rs::w_reads_the_hook_again_at_teardown"
 [[pty]]
 what = "-w does not start under an untrusted default config"
 test = "tests/tui/mod.rs::w_does_not_start_under_an_untrusted_default_config"
+
+[[pty]]
+what = "-w in a jj repo records new files before prompting, saves on y, and keeps primary unsnapshotted"
+test = "tests/tui/mod.rs::w_jj_save_prompt_records_new_file_and_keeps_primary_clean"
+
+[[pty]]
+what = "-w in a jj repo records new files before prompting and discards on n"
+test = "tests/tui/mod.rs::w_jj_save_prompt_no_discards_new_file"
+
+[[pty]]
+what = "-w in a jj repo keeps the workspace and exits non-zero when recording fails"
+test = "tests/tui/mod.rs::w_jj_keeps_workspace_when_recording_fails"

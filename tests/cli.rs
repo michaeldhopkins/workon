@@ -2061,3 +2061,361 @@ fn the_default_config_may_be_named_default_and_declare_before_destroy() {
     let out = world.workon(&proj).args(["run", "-c", "default"]).output().unwrap();
     assert!(!String::from_utf8_lossy(&out.stderr).contains("cannot declare one"));
 }
+
+fn jj_create_named(repo: &JjRepo, name: &str, base: Option<&str>) -> (String, PathBuf) {
+    let mut args = vec!["create", "--name", name];
+    if let Some(rev) = base {
+        args.extend(["--base", rev]);
+    }
+    let out = repo.world.workon(&repo.proj).args(args).assert().success().get_output().stdout.clone();
+    let path_line = String::from_utf8_lossy(&out).lines().last().expect("create prints workspace path").to_string();
+    let ws_dir = PathBuf::from(&path_line);
+    let ws_id = ws_dir
+        .file_name()
+        .expect("workspace dir name")
+        .to_string_lossy()
+        .strip_prefix("proj-")
+        .expect("proj- prefix")
+        .to_string();
+    (ws_id, ws_dir)
+}
+
+fn jj_empty_flag(repo_dir: &Path, rev: &str) -> String {
+    jj(
+        repo_dir,
+        &["--ignore-working-copy", "--no-pager", "--color=never", "log", "--no-graph", "-r", rev, "-T", "empty"],
+    )
+    .trim()
+    .to_string()
+}
+
+fn jj_commit_id(repo_dir: &Path, rev: &str) -> String {
+    jj(
+        repo_dir,
+        &["--ignore-working-copy", "--no-pager", "--color=never", "log", "--no-graph", "-r", rev, "-T", "commit_id"],
+    )
+    .trim()
+    .to_string()
+}
+
+fn single_error_line(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 1, "expected exactly one non-empty stderr line, got:\n{text}");
+    lines[0].to_string()
+}
+
+/// Reproduces the 0.31.0 data loss bug: creating a file in a jj workspace without
+/// running any jj command in it, then running `workon destroy` (Save). Teardown must
+/// record only that workspace's working copy, save `workon/<ws_id>`, remove the
+/// workspace, and leave the primary checkout (`default@`) unsnapshotted.
+#[test]
+fn destroy_records_and_saves_unrecorded_file_without_touching_primary() {
+    let Some(repo) = JjRepo::new() else { return };
+    let (ws_id, ws_dir) = jj_create_named(&repo, "t", Some("main"));
+    std::fs::write(ws_dir.join("new.txt"), "x\n").unwrap();
+
+    // Unsnapshotted file in the primary checkout must remain untouched by teardown.
+    std::fs::write(repo.proj.join("primary.txt"), "primary\n").unwrap();
+    let primary_before = jj_commit_id(&repo.proj, "default@");
+    assert_eq!(jj_empty_flag(&repo.proj, "default@"), "true");
+
+    let out = repo
+        .world
+        .workon(&repo.proj)
+        .args(["destroy", ws_dir.to_str().unwrap(), "--json"])
+        .write_stdin("")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("destroy --json");
+    let bookmark = format!("workon/{ws_id}");
+    assert_eq!(report["saved"], serde_json::json!([bookmark]), "{report}");
+    assert_removed_soon(&ws_dir);
+
+    let rescued = jj(&repo.proj, &["--ignore-working-copy", "--no-pager", "file", "show", "new.txt", "-r", &bookmark]);
+    assert_eq!(rescued, "x\n");
+    assert_eq!(jj_empty_flag(&repo.proj, "default@"), "true", "primary checkout was snapshotted");
+    assert_eq!(jj_commit_id(&repo.proj, "default@"), primary_before, "primary @ commit changed");
+}
+
+/// Session exit with closed stdin (`workon -w < /dev/null`) in a jj repo also records
+/// the workspace's working copy before checking for unsaved work and leaves the primary
+/// checkout unsnapshotted.
+#[test]
+fn w_session_exit_eof_records_and_saves_unrecorded_file_in_jj() {
+    let Some(bin) = jj_bin() else { return };
+    let world = World::new();
+    world.stubs.set("jj", &format!("exec '{}' \"$@\"", bin.display()));
+    let proj = world.project(&[("README.md", "hi\n")]);
+    jj(&proj, &["git", "init", "--colocate"]);
+    jj(&proj, &["bookmark", "track", "main@origin"]);
+    // Record primary's clean state before attach, then write an unsnapshotted file
+    // in primary *during* the session (after `provision`'s `pre_copy_sync`) so any
+    // snapshot during teardown is caught.
+    jj(&proj, &["status"]);
+    let primary_before = jj_commit_id(&proj, "default@");
+    let primary_file = proj.join("primary.txt");
+    world.stubs.set(
+        "zellij",
+        &format!(
+            "case \"$1\" in\n\
+             --version) echo 'zellij 0.43.1' ;;\n\
+             list-sessions) echo 'No active zellij sessions found.' >&2; exit 1 ;;\n\
+             --new-session-with-layout) printf 'from-session\\n' > session.txt; printf 'keep-unsnapshotted\\n' > '{}' ;;\n\
+             esac",
+            primary_file.display()
+        ),
+    );
+
+    world.workon(&proj).arg("-w").write_stdin("").assert().success();
+
+    let ws_dir = world.stubs.call("zellij", "--new-session-with-layout").cwd;
+    let ws_id = ws_dir.file_name().unwrap().to_string_lossy().strip_prefix("proj-").unwrap().to_string();
+    let bookmark = format!("workon/{ws_id}");
+    assert_removed_soon(&ws_dir);
+    let rescued = jj(&proj, &["--ignore-working-copy", "--no-pager", "file", "show", "session.txt", "-r", &bookmark]);
+    assert_eq!(rescued, "from-session\n");
+    assert_eq!(jj_empty_flag(&proj, "default@"), "true", "primary @ was snapshotted by -w teardown");
+    assert_eq!(jj_commit_id(&proj, "default@"), primary_before, "primary @ commit changed");
+}
+
+/// Files written by a passing `before-destroy` command are recorded and saved too.
+#[test]
+fn destroy_records_files_written_by_before_destroy_hook() {
+    let Some(repo) = JjRepo::new() else { return };
+    let (ws_id, ws_dir) = jj_create_named(&repo, "hooked", Some("main"));
+    repo.world.stubs.set("gate", "printf 'written by hook\\n' > \"$1/hook.txt\"\nexit 0");
+    repo.world.default_config_declaring("before-destroy \"gate\"");
+
+    let out = repo
+        .world
+        .workon(&repo.proj)
+        .args(["destroy", ws_dir.to_str().unwrap(), "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("destroy --json");
+    let bookmark = format!("workon/{ws_id}");
+    assert_eq!(report["saved"], serde_json::json!([bookmark]), "{report}");
+    assert_removed_soon(&ws_dir);
+    let rescued = jj(&repo.proj, &["--ignore-working-copy", "--no-pager", "file", "show", "hook.txt", "-r", &bookmark]);
+    assert_eq!(rescued, "written by hook\n");
+}
+
+/// A stale working copy in the workspace cannot be recorded: with Save, destroy keeps
+/// the folder, says why in one line, and exits non-zero. `--no-save` stays as it is.
+#[test]
+fn destroy_keeps_jj_workspace_on_stale_working_copy_unless_no_save() {
+    let Some(repo) = JjRepo::new() else { return };
+    let (_ws_id, ws_dir) = jj_create_named(&repo, "stale", Some("main"));
+    let op_before = jj(&repo.proj, &["op", "log", "--ignore-working-copy", "--no-graph", "-n1", "-T", "id.short()"])
+        .trim()
+        .to_string();
+    std::fs::write(ws_dir.join("first.txt"), "one\n").unwrap();
+    jj(&ws_dir, &["status"]);
+    jj(&repo.proj, &["op", "restore", &op_before]);
+    std::fs::write(ws_dir.join("second.txt"), "two\n").unwrap();
+
+    let out = repo
+        .world
+        .workon(&repo.proj)
+        .args(["destroy", ws_dir.to_str().unwrap(), "--json"])
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    assert!(out.stdout.is_empty(), "no JSON on failure: {}", String::from_utf8_lossy(&out.stdout));
+    let line = single_error_line(&out.stderr);
+    assert!(line.contains("stale"), "expected stale reason in one line: {line}");
+    assert!(ws_dir.join("second.txt").is_file(), "workspace and unsaved file must stay");
+
+    repo.world.workon(&repo.proj).args(["destroy", "--no-save", ws_dir.to_str().unwrap()]).assert().success();
+    assert_removed_soon(&ws_dir);
+}
+
+/// A file larger than `snapshot.max-new-file-size` is refused by jj (which exits 0
+/// with a warning on stderr). Teardown must keep the folder, say why in one line, and
+/// exit non-zero; `--no-save` stays as it is.
+#[test]
+fn destroy_keeps_jj_workspace_when_file_exceeds_snapshot_size_limit() {
+    let Some(repo) = JjRepo::new() else { return };
+    let (_ws_id, ws_dir) = jj_create_named(&repo, "big", Some("main"));
+    std::fs::write(ws_dir.join("big.bin"), vec![b'x'; 2 * 1024 * 1024]).unwrap();
+
+    let out = repo
+        .world
+        .workon(&repo.proj)
+        .args(["destroy", ws_dir.to_str().unwrap(), "--json"])
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    assert!(out.stdout.is_empty(), "no JSON on failure: {}", String::from_utf8_lossy(&out.stdout));
+    let line = single_error_line(&out.stderr);
+    assert!(line.contains("big.bin"), "expected refused filename in one line: {line}");
+    assert!(ws_dir.join("big.bin").is_file(), "oversize file must not be deleted");
+
+    repo.world.workon(&repo.proj).args(["destroy", "--no-save", ws_dir.to_str().unwrap()]).assert().success();
+    assert_removed_soon(&ws_dir);
+}
+
+/// Missing `jj`, failing `jj`, full disk, lock held, or failing `save_work`: with Save,
+/// teardown keeps the folder, says why in one line, and exits non-zero. `--no-save`
+/// stays as it is when recording cannot run.
+#[test]
+fn destroy_keeps_jj_workspace_on_jj_missing_failing_full_disk_lock_and_save_error() {
+    let Some(bin) = jj_bin() else { return };
+
+    // 1. jj missing from PATH
+    {
+        let Some(repo) = JjRepo::new() else { return };
+        let (_ws_id, ws_dir) = jj_create_named(&repo, "missing-jj", Some("main"));
+        std::fs::write(ws_dir.join("new.txt"), "keep\n").unwrap();
+        repo.world.stubs.remove("jj");
+
+        let out = repo
+            .world
+            .workon(&repo.proj)
+            .args(["destroy", ws_dir.to_str().unwrap()])
+            .assert()
+            .failure()
+            .get_output()
+            .clone();
+        let line = single_error_line(&out.stderr);
+        assert!(line.contains("jj"), "expected jj reason: {line}");
+        assert!(ws_dir.join("new.txt").is_file());
+    }
+
+    // 2. jj failing, full disk, and lock held on `status`
+    for (label, stderr_body, needle) in [
+        ("fail", "Error: unexpected jj failure\nHint: check repo\n", "unexpected jj failure"),
+        (
+            "full-disk",
+            "Error: Failed to snapshot the working copy\nCaused by:\n1: No space left on device (os error 28)\n",
+            "No space left on device",
+        ),
+        (
+            "lock",
+            "Error: Failed to lock working copy\nCaused by:\n1: lock held by another process\n",
+            "lock held by another process",
+        ),
+    ] {
+        let Some(repo) = JjRepo::new() else { return };
+        let (_ws_id, ws_dir) = jj_create_named(&repo, label, Some("main"));
+        std::fs::write(ws_dir.join("new.txt"), "keep\n").unwrap();
+        repo.world.stubs.set(
+            "jj",
+            &format!(
+                "if [ \"$1\" = status ]; then printf '%b' '{stderr_body}' >&2; exit 1; fi\nexec '{}' \"$@\"",
+                bin.display()
+            ),
+        );
+
+        let out = repo
+            .world
+            .workon(&repo.proj)
+            .args(["destroy", ws_dir.to_str().unwrap(), "--json"])
+            .assert()
+            .failure()
+            .get_output()
+            .clone();
+        assert!(out.stdout.is_empty(), "{label}: no JSON on failure");
+        let line = single_error_line(&out.stderr);
+        assert!(line.contains(needle), "{label}: expected {needle:?} in {line:?}");
+        assert!(ws_dir.join("new.txt").is_file(), "{label}: folder must stay");
+
+        repo.world.workon(&repo.proj).args(["destroy", "--no-save", ws_dir.to_str().unwrap()]).assert().success();
+        assert_removed_soon(&ws_dir);
+    }
+
+    // 3. `save_work` (`jj bookmark set`) fails after recording: must NOT delete what could not be saved.
+    {
+        let Some(repo) = JjRepo::new() else { return };
+        let (_ws_id, ws_dir) = jj_create_named(&repo, "save-fail", Some("main"));
+        std::fs::write(ws_dir.join("new.txt"), "keep\n").unwrap();
+        repo.world.stubs.set(
+            "jj",
+            &format!(
+                "case \"$*\" in *\"bookmark set\"*) echo 'Error: No space left on device (os error 28)' >&2; exit 1 ;; esac\n\
+                 exec '{}' \"$@\"",
+                bin.display()
+            ),
+        );
+
+        let out = repo
+            .world
+            .workon(&repo.proj)
+            .args(["destroy", ws_dir.to_str().unwrap(), "--json"])
+            .assert()
+            .failure()
+            .get_output()
+            .clone();
+        assert!(out.stdout.is_empty(), "no JSON when save fails");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("No space left on device"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(ws_dir.join("new.txt").is_file(), "must keep workspace when bookmark set fails");
+    }
+}
+
+/// Git repository: an uncommitted file in a git worktree is saved by `workon destroy`,
+/// and if git fails to commit/save it, the worktree is kept and destroy exits non-zero.
+#[test]
+fn destroy_saves_uncommitted_new_file_in_git_worktree() {
+    let world = World::new();
+    let proj = world.project(&[("README.md", "hi\n")]);
+    let out = world.workon(&proj).args(["create", "--name", "t"]).assert().success().get_output().stdout.clone();
+    let ws_dir = PathBuf::from(String::from_utf8_lossy(&out).lines().last().unwrap());
+    let ws_id = ws_dir.file_name().unwrap().to_string_lossy().strip_prefix("proj-").unwrap().to_string();
+    std::fs::write(ws_dir.join("new.txt"), "x\n").unwrap();
+
+    let destroyed = world
+        .workon(&proj)
+        .args(["destroy", ws_dir.to_str().unwrap(), "--json"])
+        .write_stdin("")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let report: serde_json::Value = serde_json::from_slice(&destroyed.stdout).unwrap();
+    let branch = format!("workon/{ws_id}");
+    assert_eq!(report["saved"], serde_json::json!([branch]), "{report}");
+    assert_removed_soon(&ws_dir);
+    assert_eq!(world.git(&proj, &["show", &format!("{branch}:new.txt")]), "x\n");
+}
+
+/// Git repository: when saving an uncommitted file cannot succeed (e.g. an `index.lock`
+/// blocks staging/committing), `workon destroy` keeps the worktree, says why in one line,
+/// and exits non-zero.
+#[test]
+fn destroy_keeps_git_worktree_when_uncommitted_file_cannot_be_saved() {
+    let world = World::new();
+    let proj = world.project(&[("README.md", "hi\n")]);
+    let out = world.workon(&proj).args(["create", "--name", "gitlock"]).assert().success().get_output().stdout.clone();
+    let ws_dir = PathBuf::from(String::from_utf8_lossy(&out).lines().last().unwrap());
+    std::fs::write(ws_dir.join("new.txt"), "x\n").unwrap();
+
+    // Hold git's worktree index lock so `git add` refuses to write.
+    let git_dir = world.git(&ws_dir, &["rev-parse", "--git-dir"]);
+    std::fs::write(PathBuf::from(git_dir.trim()).join("index.lock"), "").unwrap();
+
+    let out = world
+        .workon(&proj)
+        .args(["destroy", ws_dir.to_str().unwrap(), "--json"])
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    assert!(out.stdout.is_empty(), "no JSON on failure");
+    assert!(ws_dir.join("new.txt").is_file(), "worktree and uncommitted file must stay");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("index.lock"),
+        "expected lock reason: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

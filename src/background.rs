@@ -5,6 +5,8 @@
 //! handle went out of scope.
 
 use std::io;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -12,13 +14,13 @@ use std::thread;
 /// Starts `rm -rf <dir>` and returns without waiting, so the user gets their shell back while
 /// the OS finishes the deletion. If workon exits first, the deletion carries on.
 pub fn remove_dir_in_background(dir: &Path) -> io::Result<()> {
-    let mut child = Command::new("rm")
-        .arg("-rf")
-        .arg(dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+    let mut cmd = Command::new("rm");
+    cmd.arg("-rf").arg(dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // Move the child out of a PTY session leader's foreground process group so
+    // exiting `workon -w` does not SIGHUP the cleanup before it runs.
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd.spawn()?;
     // Reaped on a side thread so a long-lived caller is not left with a zombie.
     thread::spawn(move || {
         let _ = child.wait();

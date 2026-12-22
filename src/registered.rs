@@ -7,8 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
-use vcs_runner::run_jj;
+use anyhow::{bail, Result};
 
 use crate::{discover, forget_hint};
 
@@ -173,10 +172,11 @@ fn list_registered(project: &Path) -> Result<Vec<Registered>> {
     }
     // Not `run_jj_utf8`: that trims the whole stdout, which drops a trailing
     // space on the last field. The bytes jj printed are the record.
-    let output = run_jj(project, &["--ignore-working-copy", "--color=never", "workspace", "list", "-T", LIST_TEMPLATE])
-        .with_context(|| format!("jj workspace list in {}", project.display()))?;
-    let stdout = String::from_utf8(output.stdout)
-        .with_context(|| format!("jj workspace list in {} was not utf-8", project.display()))?;
+    let stdout = crate::vcs::record::run_jj_raw_utf8_one_line(
+        project,
+        &["--ignore-working-copy", "--color=never", "workspace", "list", "-T", LIST_TEMPLATE],
+        &format!("jj workspace list in {}", project.display()),
+    )?;
     Ok(parse_list(&stdout))
 }
 

@@ -338,3 +338,97 @@ fn w_does_not_start_under_an_untrusted_default_config() {
         .all(|c| c.args.first().is_none_or(|a| a != "--new-session-with-layout")));
     assert!(!world.worktrees().exists() || std::fs::read_dir(world.worktrees()).unwrap().next().is_none());
 }
+
+fn jj_bin() -> Option<std::path::PathBuf> {
+    let out = std::process::Command::new("/bin/sh").arg("-c").arg("command -v jj").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let path = String::from_utf8(out.stdout).ok()?;
+    let path = path.trim();
+    (!path.is_empty()).then(|| std::path::PathBuf::from(path))
+}
+
+fn run_jj(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new(jj_bin().expect("jj")).args(args).current_dir(dir).output().expect("jj runs");
+    assert!(out.status.success(), "jj {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn jj_world() -> Option<(World, std::path::PathBuf)> {
+    let bin = jj_bin()?;
+    let world = World::new();
+    world.stubs.set("jj", &format!("exec '{}' \"$@\"", bin.display()));
+    let proj = world.project(&[("README.md", "hello\n")]);
+    run_jj(&proj, &["git", "init", "--colocate"]);
+    run_jj(&proj, &["bookmark", "track", "main@origin"]);
+    Some((world, proj))
+}
+
+#[test]
+fn w_jj_save_prompt_records_new_file_and_keeps_primary_clean() {
+    let Some((world, proj)) = jj_world() else { return };
+    run_jj(&proj, &["status"]);
+    let primary_empty_before =
+        run_jj(&proj, &["log", "--ignore-working-copy", "--no-graph", "-r", "default@", "-T", "empty"]);
+    assert_eq!(primary_empty_before.trim(), "true");
+    let primary_file = proj.join("primary.txt");
+    world.stubs.set(
+        "zellij",
+        &zellij_that(
+            &format!("echo work > notes.txt; printf 'unsnapshotted\\n' > '{}'", primary_file.display()),
+            NO_SESSIONS,
+        ),
+    );
+
+    let mut tui = world.tui(&proj, &["-w"]);
+    tui.wait_for_text("changed:  notes.txt");
+    tui.wait_for_text("? [Y/n]");
+    tui.press("y\r");
+    assert!(tui.wait_for_exit(), "{}", tui.screen());
+
+    let ws_dir = world.stubs.call("zellij", "--new-session-with-layout").cwd;
+    let ws_id = ws_dir.file_name().unwrap().to_string_lossy().trim_start_matches("proj-").to_string();
+    let bookmark = format!("workon/{ws_id}");
+    assert_eq!(
+        run_jj(&proj, &["--ignore-working-copy", "--no-pager", "file", "show", "notes.txt", "-r", &bookmark]),
+        "work\n"
+    );
+    assert_eq!(
+        run_jj(&proj, &["log", "--ignore-working-copy", "--no-graph", "-r", "default@", "-T", "empty"]).trim(),
+        "true",
+        "primary checkout was snapshotted by -w teardown"
+    );
+    assert_removed_soon(&ws_dir);
+}
+
+#[test]
+fn w_jj_save_prompt_no_discards_new_file() {
+    let Some((world, proj)) = jj_world() else { return };
+    world.stubs.set("zellij", &zellij_that("echo work > notes.txt", NO_SESSIONS));
+
+    let mut tui = world.tui(&proj, &["-w"]);
+    tui.wait_for_text("changed:  notes.txt");
+    tui.wait_for_text("? [Y/n]");
+    tui.press("n\r");
+    assert!(tui.wait_for_exit(), "{}", tui.screen());
+
+    let ws_dir = world.stubs.call("zellij", "--new-session-with-layout").cwd;
+    let ws_id = ws_dir.file_name().unwrap().to_string_lossy().trim_start_matches("proj-").to_string();
+    let bookmarks = run_jj(&proj, &["--ignore-working-copy", "--no-pager", "bookmark", "list"]);
+    assert!(!bookmarks.contains(&format!("workon/{ws_id}")), "{bookmarks}");
+    assert_removed_soon(&ws_dir);
+}
+
+#[test]
+fn w_jj_keeps_workspace_when_recording_fails() {
+    let Some((world, proj)) = jj_world() else { return };
+    world.stubs.set("zellij", &zellij_that("head -c 2097152 /dev/zero > big.bin", NO_SESSIONS));
+
+    let mut tui = world.tui(&proj, &["-w"]);
+    assert_ne!(tui.wait_for_exit_code(), 0, "{}", tui.screen());
+    let screen = tui.screen();
+    assert!(screen.contains("big.bin"), "{screen}");
+    let ws_dir = world.stubs.call("zellij", "--new-session-with-layout").cwd;
+    assert!(ws_dir.join("big.bin").is_file(), "workspace and big.bin must stay");
+}

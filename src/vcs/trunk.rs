@@ -98,7 +98,10 @@ impl Vcs for PinnedBase {
     fn pre_copy_sync(&self, project_dir: &Path) {
         self.inner.pre_copy_sync(project_dir);
     }
-    fn changed_files(&self, ws_id: &str, base: &str, project_dir: &Path, ws_dir: &Path) -> Vec<String> {
+    fn record_working_copy(&self, ws_dir: &Path) -> Result<()> {
+        self.inner.record_working_copy(ws_dir)
+    }
+    fn changed_files(&self, ws_id: &str, base: &str, project_dir: &Path, ws_dir: &Path) -> Result<Vec<String>> {
         self.inner.changed_files(ws_id, base, project_dir, ws_dir)
     }
     fn save_work(&self, ws_id: &str, base: &str, project_dir: &Path, ws_dir: &Path) -> Result<()> {

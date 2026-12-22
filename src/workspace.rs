@@ -15,7 +15,7 @@ use crate::layout::{self, Config, ResolvedLayout};
 use crate::not_ready;
 use crate::predestroy::Gate;
 use crate::provision::{self, Provisioner, Resource};
-use crate::save_prompt::{should_save, SaveMode};
+use crate::save_prompt::{prepare_unsaved, rescue_unsaved, SaveMode, TeardownTarget};
 use crate::session;
 use crate::stale;
 use crate::vcs::Vcs;
@@ -397,65 +397,20 @@ fn teardown(
     gate: &Gate,
 ) -> Result<TeardownOutcome> {
     gate.check(&ws.project_dir, &ws.ws_dir)?;
+    let target =
+        TeardownTarget { ws_id: &ws.ws_id, base: ws.base.as_deref(), project_dir: &ws.project_dir, ws_dir: &ws.ws_dir };
+    let work = prepare_unsaved(&target, &save, vcs, GENERATED_FILES)?;
     eprintln!();
     eprintln!("Cleaning up workspace {}...", ws.ws_id);
     if let Some(sid) = session_id {
         eprintln!("Agent session: {sid}");
         eprintln!("  Resume with: workon -w --resume {sid}");
     }
-
-    // Two kinds of work would vanish into an anonymous head on teardown:
-    // unsaved in-stack work (changed_files is bookmark-aware, so work already
-    // bookmarked or pushed is excluded), and commits this workspace stranded
-    // off its stack via `jj new` (attributed through the op log — concurrency-
-    // proof, so a sibling workspace's orphans are never swept in here). Both
-    // diff against the pinned base; with no recorded base we can't tell unsaved
-    // work from upstream, so we skip detection rather than risk a wrong answer.
-    let (meaningful, stranded) = match ws.base.as_deref() {
-        Some(base) => {
-            let changed = vcs.changed_files(&ws.ws_id, base, &ws.project_dir, &ws.ws_dir);
-            let meaningful: Vec<String> =
-                changed.into_iter().filter(|f| !GENERATED_FILES.contains(&f.as_str())).collect();
-            let stranded = vcs.stranded_work(&ws.ws_id, base, &ws.project_dir, &ws.ws_dir);
-            (meaningful, stranded)
-        }
-        None => {
-            eprintln!("Warning: no recorded base commit; skipping unsaved-work detection.");
-            (Vec::new(), Vec::new())
-        }
-    };
-
-    let mut saved: Vec<String> = Vec::new();
-    if !meaningful.is_empty() || !stranded.is_empty() {
-        eprintln!("Workspace has unsaved work that won't survive teardown:");
-        for f in &meaningful {
-            eprintln!("    changed:  {f}");
-        }
-        for s in &stranded {
-            eprintln!("    stranded: {s}");
-        }
-
-        if should_save(&save, &ws.ws_id)? {
-            if !meaningful.is_empty()
-                && let Some(base) = ws.base.as_deref()
-            {
-                match vcs.save_work(&ws.ws_id, base, &ws.project_dir, &ws.ws_dir) {
-                    Ok(()) => saved.push(format!("workon/{}", ws.ws_id)),
-                    Err(e) => eprintln!("Warning: failed to save work: {e}"),
-                }
-            }
-            for s in &stranded {
-                if let Some(id) = s.split_whitespace().next() {
-                    match vcs.save_stranded(&ws.project_dir, &ws.ws_id, id) {
-                        Ok(()) => saved.push(format!("workon/{}-{}", ws.ws_id, id)),
-                        Err(e) => eprintln!("Warning: failed to save stranded commit {id}: {e}"),
-                    }
-                }
-            }
-        } else {
-            eprintln!("Not saved. Recover later with: jj log");
-        }
+    if work.missing_base {
+        eprintln!("Warning: no recorded base commit; skipping unsaved-work detection.");
     }
+
+    let saved = rescue_unsaved(&work, &target, &save, vcs)?;
 
     vcs.forget_workspace(&ws.ws_id, &ws.project_dir, &ws.ws_dir)?;
 
