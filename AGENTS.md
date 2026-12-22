@@ -168,6 +168,10 @@ cargo mutants -j2 --in-diff <(jj diff --git -r @-)   # one change, directly
 - `exec`'s Windows `run` (`cfg(not(unix))`): never compiled on the Linux and
   macOS runners, so every mutant of it reads MISSED. The pattern names its line
   range; move it if that function moves. The Unix `run` is mutated.
+- `copy_ignored::place_symlink`'s Windows body (`cfg(not(unix))`, the `let joined`
+  line): never compiled on the Linux and macOS runners, so replacing it with
+  `Ok(())` reads MISSED. The pattern names its line; move it if that function
+  moves. The Unix body is caught by the symlink copy tests.
 - `session::run -> Ok(())`: it hands the terminal to a real zellij; its
   decisions (`session_exists`, `delete_session`) are tested with a stand-in.
 

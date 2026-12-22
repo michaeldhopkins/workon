@@ -44,6 +44,11 @@ exclude_re = [
     # Linux and macOS, where it is never compiled, so any mutant of it reads
     # MISSED. Its Unix twin is mutated and caught by the exec CLI tests.
     '^src/exec\.rs:5[4-9]:.*replace run -> std::io::Result<ExitCode>',
+    # place_symlink's Windows body (`cfg(not(unix))`) picks symlink_dir or
+    # symlink_file. Mutation runs build on Linux and macOS, where it is never
+    # compiled, so replacing it with Ok(()) reads MISSED. The Unix body is
+    # mutated and caught by the copy tests. Move the line if the function moves.
+    '^src/copy_ignored\.rs:385:.*replace place_symlink -> ',
 ]
 
 # A hung mutant (a loop counter turned the wrong way) is stopped after this multiple of the

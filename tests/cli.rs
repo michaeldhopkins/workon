@@ -381,6 +381,74 @@ fn create_skip_copy_ignored_still_skips_everything() {
     assert!(!stderr.contains("matched no gitignored file"), "{stderr}");
 }
 
+/// A missing skip list is an empty list: the copy runs and the gitignored file
+/// arrives. An unreadable one is an error, and the copy does not start.
+#[test]
+fn an_unreadable_skip_list_stops_the_copy_and_a_missing_one_does_not() {
+    let world = World::new();
+    let proj = world.project(&[(".gitignore", "secret.key\n")]);
+    ignored_file(&proj, "secret.key", "hidden");
+    assert!(!world.home().join(".config/workon/config.toml").exists());
+    let output = world.workon(&proj).args(["create", "--json"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let ws = PathBuf::from(report["path"].as_str().unwrap());
+    assert_eq!(std::fs::read_to_string(ws.join("secret.key")).unwrap(), "hidden");
+
+    use std::os::unix::fs::PermissionsExt;
+    let world = World::new();
+    let proj = world.project(&[(".gitignore", "secret.key\n")]);
+    ignored_file(&proj, "secret.key", "hidden");
+    write_workon_config(&world, "skip_copy = [\"secret.key\"]\n");
+    let config = world.home().join(".config/workon/config.toml");
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let output = world.workon(&proj).args(["create", "--json"]).output().unwrap();
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "an unreadable skip list must stop the copy: {stderr}");
+    assert!(stderr.contains("could not read") && stderr.contains("config.toml"), "{stderr}");
+    let listed = std::fs::read_dir(world.worktrees());
+    assert!(listed.is_err() || listed.unwrap().next().is_none(), "the copy does not start: {stderr}");
+}
+
+/// The notice counts the gitignored files the copy keeps. A skipped file is not one of them.
+#[test]
+fn create_counts_only_the_gitignored_files_it_keeps() {
+    let world = World::new();
+    let proj = world.project(&[(".gitignore", "secret.key\nother.key\nnotes.txt\n")]);
+    ignored_file(&proj, "secret.key", "hidden");
+    ignored_file(&proj, "other.key", "kept");
+    ignored_file(&proj, "notes.txt", "note");
+
+    let output = world.workon(&proj).args(["create", "--json", "--skip-copy", "secret.key"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let ws = PathBuf::from(report["path"].as_str().unwrap());
+    assert!(!ws.join("secret.key").exists(), "the skipped file stays behind");
+    assert_eq!(std::fs::read_to_string(ws.join("other.key")).unwrap(), "kept");
+    assert_eq!(std::fs::read_to_string(ws.join("notes.txt")).unwrap(), "note");
+    assert!(stderr.contains("Cloning 2 gitignored files (skip with --skip-copy-ignored)..."), "{stderr}");
+    assert!(stderr.contains("Cloned 2 gitignored files (2 dirs cloned, 0 copied individually)"), "{stderr}");
+}
+
+/// Skipping a whole ignored tree copies nothing, and the clone notice stays quiet.
+#[test]
+fn skipping_a_whole_tree_does_not_announce_a_clone() {
+    let world = World::new();
+    let proj = world.project(&[(".gitignore", "cache/\n")]);
+    ignored_file(&proj, "cache/secret.txt", "no\n");
+
+    let output = world.workon(&proj).args(["create", "--json", "--skip-copy", "cache"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let ws = PathBuf::from(report["path"].as_str().unwrap());
+    assert!(!ws.join("cache").exists(), "the skipped tree stays behind: {stderr}");
+    assert!(!stderr.contains("Cloning ") && !stderr.contains("Cloned "), "{stderr}");
+    assert_eq!(report["skip_copy"], serde_json::json!([{"entry": "cache", "matched": true}]));
+}
+
 /// workon#6: `workon create` used to clone build output (`public/packs-test`) that no longer matched the commit the workspace checked out. The
 /// clone now skips every Rails asset-output dir, while the sibling content a
 /// workspace does want (`public/uploads`, `node_modules`) still arrives.

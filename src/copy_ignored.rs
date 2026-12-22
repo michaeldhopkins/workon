@@ -439,6 +439,31 @@ mod tests {
         (ws_tmp, ws)
     }
 
+    /// Libtest keeps `eprintln` inside the test process, including on threads it
+    /// spawns. Re-run `test` with `--nocapture` and return that child's stderr,
+    /// which is where the clone notice actually appears.
+    fn captured_notice(test: &str, child_var: &str, project: &Path, ws: &Path) -> String {
+        let out = Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", test, "--nocapture"])
+            .env(child_var, "1")
+            .env("WORKON_TEST_PROJECT", project)
+            .env("WORKON_TEST_WS", ws)
+            .output()
+            .expect("re-run the test binary");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stdout}{stderr}");
+        assert!(stdout.contains("1 passed"), "the child test did not run: {stdout}{stderr}");
+        stderr.into_owned()
+    }
+
+    fn child_copy_paths() -> (PathBuf, PathBuf) {
+        (
+            PathBuf::from(std::env::var("WORKON_TEST_PROJECT").unwrap()),
+            PathBuf::from(std::env::var("WORKON_TEST_WS").unwrap()),
+        )
+    }
+
     #[test]
     fn a_skipped_file_is_left_behind_and_its_sibling_is_copied() {
         let tmp = tempfile::tempdir().unwrap();
@@ -529,6 +554,32 @@ mod tests {
         let entries = skip_copy::combine(&["notes.txt".into()], &read_skip_paths(&path).unwrap());
         let err = entries.unwrap_err().to_string();
         assert!(err.contains("absolute"), "{err}");
+    }
+
+    /// A missing skip list is empty, so the copy runs. One that cannot be read is
+    /// an error: `check_skip_copy` returns it and create never starts the copy.
+    #[test]
+    fn an_unreadable_skip_list_is_an_error_and_a_missing_one_is_empty() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        assert!(read_skip_paths(&path).unwrap().is_empty(), "a missing skip list does not stop the copy");
+
+        std::fs::write(&path, "skip_copy = [\"secret.key\"]\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let still_readable = std::fs::read_to_string(&path).is_ok();
+        if still_readable {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+        }
+        let err = read_skip_paths(&path).unwrap_err().to_string();
+        if !still_readable {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        assert!(err.contains("could not read"), "{err}");
+        assert!(err.contains("config.toml"), "{err}");
     }
 
     #[test]
@@ -711,6 +762,112 @@ mod tests {
         assert_eq!(std::fs::read_to_string(ws.join("node_modules/pkg3/index.js")).unwrap(), "module.exports = {}\n");
         assert_link(&ws.join("node_modules/pkg0/link"), "index.js");
         assert!(ws.join("node_modules/empty").is_dir());
+    }
+
+    /// A skip inside a listed directory opens that directory once. The fast path,
+    /// covered above, opens nothing; this is the walk that applies the skip.
+    #[test]
+    fn a_skip_inside_a_listed_directory_opens_that_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "node_modules/\n");
+        write(&project.join("node_modules/keep.txt"), "keep\n");
+        write(&project.join("node_modules/secret.txt"), "no\n");
+
+        reset_listed_opens();
+        let (_hold, ws) = copied(&project, &["node_modules/secret.txt".into()]);
+        assert_eq!(listed_opens(), 1, "the listed directory is opened once so the skip can be applied");
+        assert!(!ws.join("node_modules/secret.txt").exists(), "the named file stays behind");
+        assert_eq!(std::fs::read_to_string(ws.join("node_modules/keep.txt")).unwrap(), "keep\n");
+    }
+
+    /// Every listed file under `cache/` is skipped. Git does not list an empty
+    /// directory, so the copy still walks `cache/` and brings that directory across.
+    #[test]
+    fn skipping_every_listed_file_still_copies_an_unlisted_empty_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "cache/\n");
+        write(&project.join("cache/secret.txt"), "no\n");
+        std::fs::create_dir(project.join("cache/empty")).unwrap();
+        let listed = enumerate_gitignored_files(&project).unwrap();
+        assert_eq!(listed, ["cache/secret.txt"], "git does not list the empty directory: {listed:?}");
+
+        let (_hold, ws, hits) = copy_with(&project, &["cache/secret.txt".into()]);
+        assert_eq!(hits, vec![SkipHit { entry: "cache/secret.txt".into(), matched: true }]);
+        assert!(!ws.join("cache/secret.txt").exists(), "the skipped file stays behind");
+        assert!(ws.join("cache/empty").is_dir(), "the empty directory git did not list is copied");
+    }
+
+    /// The notice counts files the copy keeps. A skipped file is not one of them.
+    #[test]
+    fn the_notice_counts_the_files_the_copy_keeps() {
+        const CHILD: &str = "WORKON_TEST_NOTICE_COUNT";
+        if std::env::var_os(CHILD).is_some() {
+            let (project, ws) = child_copy_paths();
+            let list = skip_copy::combine(&["secret.key".into()], &[]).unwrap();
+            copy_gitignored_files(&project, &ws, &list).unwrap();
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "secret.key\nother.key\nnotes.txt\n");
+        write(&project.join("secret.key"), "hidden");
+        write(&project.join("other.key"), "kept");
+        write(&project.join("notes.txt"), "note");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let stderr =
+            captured_notice("copy_ignored::tests::the_notice_counts_the_files_the_copy_keeps", CHILD, &project, &ws);
+        assert!(!ws.join("secret.key").exists(), "the skipped file stays behind");
+        assert_eq!(std::fs::read_to_string(ws.join("other.key")).unwrap(), "kept");
+        assert_eq!(std::fs::read_to_string(ws.join("notes.txt")).unwrap(), "note");
+        assert!(stderr.contains("Cloning 2 gitignored files (skip with --skip-copy-ignored)..."), "{stderr}");
+        assert!(stderr.contains("Cloned 2 gitignored files (2 dirs cloned, 0 copied individually)"), "{stderr}");
+        assert!(!stderr.contains("Cloning 3") && !stderr.contains("Cloned 3"), "{stderr}");
+    }
+
+    /// Skipping the whole ignored tree copies nothing, and the clone notice stays quiet.
+    #[test]
+    fn skipping_a_whole_tree_copies_nothing_and_says_nothing() {
+        const CHILD: &str = "WORKON_TEST_NOTICE_QUIET";
+        if std::env::var_os(CHILD).is_some() {
+            let (project, ws) = child_copy_paths();
+            let list = skip_copy::combine(&["cache".into()], &[]).unwrap();
+            let hits = copy_gitignored_files(&project, &ws, &list).unwrap();
+            assert_eq!(hits, vec![SkipHit { entry: "cache".into(), matched: true }]);
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "cache/\n");
+        write(&project.join("cache/secret.txt"), "no\n");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let stderr = captured_notice(
+            "copy_ignored::tests::skipping_a_whole_tree_copies_nothing_and_says_nothing",
+            CHILD,
+            &project,
+            &ws,
+        );
+        assert!(!ws.join("cache").exists(), "the skipped tree stays behind: {stderr}");
+        assert!(!stderr.contains("Cloning ") && !stderr.contains("Cloned "), "{stderr}");
+    }
+
+    /// A skip written as a path inside a symlink matches nothing. The link is not
+    /// opened: a dangling link is copied as itself, and the sibling file still arrives.
+    #[test]
+    fn a_path_written_through_a_dangling_symlink_still_copies_the_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "vendor/\n");
+        write(&project.join("vendor/keep.txt"), "keep\n");
+        symlink("missing", project.join("vendor/link")).unwrap();
+
+        let (_hold, ws, hits) = copy_with(&project, &["vendor/link/inside".into()]);
+        assert_eq!(hits, vec![SkipHit { entry: "vendor/link/inside".into(), matched: false }]);
+        assert_link(&ws.join("vendor/link"), "missing");
+        assert!(!ws.join("vendor/link/inside").exists(), "the link is not opened");
+        assert_eq!(std::fs::read_to_string(ws.join("vendor/keep.txt")).unwrap(), "keep\n");
     }
 
     /// A skip inside a gitignored directory must not switch that directory onto
