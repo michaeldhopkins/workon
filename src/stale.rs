@@ -19,9 +19,9 @@ use std::path::Path;
 const STALE_OUTPUT: &[&str] = &["public/assets", "public/packs", "public/packs-test", "tmp/cache"];
 
 /// The lockfiles whose dependency trees workon clones: the lockfile, the
-/// directory the installed tree lives in (drift is worth a warning only when
-/// that directory exists in the project, i.e. the tree really was cloned),
-/// and the command that reinstalls from the workspace's own lockfile.
+/// directory the installed tree lives in (a warning is worth giving only when
+/// that directory was copied into the workspace), and the command that
+/// reinstalls from the workspace's own lockfile.
 const LOCKFILES: &[(&str, &str, &str)] = &[
     ("package-lock.json", "node_modules", "npm install"),
     ("npm-shrinkwrap.json", "node_modules", "npm install"),
@@ -79,15 +79,25 @@ fn lock_drift(installed: Option<&str>, workspace: Option<&str>) -> Option<Drift>
     }
 }
 
+/// Drift worth a warning: the dependency tree was copied, and the lockfile
+/// behind it does not match the workspace. `None` when the tree was not copied.
+fn drift_if_copied(copied: bool, installed: Option<&str>, workspace: Option<&str>) -> Option<Drift> {
+    if !copied {
+        return None;
+    }
+    lock_drift(installed, workspace)
+}
+
 /// The one warning line for one lockfile's drift (workon#6), or nothing.
 fn drift_line(
     lock: &str,
     deps: &str,
     install: &str,
+    copied: bool,
     installed: Option<&str>,
     workspace: Option<&str>,
 ) -> Option<String> {
-    match lock_drift(installed, workspace) {
+    match drift_if_copied(copied, installed, workspace) {
         Some(Drift::Changed) => Some(format!(
             "Warning: {deps} was cloned from a {lock} that differs from this workspace's; run '{install}' in the workspace."
         )),
@@ -105,19 +115,20 @@ fn lockfile_hash(path: &Path) -> Option<String> {
 
 /// The drift warnings for one project/workspace pair: one line per lockfile
 /// whose project-side hash (what the cloned tree was installed from) no
-/// longer matches the workspace's own commit. Silent when no tree was
-/// cloned, when the project has no lockfile behind its tree, or when the
-/// two agree.
+/// longer matches the workspace's own commit. Silent when the tree was not
+/// copied into the workspace, when the project has no lockfile behind its
+/// tree, or when the two agree.
 fn drift_lines(project_dir: &Path, ws_dir: &Path) -> Vec<String> {
     let mut lines = Vec::new();
     for &(lock, deps, install) in LOCKFILES {
-        // Only a tree that exists in the project was cloned into the workspace.
-        if !project_dir.join(deps).is_dir() {
+        // The directory is in the workspace only when the copy brought it across.
+        let copied = project_dir.join(deps).is_dir() && ws_dir.join(deps).is_dir();
+        if !copied {
             continue;
         }
         let installed = lockfile_hash(&project_dir.join(lock));
         let workspace = lockfile_hash(&ws_dir.join(lock));
-        if let Some(line) = drift_line(lock, deps, install, installed.as_deref(), workspace.as_deref()) {
+        if let Some(line) = drift_line(lock, deps, install, copied, installed.as_deref(), workspace.as_deref()) {
             lines.push(line);
         }
     }
@@ -127,7 +138,7 @@ fn drift_lines(project_dir: &Path, ws_dir: &Path) -> Vec<String> {
 /// `workon create`'s drift check, run after the gitignored files are cloned
 /// into the fresh workspace: one warning line per lockfile the cloned
 /// dependency trees were installed from but the workspace's own commit does
-/// not share.
+/// not share. A tree that was not copied into the workspace says nothing.
 pub(crate) fn warn_lockfile_drift(project_dir: &Path, ws_dir: &Path) {
     for line in drift_lines(project_dir, ws_dir) {
         eprintln!("{line}");
@@ -225,7 +236,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let project =
             tree(tmp.path(), "project", &[("package-lock.json", LOCK_A), ("node_modules/leftpad/index.js", "x\n")]);
-        let workspace = tree(tmp.path(), "workspace", &[("package-lock.json", LOCK_B)]);
+        let workspace =
+            tree(tmp.path(), "workspace", &[("package-lock.json", LOCK_B), ("node_modules/leftpad/index.js", "x\n")]);
 
         assert_eq!(
             drift_lines(&project, &workspace),
@@ -243,7 +255,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let project =
             tree(tmp.path(), "project", &[("package-lock.json", LOCK_A), ("node_modules/leftpad/index.js", "x\n")]);
-        let workspace = tree(tmp.path(), "workspace", &[("package-lock.json", LOCK_A)]);
+        let workspace =
+            tree(tmp.path(), "workspace", &[("package-lock.json", LOCK_A), ("node_modules/leftpad/index.js", "x\n")]);
 
         assert!(drift_lines(&project, &workspace).is_empty());
     }
@@ -266,6 +279,22 @@ mod tests {
         );
     }
 
+    /// node_modules left out of the copy (a skip list, or a copy that did not
+    /// land) is not a tree this workspace was cloned, so the lockfile mismatch
+    /// says nothing.
+    #[test]
+    fn drift_lines_stay_silent_when_the_tree_was_not_copied_into_the_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project =
+            tree(tmp.path(), "project", &[("package-lock.json", LOCK_A), ("node_modules/leftpad/index.js", "x\n")]);
+        let workspace = tree(tmp.path(), "workspace", &[("package-lock.json", LOCK_B)]);
+
+        assert!(
+            drift_lines(&project, &workspace).is_empty(),
+            "node_modules is only in the project, so it was not copied"
+        );
+    }
+
     /// Without a tree to have cloned, or without a lockfile behind the
     /// project's tree, there is nothing to compare and nothing to say.
     #[test]
@@ -278,7 +307,8 @@ mod tests {
 
         // No lockfile behind the project's tree: nothing to compare against.
         let no_lock = tree(tmp.path(), "no-lock", &[("node_modules/leftpad/index.js", "x\n")]);
-        let workspace_b = tree(tmp.path(), "ws-b", &[("package-lock.json", LOCK_B)]);
+        let workspace_b =
+            tree(tmp.path(), "ws-b", &[("package-lock.json", LOCK_B), ("node_modules/leftpad/index.js", "x\n")]);
         assert!(drift_lines(&no_lock, &workspace_b).is_empty());
     }
 
@@ -294,7 +324,11 @@ mod tests {
                 &format!("project-{lock}"),
                 &[(lock, "old"), ("node_modules/leftpad/index.js", "x\n")],
             );
-            let workspace = tree(tmp.path(), &format!("workspace-{lock}"), &[(lock, "new")]);
+            let workspace = tree(
+                tmp.path(),
+                &format!("workspace-{lock}"),
+                &[(lock, "new"), ("node_modules/leftpad/index.js", "x\n")],
+            );
             assert_eq!(
                 drift_lines(&project, &workspace),
                 vec![format!(
@@ -375,5 +409,33 @@ mod tests {
                 (Some(_), Some(_)) => proptest::prop_assert!(matches!(drift, Some(Drift::Changed))),
             }
         }
+
+        /// The warning needs the dependency tree to have been copied into the
+        /// workspace. Once it has, the warning is the lockfile drift.
+        #[test]
+        fn a_warning_needs_a_copied_tree_and_then_the_lockfile_drift(
+            copied in proptest::bool::ANY,
+            hash in "[a-f0-9]{64}",
+            other in "[a-f0-9]{64}",
+            same in proptest::bool::ANY,
+            locked in proptest::bool::ANY,
+            workspace_locked in proptest::bool::ANY,
+        ) {
+            let installed = locked.then_some(hash.as_str());
+            let workspace = workspace_locked.then_some(if same { hash.as_str() } else { other.as_str() });
+            let got = drift_if_copied(copied, installed, workspace);
+            if !copied {
+                proptest::prop_assert!(got.is_none());
+            } else {
+                proptest::prop_assert!(drifts_match(got, lock_drift(installed, workspace)));
+            }
+        }
+    }
+
+    fn drifts_match(left: Option<Drift>, right: Option<Drift>) -> bool {
+        matches!(
+            (left, right),
+            (None, None) | (Some(Drift::Changed), Some(Drift::Changed)) | (Some(Drift::Missing), Some(Drift::Missing))
+        )
     }
 }

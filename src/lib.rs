@@ -7,6 +7,7 @@ pub mod background;
 pub mod claude_trust;
 pub mod cli;
 mod copy_ignored;
+pub use copy_ignored::check_skip_copy;
 pub mod deps;
 pub mod discover;
 mod divergence;

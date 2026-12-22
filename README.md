@@ -58,12 +58,14 @@ What it does:
 1. Initializes jj (colocated) if the project only has git
 2. Creates a jj workspace branched from trunk (main/master)
 3. Clones gitignored files (build artifacts, `node_modules/`, `target/`, etc.) using APFS `clonefile(2)` on macOS for near-instant copy-on-write directory cloning, with cross-platform reflink fallback via [clonetree](https://crates.io/crates/clonetree)
+
+   A workspace is a working copy of the project, so it gets everything the project has gitignored: build output, dependencies, `.env` files, keys and local or test databases. This is on purpose: projects need those files to build and test. `--skip-copy-ignored` leaves them all behind for a workspace with a specific reason to go without them, such as a clean-build check.
 4. For Rails apps: creates isolated development and test databases and loads the schema into both
 5. If a setup step fails (a test database, schema load or migration, for any framework), says so and asks `Open it anyway? [Y/n]`; `n` removes the workspace
 6. Launches a Zellij session in the workspace
-7. On exit: prompts to bookmark uncommitted work, forgets the jj workspace, drops any test database, and removes the directory in the background
+7. On exit: prompts to bookmark uncommitted work, forgets the jj workspace, drops the databases it created, and removes the directory in the background
 
-`--skip-copy PATH` (repeatable) leaves one gitignored path out of that copy. It is relative to the repository root and names a file or a directory. `skip_copy` in `~/.config/workon/config.toml` is the same list; the flag and the file add together. `--skip-copy-ignored` copies none.
+`--skip-copy PATH` (repeatable) leaves one gitignored path out of that copy. It is relative to the repository root and names a file or a directory. `skip_copy` in `~/.config/workon/config.toml` is the same list; the flag and the file add together. `--skip-copy-ignored` copies no gitignored files or directories.
 
 The primary session (plain `workon`) is unaffected — it works directly in the project directory as before.
 

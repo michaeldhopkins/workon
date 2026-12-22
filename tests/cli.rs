@@ -325,6 +325,39 @@ fn create_refuses_a_skip_path_that_is_not_relative() {
     assert!(listed.is_err() || listed.unwrap().next().is_none(), "a refused path creates no workspace");
 }
 
+/// A git-only repository has no `.jj` until version control starts. A refused
+/// skip path — flag or config, `create` or `-w` — must fail before that.
+#[test]
+fn a_refused_skip_in_a_git_repo_fails_before_jj_is_initialized() {
+    let jj = which::which("jj").unwrap_or_else(|err| panic!("jj is required to show the init: {err}"));
+    let cases: &[(&[&str], Option<&str>)] = &[
+        (&["create", "--skip-copy", "../secret"], None),
+        (&["create"], Some("skip_copy = [\"/etc/passwd\"]\n")),
+        (&["-w", "--skip-copy", "../secret"], None),
+        (&["-w"], Some("skip_copy = [\"../secret\"]\n")),
+    ];
+    for (args, config) in cases {
+        let world = World::new();
+        world.stubs.set("jj", &format!("exec '{}' \"$@\"", jj.display()));
+        if let Some(body) = config {
+            write_workon_config(&world, body);
+        }
+        let proj = world.project(&[]);
+        assert!(!proj.join(".jj").exists(), "the project starts git-only");
+
+        let output = world.workon(&proj).args(*args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?} should fail: {stderr}");
+        assert!(stderr.contains("..") || stderr.contains("absolute"), "{args:?} should refuse the skip path: {stderr}");
+        assert!(!proj.join(".jj").exists(), "{args:?} initialized jj before refusing the skip path: {stderr}");
+        let listed = std::fs::read_dir(world.worktrees());
+        assert!(
+            listed.is_err() || listed.unwrap().next().is_none(),
+            "{args:?} created a workspace before refusing the skip path"
+        );
+    }
+}
+
 /// `--skip-copy-ignored` still copies nothing, and a skip list beside it changes nothing:
 /// no `skip_copy` in the JSON, and no warning for a path that was not applied.
 #[test]
@@ -418,6 +451,28 @@ fn create_warns_when_the_cloned_deps_came_from_a_different_lockfile() {
         ),
         "{stderr}"
     );
+}
+
+/// The same drift, with `node_modules` left out of the copy, is not a clone.
+/// The warning names a folder that arrived in the workspace.
+#[test]
+fn create_does_not_warn_when_skipped_node_modules_were_not_copied() {
+    let world = World::new();
+    let proj = world.project(&[
+        (".gitignore", "node_modules/\n"),
+        ("package-lock.json", "{\"lockfileVersion\":3,\"state\":\"committed\"}\n"),
+    ]);
+    std::fs::write(proj.join("package-lock.json"), "{\"lockfileVersion\":3,\"state\":\"working copy\"}\n").unwrap();
+    std::fs::create_dir_all(proj.join("node_modules/leftpad")).unwrap();
+    std::fs::write(proj.join("node_modules/leftpad/index.js"), "module.exports = {}\n").unwrap();
+
+    let output = world.workon(&proj).args(["create", "--json", "--skip-copy", "node_modules"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let ws = PathBuf::from(report["path"].as_str().unwrap());
+    assert!(!ws.join("node_modules").exists(), "the skip left node_modules behind: {stderr}");
+    assert!(!stderr.contains("was cloned from"), "{stderr}");
 }
 
 /// No drift — the tree was installed from the very lockfile the workspace

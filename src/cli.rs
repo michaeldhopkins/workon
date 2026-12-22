@@ -42,8 +42,9 @@ pub struct SessionArgs {
     #[arg(long, requires = "workspace")]
     pub skip_copy_ignored: bool,
 
-    /// Gitignored path to leave out of the copy, relative to the repo root. Repeatable.
-    /// The same list is `skip_copy` in `~/.config/workon/config.toml`.
+    /// Do not copy this gitignored file or directory into the workspace. PATH is relative to
+    /// the repository root. Use the option more than once to skip several paths. To skip a path
+    /// in every new workspace, add it to `skip_copy` in `~/.config/workon/config.toml`.
     #[arg(long, value_name = "PATH", requires = "workspace")]
     pub skip_copy: Vec<String>,
 
@@ -81,8 +82,9 @@ pub enum Command {
         /// Skip copying gitignored files into the workspace
         #[arg(long)]
         skip_copy_ignored: bool,
-        /// Gitignored path to leave out of the copy, relative to the repo root. Repeatable.
-        /// The same list is `skip_copy` in `~/.config/workon/config.toml`.
+        /// Do not copy this gitignored file or directory into the workspace. PATH is relative to
+        /// the repository root. Use the option more than once to skip several paths. To skip a path
+        /// in every new workspace, add it to `skip_copy` in `~/.config/workon/config.toml`.
         #[arg(long, value_name = "PATH")]
         skip_copy: Vec<String>,
         /// Branch from this jj revision instead of the detected trunk, e.g. `default@-`

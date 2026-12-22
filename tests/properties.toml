@@ -73,6 +73,7 @@ owed = []
 "src/stale.rs" = [
   "a_path_is_dropped_exactly_when_it_sits_inside_a_stale_output_dir",
   "drift_fires_exactly_when_the_lockfiles_differ_or_the_workspace_lacks_one",
+  "a_warning_needs_a_copied_tree_and_then_the_lockfile_drift",
 ]
 "src/registered.rs" = [
   "path_selects_the_registered_name_not_the_directory",

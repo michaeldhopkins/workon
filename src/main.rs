@@ -33,6 +33,7 @@ fn run_subcommand(command: cli::Command) -> Result<ExitCode> {
     match command {
         cli::Command::Create { name, config, skip_copy_ignored, skip_copy, base, json } => {
             let project = resolve::resolve()?;
+            workon::check_skip_copy(skip_copy_ignored, &skip_copy)?;
             let mut vcs = vcs::detect(&project.dir)?;
             if let Some(rev) = base.as_deref() {
                 vcs = Box::new(vcs::PinnedBase::new(vcs, &project.dir, rev)?);
@@ -123,6 +124,7 @@ fn run_session(session: cli::SessionArgs) -> Result<ExitCode> {
     let name = cli::given_name(session.name.as_deref());
 
     if session.workspace {
+        workon::check_skip_copy(session.skip_copy_ignored, &session.skip_copy)?;
         let vcs = vcs::detect(&project.dir)?;
         let opts = WorkspaceOptions {
             skip_copy_ignored: session.skip_copy_ignored,
