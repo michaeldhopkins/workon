@@ -38,8 +38,8 @@ exclude_re = [
     # that returns the wrong path can delete a directory outside the project.
     '^src/vcs/jj\.rs:.*replace absolute_git_dir -> ',
     '^src/vcs/jj\.rs:.*delete ! in absolute_git_dir$',
-    # The default body is `Vec::new()`, so `vec![]` is the same value.
-    '^src/vcs/mod\.rs:.*replace Vcs::stranded_work -> Vec<String> with vec!\[\]$',
+    # The default body is `Ok(Vec::new())`, so `Ok(vec![])` is the same value.
+    '^src/vcs/mod\.rs:.*replace Vcs::stranded_work -> Result<Vec<StrandedCommit>> with Ok\(vec!\[\]\)$',
     # exec's Windows `run` is under `cfg(not(unix))`: mutation runs build on
     # Linux and macOS, where it is never compiled, so any mutant of it reads
     # MISSED. Its Unix twin is mutated and caught by the exec CLI tests.

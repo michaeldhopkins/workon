@@ -174,7 +174,7 @@ fn list_registered(project: &Path) -> Result<Vec<Registered>> {
     // space on the last field. The bytes jj printed are the record.
     let stdout = crate::vcs::record::run_jj_raw_utf8_one_line(
         project,
-        &["--ignore-working-copy", "--color=never", "workspace", "list", "-T", LIST_TEMPLATE],
+        &["workspace", "list", "--ignore-working-copy", "--color=never", "-T", LIST_TEMPLATE],
         &format!("jj workspace list in {}", project.display()),
     )?;
     Ok(parse_list(&stdout))

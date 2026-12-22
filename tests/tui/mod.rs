@@ -349,8 +349,16 @@ fn jj_bin() -> Option<std::path::PathBuf> {
     (!path.is_empty()).then(|| std::path::PathBuf::from(path))
 }
 
-fn run_jj(dir: &std::path::Path, args: &[&str]) -> String {
-    let out = std::process::Command::new(jj_bin().expect("jj")).args(args).current_dir(dir).output().expect("jj runs");
+fn run_jj(world: &World, dir: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new(jj_bin().expect("jj"))
+        .args(args)
+        .current_dir(dir)
+        .env("HOME", world.home())
+        .env("XDG_CONFIG_HOME", world.home().join(".config"))
+        .env_remove("JJ_CONFIG")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("jj runs");
     assert!(out.status.success(), "jj {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
@@ -360,17 +368,17 @@ fn jj_world() -> Option<(World, std::path::PathBuf)> {
     let world = World::new();
     world.stubs.set("jj", &format!("exec '{}' \"$@\"", bin.display()));
     let proj = world.project(&[("README.md", "hello\n")]);
-    run_jj(&proj, &["git", "init", "--colocate"]);
-    run_jj(&proj, &["bookmark", "track", "main@origin"]);
+    run_jj(&world, &proj, &["git", "init", "--colocate"]);
+    run_jj(&world, &proj, &["bookmark", "track", "main@origin"]);
     Some((world, proj))
 }
 
 #[test]
 fn w_jj_save_prompt_records_new_file_and_keeps_primary_clean() {
     let Some((world, proj)) = jj_world() else { return };
-    run_jj(&proj, &["status"]);
+    run_jj(&world, &proj, &["status"]);
     let primary_empty_before =
-        run_jj(&proj, &["log", "--ignore-working-copy", "--no-graph", "-r", "default@", "-T", "empty"]);
+        run_jj(&world, &proj, &["log", "--ignore-working-copy", "--no-graph", "-r", "default@", "-T", "empty"]);
     assert_eq!(primary_empty_before.trim(), "true");
     let primary_file = proj.join("primary.txt");
     world.stubs.set(
@@ -391,11 +399,11 @@ fn w_jj_save_prompt_records_new_file_and_keeps_primary_clean() {
     let ws_id = ws_dir.file_name().unwrap().to_string_lossy().trim_start_matches("proj-").to_string();
     let bookmark = format!("workon/{ws_id}");
     assert_eq!(
-        run_jj(&proj, &["--ignore-working-copy", "--no-pager", "file", "show", "notes.txt", "-r", &bookmark]),
+        run_jj(&world, &proj, &["--ignore-working-copy", "--no-pager", "file", "show", "notes.txt", "-r", &bookmark]),
         "work\n"
     );
     assert_eq!(
-        run_jj(&proj, &["log", "--ignore-working-copy", "--no-graph", "-r", "default@", "-T", "empty"]).trim(),
+        run_jj(&world, &proj, &["log", "--ignore-working-copy", "--no-graph", "-r", "default@", "-T", "empty"]).trim(),
         "true",
         "primary checkout was snapshotted by -w teardown"
     );
@@ -415,7 +423,7 @@ fn w_jj_save_prompt_no_discards_new_file() {
 
     let ws_dir = world.stubs.call("zellij", "--new-session-with-layout").cwd;
     let ws_id = ws_dir.file_name().unwrap().to_string_lossy().trim_start_matches("proj-").to_string();
-    let bookmarks = run_jj(&proj, &["--ignore-working-copy", "--no-pager", "bookmark", "list"]);
+    let bookmarks = run_jj(&world, &proj, &["--ignore-working-copy", "--no-pager", "bookmark", "list"]);
     assert!(!bookmarks.contains(&format!("workon/{ws_id}")), "{bookmarks}");
     assert_removed_soon(&ws_dir);
 }
@@ -431,4 +439,43 @@ fn w_jj_keeps_workspace_when_recording_fails() {
     assert!(screen.contains("big.bin"), "{screen}");
     let ws_dir = world.stubs.call("zellij", "--new-session-with-layout").cwd;
     assert!(ws_dir.join("big.bin").is_file(), "workspace and big.bin must stay");
+}
+
+#[test]
+fn w_jj_save_prompt_keeps_late_file_written_at_prompt() {
+    let Some((world, proj)) = jj_world() else { return };
+    world.stubs.set("zellij", &zellij_that("echo first > first.txt", NO_SESSIONS));
+
+    let mut tui = world.tui(&proj, &["-w"]);
+    tui.wait_for_text("changed:  first.txt");
+    tui.wait_for_text("? [Y/n]");
+    let ws_dir = world.stubs.call("zellij", "--new-session-with-layout").cwd;
+    std::fs::write(ws_dir.join("late.txt"), "do not lose me\n").unwrap();
+    tui.press("y\r");
+
+    assert_ne!(tui.wait_for_exit_code(), 0, "{}", tui.screen());
+    assert!(ws_dir.join("late.txt").is_file(), "late.txt written at prompt must not be lost");
+}
+
+#[test]
+fn w_git_save_prompt_keeps_late_file_written_at_stranded_prompt() {
+    let world = World::new();
+    let proj = world.project(&[("README.md", "hello\n")]);
+    world.stubs.set(
+        "zellij",
+        &zellij_that(
+            "echo orphan > orphan.txt && git add orphan.txt && git commit -m stranded && git checkout --detach origin/main",
+            NO_SESSIONS,
+        ),
+    );
+
+    let mut tui = world.tui(&proj, &["-w"]);
+    tui.wait_for_text("stranded:");
+    tui.wait_for_text("? [Y/n]");
+    let ws_dir = world.stubs.call("zellij", "--new-session-with-layout").cwd;
+    std::fs::write(ws_dir.join("late.txt"), "do not lose me\n").unwrap();
+    tui.press("y\r");
+
+    assert_ne!(tui.wait_for_exit_code(), 0, "{}", tui.screen());
+    assert!(ws_dir.join("late.txt").is_file(), "late.txt written at git stranded prompt must not be lost");
 }

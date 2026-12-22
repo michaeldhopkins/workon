@@ -1,27 +1,28 @@
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use vcs_runner::{run_git, run_git_utf8};
 
-use super::{detect_git_remote, path_str, Vcs};
+use super::{detect_git_remote, parse, path_str, record, StrandedCommit, Vcs};
 
 pub struct GitBackend;
 
 impl GitBackend {
-    /// Whether the worktree's HEAD has commits ahead of the pinned `base` that no
-    /// branch or remote ref contains — i.e. committed work teardown would orphan.
-    fn has_unnamed_commits(&self, base: &str, ws_dir: &Path) -> Result<bool> {
-        let ahead = super::record::run_git_utf8_one_line(ws_dir, &["rev-list", &format!("{base}..HEAD")])?;
-        if ahead.trim().is_empty() {
-            return Ok(false);
+    /// Returns unnamed commits ahead of `base` (`HEAD` not on any branch/remote),
+    /// or `Ok(Vec::new())` when `HEAD` has none.
+    fn unnamed_commits(&self, base: &str, ws_dir: &Path) -> Result<Vec<String>> {
+        let ahead_raw = record::run_git_clean_utf8(ws_dir, &["rev-list", &format!("{base}..HEAD")])?;
+        let ahead = parse::parse_hex_ids(&ahead_raw, "git rev-list")?;
+        if ahead.is_empty() {
+            return Ok(Vec::new());
         }
         // If any local branch or remote ref already contains HEAD, the work is
         // saved (named or pushed) and shouldn't prompt.
-        let contained = super::record::run_git_utf8_one_line(
+        let contained = record::run_git_clean_utf8(
             ws_dir,
             &["for-each-ref", "--contains", "HEAD", "--format=%(refname)", "refs/heads", "refs/remotes"],
         )?;
-        Ok(contained.trim().is_empty())
+        Ok(if contained.trim().is_empty() { ahead } else { Vec::new() })
     }
 }
 
@@ -53,29 +54,35 @@ impl Vcs for GitBackend {
     }
 
     fn record_working_copy(&self, ws_dir: &Path) -> Result<()> {
-        super::record::run_git_one_line(ws_dir, &["status", "--porcelain"])
+        let out = record::run_git_clean_raw(ws_dir, &["status", "--porcelain=v1", "-uall", "-z"])?;
+        let _ = parse::parse_git_status_z(&out.stdout)?;
+        Ok(())
     }
 
     fn changed_files(&self, _ws_id: &str, base: &str, _project_dir: &Path, ws_dir: &Path) -> Result<Vec<String>> {
-        // Two sources of would-vanish work in a worktree (jj only has the
-        // second, since it auto-snapshots): a dirty tree, and commits on the
-        // detached HEAD that no branch or remote names.
-        let mut files: Vec<String> = Vec::new();
+        let status_out = record::run_git_clean_raw(ws_dir, &["status", "--porcelain=v1", "-uall", "-z"])?;
+        let mut files = parse::parse_git_status_z(&status_out.stdout)?;
 
-        // 1. Uncommitted changes. Use run_git (not run_git_utf8) — we must NOT
-        // trim: `git status --porcelain` emits " M path" for modified-unstaged
-        // files; trimming the leading space corrupts line.get(3..). Generated
-        // files are already dropped via .git/info/exclude.
-        let out = run_git(ws_dir, &["status", "--porcelain"])
-            .map_err(|err| anyhow::anyhow!("{}", super::record::one_line_run_error(&err)))?;
-        files.extend(out.stdout_lossy().lines().filter_map(|line| line.get(3..).map(|p| p.to_string())));
-
-        // 2. Committed work not reachable from any branch or remote — lost when
-        // the worktree is removed (reflog only). Diff against the pinned base.
-        if self.has_unnamed_commits(base, ws_dir)? {
-            let out = run_git(ws_dir, &["diff", "--name-only", &format!("{base}...HEAD")])
-                .map_err(|err| anyhow::anyhow!("{}", super::record::one_line_run_error(&err)))?;
-            files.extend(out.stdout_lossy().lines().map(str::to_string));
+        let unnamed = self.unnamed_commits(base, ws_dir)?;
+        if !unnamed.is_empty() {
+            let diff_out = record::run_git_clean_raw(
+                ws_dir,
+                &["diff", "--no-ext-diff", "--color=never", "--name-status", "-z", &format!("{base}...HEAD")],
+            )?;
+            let mut diff_files = parse::parse_git_diff_name_status_z(&diff_out.stdout)?;
+            if diff_files.is_empty() {
+                for sha in &unnamed {
+                    let per = record::run_git_clean_raw(
+                        ws_dir,
+                        &["diff-tree", "--no-commit-id", "--name-status", "-r", "-z", sha],
+                    )?;
+                    diff_files.extend(parse::parse_git_diff_name_status_z(&per.stdout)?);
+                }
+                if diff_files.is_empty() {
+                    bail!("unnamed commits ahead of {base} exist with no file differences");
+                }
+            }
+            files.extend(diff_files);
         }
 
         files.sort();
@@ -83,62 +90,62 @@ impl Vcs for GitBackend {
         Ok(files)
     }
 
-    fn save_work(&self, ws_id: &str, _base: &str, project_dir: &Path, ws_dir: &Path) -> Result<()> {
-        let status = run_git(ws_dir, &["status", "--porcelain"])
-            .map_err(|err| anyhow::anyhow!("{}", super::record::one_line_run_error(&err)))?;
-        if !status.stdout_lossy().trim().is_empty() {
-            super::record::run_git_one_line(ws_dir, &["add", "-A"])?;
-            super::record::run_git_one_line(ws_dir, &["commit", "-m", &format!("wip: workon/{ws_id}")])?;
+    fn save_work(&self, ws_id: &str, _base: &str, project_dir: &Path, ws_dir: &Path) -> Result<String> {
+        let status = record::run_git_clean_raw(ws_dir, &["status", "--porcelain=v1", "-uall", "-z"])?;
+        let dirty = parse::parse_git_status_z(&status.stdout)?;
+        if !dirty.is_empty() {
+            record::run_git_one_line(ws_dir, &["add", "-A"])?;
+            record::run_git_one_line(ws_dir, &["commit", "-m", &format!("wip: workon/{ws_id}")])?;
         }
 
-        let hash = super::record::run_git_utf8_one_line(ws_dir, &["rev-parse", "HEAD"])?;
+        let hash_raw = record::run_git_clean_utf8(ws_dir, &["rev-parse", "HEAD"])?;
+        let hash = hash_raw.trim();
+        parse::validate_hex_id(hash, "git HEAD")?;
 
-        super::record::run_git_one_line(project_dir, &["branch", &format!("workon/{ws_id}"), &hash])?;
+        record::run_git_one_line(project_dir, &["branch", &format!("workon/{ws_id}"), hash])?;
 
-        eprintln!("Saved as branch workon/{ws_id}");
-        Ok(())
+        Ok(format!("Saved as branch workon/{}", record::sanitize_single_line(ws_id)))
     }
 
-    fn stranded_work(&self, _ws_id: &str, base: &str, _project_dir: &Path, ws_dir: &Path) -> Vec<String> {
-        // git's analog of jj's stranded sibling: commit on the detached HEAD,
-        // then move HEAD away (e.g. `git switch -d origin/master`). The commit is
-        // now reflog-only — invisible to changed_files (HEAD is no longer ahead).
-        // The per-worktree HEAD reflog is the attribution source (concurrency-
-        // proof: it's this worktree's own pointer history).
-        let Ok(reflog) = run_git_utf8(ws_dir, &["reflog", "show", "--format=%H"]) else {
-            return Vec::new();
-        };
+    fn stranded_work(
+        &self,
+        _ws_id: &str,
+        base: &str,
+        _project_dir: &Path,
+        ws_dir: &Path,
+    ) -> Result<Vec<StrandedCommit>> {
+        let reflog_raw = record::run_git_clean_utf8(ws_dir, &["reflog", "show", "--format=%H"])?;
+        let shas = parse::parse_hex_ids(&reflog_raw, "git reflog")?;
         let mut seen = std::collections::HashSet::new();
         let mut stranded = Vec::new();
-        for sha in reflog.lines().map(str::trim).filter(|s| !s.is_empty()) {
-            if !seen.insert(sha) {
+        for sha in shas {
+            if !seen.insert(sha.clone()) {
                 continue;
             }
-            // Still stranded? Ahead of base, not on the current stack, on no ref.
-            let ahead = run_git_utf8(ws_dir, &["rev-list", "-n", "1", &format!("{base}..{sha}")])
-                .is_ok_and(|s| !s.trim().is_empty());
-            let on_stack = run_git(ws_dir, &["merge-base", "--is-ancestor", sha, "HEAD"]).is_ok();
-            let on_ref = run_git_utf8(
+            let ahead_raw = record::run_git_clean_utf8(ws_dir, &["rev-list", "-n", "1", &format!("{base}..{sha}")])?;
+            let ahead = !parse::parse_hex_ids(&ahead_raw, "git rev-list")?.is_empty();
+            let on_stack = record::run_git_clean_is_ancestor(ws_dir, &sha, "HEAD")?;
+            let contained = record::run_git_clean_utf8(
                 ws_dir,
-                &["for-each-ref", "--contains", sha, "--format=%(refname)", "refs/heads", "refs/remotes"],
-            )
-            .is_ok_and(|s| !s.trim().is_empty());
-            if ahead
-                && !on_stack
-                && !on_ref
-                && let Ok(desc) = run_git_utf8(ws_dir, &["log", "-1", "--format=%h  %s", sha])
-            {
-                stranded.push(desc.trim().to_string());
+                &["for-each-ref", "--contains", &sha, "--format=%(refname)", "refs/heads", "refs/remotes"],
+            )?;
+            let on_ref = !contained.trim().is_empty();
+            if ahead && !on_stack && !on_ref {
+                let log_out = record::run_git_clean_raw(ws_dir, &["log", "-1", "-z", "--format=%h%x00%s", &sha])?;
+                stranded.push(parse::parse_git_stranded_record(&log_out.stdout)?);
             }
         }
-        stranded
+        Ok(stranded)
     }
 
-    fn save_stranded(&self, project_dir: &Path, ws_id: &str, commit_id: &str) -> Result<()> {
+    fn save_stranded(&self, project_dir: &Path, ws_id: &str, commit_id: &str) -> Result<String> {
         let name = format!("workon/{ws_id}-{commit_id}");
-        super::record::run_git_one_line(project_dir, &["branch", &name, commit_id])?;
-        eprintln!("Saved stranded commit {commit_id} as branch {name}");
-        Ok(())
+        record::run_git_one_line(project_dir, &["branch", &name, commit_id])?;
+        Ok(format!(
+            "Saved stranded commit {} as branch {}",
+            record::sanitize_single_line(commit_id),
+            record::sanitize_single_line(&name)
+        ))
     }
 
     fn forget_workspace(&self, _ws_id: &str, project_dir: &Path, ws_dir: &Path) -> Result<()> {
@@ -598,15 +605,14 @@ mod tests {
 
         let base = base_of(&repo, "origin/main");
         strand_via_reflog(&ws, "lost work", "stranded feature");
-        let s = backend.stranded_work("ws-r", &base, &repo, &ws);
+        let s = backend.stranded_work("ws-r", &base, &repo, &ws).unwrap();
         assert_eq!(s.len(), 1, "the reflog orphan should be detected, got {s:?}");
-        assert!(s[0].contains("stranded feature"), "got {s:?}");
+        assert!(s[0].summary.contains("stranded feature"), "got {s:?}");
 
         // Once it's on a branch, it's saved — no longer stranded.
-        let id = s[0].split_whitespace().next().unwrap().to_string();
-        git_c(&repo, &["branch", "rescued", &id]);
+        git_c(&repo, &["branch", "rescued", &s[0].id]);
         assert!(
-            backend.stranded_work("ws-r", &base, &repo, &ws).is_empty(),
+            backend.stranded_work("ws-r", &base, &repo, &ws).unwrap().is_empty(),
             "a branched commit is saved, not stranded"
         );
 
@@ -635,7 +641,7 @@ mod tests {
             "current-stack work is handled by changed_files"
         );
         assert!(
-            backend.stranded_work("ws-c", &base, &repo, &ws).is_empty(),
+            backend.stranded_work("ws-c", &base, &repo, &ws).unwrap().is_empty(),
             "stranded_work must not also claim the current stack (would double-branch)"
         );
 
@@ -652,11 +658,10 @@ mod tests {
 
         let base = base_of(&repo, "origin/main");
         strand_via_reflog(&ws, "lost work", "stranded feature");
-        let s = backend.stranded_work("ws-s", &base, &repo, &ws);
-        let id = s[0].split_whitespace().next().unwrap().to_string();
+        let s = backend.stranded_work("ws-s", &base, &repo, &ws).unwrap();
 
-        backend.save_stranded(&repo, "ws-s", &id).unwrap();
-        let branches = run_git_utf8(&repo, &["branch", "--list", &format!("workon/ws-s-{id}")]).unwrap();
+        backend.save_stranded(&repo, "ws-s", &s[0].id).unwrap();
+        let branches = run_git_utf8(&repo, &["branch", "--list", &format!("workon/ws-s-{}", s[0].id)]).unwrap();
         assert!(branches.contains("workon/ws-s-"), "branch should exist, got {branches:?}");
 
         backend.forget_workspace("ws-s", &repo, &ws).unwrap();

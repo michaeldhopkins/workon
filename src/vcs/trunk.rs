@@ -104,16 +104,22 @@ impl Vcs for PinnedBase {
     fn changed_files(&self, ws_id: &str, base: &str, project_dir: &Path, ws_dir: &Path) -> Result<Vec<String>> {
         self.inner.changed_files(ws_id, base, project_dir, ws_dir)
     }
-    fn save_work(&self, ws_id: &str, base: &str, project_dir: &Path, ws_dir: &Path) -> Result<()> {
+    fn save_work(&self, ws_id: &str, base: &str, project_dir: &Path, ws_dir: &Path) -> Result<String> {
         self.inner.save_work(ws_id, base, project_dir, ws_dir)
     }
     fn forget_workspace(&self, ws_id: &str, project_dir: &Path, ws_dir: &Path) -> Result<()> {
         self.inner.forget_workspace(ws_id, project_dir, ws_dir)
     }
-    fn stranded_work(&self, ws_id: &str, base: &str, project_dir: &Path, ws_dir: &Path) -> Vec<String> {
+    fn stranded_work(
+        &self,
+        ws_id: &str,
+        base: &str,
+        project_dir: &Path,
+        ws_dir: &Path,
+    ) -> Result<Vec<super::StrandedCommit>> {
         self.inner.stranded_work(ws_id, base, project_dir, ws_dir)
     }
-    fn save_stranded(&self, project_dir: &Path, ws_id: &str, commit_id: &str) -> Result<()> {
+    fn save_stranded(&self, project_dir: &Path, ws_id: &str, commit_id: &str) -> Result<String> {
         self.inner.save_stranded(project_dir, ws_id, commit_id)
     }
     fn ignore_generated_file(&self, project_dir: &Path, ws_dir: &Path, relpath: &str) {

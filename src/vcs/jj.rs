@@ -2,11 +2,14 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
-use vcs_runner::{
-    jj_revset_history, parse_diff_summary, run_git, run_git_utf8, run_jj, run_jj_utf8, run_jj_utf8_ignore_wc, RunError,
-};
+use vcs_runner::{run_git, run_git_utf8, run_jj, run_jj_utf8, RunError};
 
-use super::{detect_git_remote, path_str, record, trunk, Vcs};
+use super::{detect_git_remote, parse, path_str, record, trunk, StrandedCommit, Vcs};
+
+const DIFF_ENTRY_TEMPLATE: &str =
+    "self.status().escape_json() ++ \"\\0\" ++ stringify(self.path()).escape_json() ++ \"\\0\"";
+const STRANDED_TEMPLATE: &str =
+    "stringify(commit_id).escape_json() ++ \"\\0\" ++ stringify(commit_id.shortest(8)).escape_json() ++ \"\\0\" ++ description.first_line().escape_json() ++ \"\\0\"";
 
 pub struct JjBackend;
 
@@ -80,39 +83,33 @@ impl JjBackend {
         let _ = std::fs::remove_dir_all(ws_dir);
     }
 
-    /// Whether `revset` matches at least one commit. Read-only.
-    fn revset_nonempty(&self, project_dir: &Path, revset: &str) -> Result<bool> {
-        let args = ["log", "--ignore-working-copy", "--no-graph", "-r", revset, "-T", r#""x""#];
-        Ok(!record::run_jj_utf8_one_line(project_dir, &args)?.trim().is_empty())
+    /// Commit ids matching `revset` (validated as hex commit ids). Read-only.
+    fn revset_commit_ids(&self, project_dir: &Path, revset: &str) -> Result<Vec<String>> {
+        let out = record::run_jj_clean_utf8(
+            project_dir,
+            &["log"],
+            &["--no-graph", "-r", revset, "-T", r#"commit_id ++ "\n""#],
+        )?;
+        parse::parse_hex_ids(&out, "jj commit")
     }
 
     /// The repo's orphaned work, across all workspaces: non-empty commits that no
-    /// bookmark, remote, or working copy still reaches. Small in practice — most
-    /// commits are reachable from a bookmark or remote — so an empty result (the
-    /// common case) lets [`stranded_work`](Self::stranded_work) return before any
-    /// per-operation attribution. Read-only and working-copy-agnostic.
-    fn repo_orphans(&self, project_dir: &Path) -> Vec<String> {
+    /// bookmark, remote, or working copy still reaches.
+    fn repo_orphans(&self, project_dir: &Path) -> Result<Vec<String>> {
         let revset = "~empty() & ~ancestors(bookmarks() | remote_bookmarks()) \
                       & ~working_copies() & ~ancestors(working_copies())";
-        run_jj_utf8_ignore_wc(project_dir, &["log", "--no-graph", "-r", revset, "-T", r#"commit_id ++ "\n""#])
-            .map(|s| s.lines().filter(|l| !l.trim().is_empty()).map(String::from).collect())
-            .unwrap_or_default()
+        self.revset_commit_ids(project_dir, revset)
     }
 
-    /// Which of `orphans` **this workspace's `@` ever pointed at** — the
-    /// concurrency-safe attribution that a repo-wide orphan revset can't give
-    /// (it would also flag other live workspaces' orphans). The "did `@` ever
-    /// point here" signal lives only in the operation log; vcs-runner's
-    /// `jj_revset_history` reads it with first-class queries — `<ws>@` evaluated
-    /// `--at-operation`, `present()`-wrapped and bounded to the workspace's
-    /// lifetime — never by parsing `op log --op-diff` prose.
-    fn abandoned_by_workspace(&self, ws_id: &str, project_dir: &Path, orphans: &[String]) -> Vec<String> {
+    /// Which of `orphans` **this workspace's `@` ever pointed at** — via first-class
+    /// `<ws>@` op-log history, failing closed on any unreadable output.
+    fn abandoned_by_workspace(&self, ws_id: &str, project_dir: &Path, orphans: &[String]) -> Result<Vec<String>> {
         let want: HashSet<&str> = orphans.iter().map(String::as_str).collect();
-        jj_revset_history(project_dir, &format!("{ws_id}@"), 0)
-            .unwrap_or_default()
+        let ws_head = format!("{}@", crate::divergence::quote_symbol(ws_id));
+        Ok(record::jj_revset_history_clean(project_dir, &ws_head)?
             .into_iter()
             .filter(|cid| want.contains(cid.as_str()))
-            .collect()
+            .collect())
     }
 }
 
@@ -254,75 +251,85 @@ impl Vcs for JjBackend {
     }
 
     fn changed_files(&self, ws_id: &str, base: &str, project_dir: &Path, _ws_dir: &Path) -> Result<Vec<String>> {
-        let ws_head = format!("{ws_id}@");
-        // Is there non-empty work in the stack that no bookmark or remote names?
-        // Excluding ancestors(bookmarks | remote_bookmarks) means a stack you've
-        // already bookmarked or pushed reports nothing — no spurious prompt.
-        // (The whole-stack range also catches work parked on an ancestor of ws@
-        // by `jj commit`, which a point query at ws@ would miss.)
-        //
-        // `base` is the pinned branch point, not a re-resolved trunk bookmark, so
-        // a fetch that advanced trunk mid-session can't leak upstream commits in.
+        let ws_head = format!("{}@", crate::divergence::quote_symbol(ws_id));
         let unsaved = format!("({base}..{ws_head}) & ~empty() & ~ancestors(bookmarks() | remote_bookmarks())");
-        if !self.revset_nonempty(project_dir, &unsaved)? {
+        let unsaved_commits = self.revset_commit_ids(project_dir, &unsaved)?;
+        if unsaved_commits.is_empty() {
             return Ok(Vec::new());
         }
-        let args = ["diff", "--ignore-working-copy", "--from", base, "--to", &ws_head, "--summary"];
-        let stdout = super::record::run_jj_utf8_one_line(project_dir, &args)?;
-        Ok(parse_diff_summary(&stdout).into_iter().map(|c| c.path.to_string_lossy().into_owned()).collect())
+        let stdout = record::run_jj_clean_utf8(
+            project_dir,
+            &["diff"],
+            &["--from", base, "--to", &ws_head, "-T", DIFF_ENTRY_TEMPLATE],
+        )?;
+        let mut paths = parse::parse_jj_diff_records(&stdout)?;
+        if paths.is_empty() {
+            for cid in &unsaved_commits {
+                let per_commit =
+                    record::run_jj_clean_utf8(project_dir, &["diff"], &["-r", cid, "-T", DIFF_ENTRY_TEMPLATE])?;
+                paths.extend(parse::parse_jj_diff_records(&per_commit)?);
+            }
+            if paths.is_empty() {
+                bail!(
+                    "unsaved commits exist in workspace {} but diff returned no paths",
+                    record::sanitize_single_line(ws_id)
+                );
+            }
+        }
+        Ok(paths)
     }
 
-    fn save_work(&self, ws_id: &str, base: &str, project_dir: &Path, _ws_dir: &Path) -> Result<()> {
-        // Bookmark the tip of the non-empty stack, not ws@ — ws@ is empty
-        // whenever the agent committed its work, so bookmarking it would save
-        // nothing. Fall back to ws@ if (defensively) the stack is all-empty.
-        let ws_head = format!("{ws_id}@");
+    fn save_work(&self, ws_id: &str, base: &str, project_dir: &Path, _ws_dir: &Path) -> Result<String> {
+        let ws_head = format!("{}@", crate::divergence::quote_symbol(ws_id));
         let rev = format!("heads(({base}..{ws_head}) & ~empty())");
-        let log_args = ["log", "--ignore-working-copy", "--no-graph", "-T", "commit_id ++ \"\\n\"", "-r", &rev];
-        let target = run_jj_utf8(project_dir, &log_args)
-            .ok()
-            .and_then(|s| s.lines().next().map(str::to_string))
-            .filter(|s| !s.is_empty())
-            .unwrap_or(ws_head);
+        let heads = self.revset_commit_ids(project_dir, &rev)?;
+        let target = match heads.as_slice() {
+            [] => bail!("no unsaved non-empty commit found to bookmark in {}", record::sanitize_single_line(ws_id)),
+            [single] => single.clone(),
+            _ => ws_head,
+        };
 
         let bookmark = format!("workon/{ws_id}");
-        record::run_jj_one_line(project_dir, &["--ignore-working-copy", "bookmark", "set", &bookmark, "-r", &target])?;
-        eprintln!("Bookmarked as {bookmark}");
-        Ok(())
+        let quoted_bookmark = crate::divergence::quote_symbol(&bookmark);
+        record::run_jj_clean(project_dir, &["bookmark", "set"], &["-r", &target, "--", &quoted_bookmark])?;
+        Ok(format!("Bookmarked as {}", record::sanitize_single_line(&bookmark)))
     }
 
-    fn stranded_work(&self, ws_id: &str, _base: &str, project_dir: &Path, _ws_dir: &Path) -> Vec<String> {
-        // The repo's orphaned work first: usually empty, so the clean case costs
-        // one read and skips all per-operation attribution below.
-        let orphans = self.repo_orphans(project_dir);
+    fn stranded_work(
+        &self,
+        ws_id: &str,
+        _base: &str,
+        project_dir: &Path,
+        _ws_dir: &Path,
+    ) -> Result<Vec<StrandedCommit>> {
+        let orphans = self.repo_orphans(project_dir)?;
         if orphans.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        // Narrow to the orphans *this* workspace abandoned — concurrency-safe, via
-        // first-class `<ws>@` history rather than op-log text parsing.
-        let mine = self.abandoned_by_workspace(ws_id, project_dir, &orphans);
+        let mine = self.abandoned_by_workspace(ws_id, project_dir, &orphans)?;
         if mine.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        run_jj_utf8(
-            project_dir,
-            &["log", "--ignore-working-copy", "--no-graph", "-r", &mine.join("|"),
-              "-T", r#"commit_id.shortest(8) ++ "  " ++ if(description, description.first_line(), "(no description set)") ++ "\n""#],
-        )
-        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).map(String::from).collect())
-        .unwrap_or_default()
+        let revset = mine.join("|");
+        let stdout =
+            record::run_jj_clean_utf8(project_dir, &["log"], &["--no-graph", "-r", &revset, "-T", STRANDED_TEMPLATE])?;
+        parse::parse_jj_stranded_records(&stdout, &mine)
     }
 
-    fn save_stranded(&self, project_dir: &Path, ws_id: &str, commit_id: &str) -> Result<()> {
+    fn save_stranded(&self, project_dir: &Path, ws_id: &str, commit_id: &str) -> Result<String> {
         let name = format!("workon/{ws_id}-{commit_id}");
-        record::run_jj_one_line(project_dir, &["--ignore-working-copy", "bookmark", "set", &name, "-r", commit_id])?;
-        eprintln!("Saved stranded commit {commit_id} as {name}");
-        Ok(())
+        let quoted_name = crate::divergence::quote_symbol(&name);
+        record::run_jj_clean(project_dir, &["bookmark", "set"], &["-r", commit_id, "--", &quoted_name])?;
+        Ok(format!(
+            "Saved stranded commit {} as {}",
+            record::sanitize_single_line(commit_id),
+            record::sanitize_single_line(&name)
+        ))
     }
 
     fn forget_workspace(&self, _ws_id: &str, project_dir: &Path, ws_dir: &Path) -> Result<()> {
         let Some(name) = crate::registered::name_to_forget(project_dir, ws_dir)? else { return Ok(()) };
-        super::record::run_jj_one_line(project_dir, &["workspace", "forget", "--ignore-working-copy", &name])?;
+        record::run_jj_clean(project_dir, &["workspace", "forget"], &["--", &name])?;
         if let Some(git_dir) = absolute_git_dir(project_dir) {
             let wt_dir = format!("{git_dir}/worktrees/{name}");
             let _ = std::fs::remove_dir_all(wt_dir);
@@ -900,15 +907,11 @@ mod tests {
         run_jj(&ws2, &["new", "master", "-m", "ws2 fresh"]).unwrap();
 
         let base = jj_base(&repo);
-        let s1 = JjBackend.stranded_work("wsone", &base, &repo, &ws1);
-        let s2 = JjBackend.stranded_work("wstwo", &base, &repo, &ws2);
+        let s1 = JjBackend.stranded_work("wsone", &base, &repo, &ws1).unwrap();
+        let s2 = JjBackend.stranded_work("wstwo", &base, &repo, &ws2).unwrap();
         assert_eq!(s1.len(), 1, "wsone should see only its own orphan, got {s1:?}");
         assert_eq!(s2.len(), 1, "wstwo should see only its own orphan, got {s2:?}");
-        assert_ne!(
-            s1[0].split_whitespace().next(),
-            s2[0].split_whitespace().next(),
-            "the two workspaces must not be attributed the same commit"
-        );
+        assert_ne!(s1[0].id, s2[0].id, "the two workspaces must not be attributed the same commit");
     }
 
     #[test]
@@ -919,17 +922,19 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (repo, ws) = setup_ws(tmp.path(), "wsx");
         let base = jj_base(&repo);
-        assert!(JjBackend.stranded_work("wsx", &base, &repo, &ws).is_empty(), "clean workspace strands nothing");
+        assert!(
+            JjBackend.stranded_work("wsx", &base, &repo, &ws).unwrap().is_empty(),
+            "clean workspace strands nothing"
+        );
 
         std::fs::write(ws.join("app.rb"), "edit").unwrap();
         run_jj(&ws, &["new", "master", "-m", "fresh"]).unwrap();
-        let s = JjBackend.stranded_work("wsx", &base, &repo, &ws);
+        let s = JjBackend.stranded_work("wsx", &base, &repo, &ws).unwrap();
         assert_eq!(s.len(), 1, "the jj-new orphan should be attributed, got {s:?}");
 
-        let id = s[0].split_whitespace().next().unwrap().to_string();
-        JjBackend.save_stranded(&repo, "wsx", &id).unwrap();
+        JjBackend.save_stranded(&repo, "wsx", &s[0].id).unwrap();
         assert!(
-            JjBackend.stranded_work("wsx", &base, &repo, &ws).is_empty(),
+            JjBackend.stranded_work("wsx", &base, &repo, &ws).unwrap().is_empty(),
             "a saved (bookmarked) stranded commit is no longer stranded"
         );
     }

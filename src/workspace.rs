@@ -15,7 +15,7 @@ use crate::layout::{self, Config, ResolvedLayout};
 use crate::not_ready;
 use crate::predestroy::Gate;
 use crate::provision::{self, Provisioner, Resource};
-use crate::save_prompt::{prepare_unsaved, rescue_unsaved, SaveMode, TeardownTarget};
+use crate::save_prompt::{resolve_unsaved_work, SaveMode, SaveVerdict, TeardownTarget};
 use crate::session;
 use crate::stale;
 use crate::vcs::Vcs;
@@ -399,18 +399,17 @@ fn teardown(
     gate.check(&ws.project_dir, &ws.ws_dir)?;
     let target =
         TeardownTarget { ws_id: &ws.ws_id, base: ws.base.as_deref(), project_dir: &ws.project_dir, ws_dir: &ws.ws_dir };
-    let work = prepare_unsaved(&target, &save, vcs, GENERATED_FILES)?;
+    let saved = match resolve_unsaved_work(&target, &save, vcs, GENERATED_FILES) {
+        SaveVerdict::Saved(names) => names,
+        SaveVerdict::NothingToSave => Vec::new(),
+        SaveVerdict::Unknown(reason) => bail!("{reason}"),
+    };
     eprintln!();
-    eprintln!("Cleaning up workspace {}...", ws.ws_id);
+    eprintln!("Cleaning up workspace {}...", crate::vcs::record::sanitize_single_line(&ws.ws_id));
     if let Some(sid) = session_id {
         eprintln!("Agent session: {sid}");
         eprintln!("  Resume with: workon -w --resume {sid}");
     }
-    if work.missing_base {
-        eprintln!("Warning: no recorded base commit; skipping unsaved-work detection.");
-    }
-
-    let saved = rescue_unsaved(&work, &target, &save, vcs)?;
 
     vcs.forget_workspace(&ws.ws_id, &ws.project_dir, &ws.ws_dir)?;
 

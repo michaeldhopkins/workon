@@ -1,11 +1,14 @@
 //! Recording a workspace's working copy before teardown looks for unsaved work,
 //! and collapsing VCS command failures into a single-line reason.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{bail, Result};
-use vcs_runner::{run_git, run_git_utf8, run_jj, run_jj_utf8, run_jj_with_timeout, RunError};
+use vcs_runner::{Cmd, RunError, RunOutput};
+
+use super::parse;
 
 /// Bound a hung `jj status` (such as a lock held by another process) while
 /// still giving large working trees ample time to snapshot.
@@ -14,6 +17,33 @@ const JJ_RECORD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum character length of a flattened failure reason so large stderr
 /// output stays on one concise line.
 const MAX_REASON_CHARS: usize = 400;
+
+/// Global flags that keep jj's output machine-readable and independent of
+/// user config (`ui.color`, `ui.pager`, `ui.paginate`, `ui.diff-formatter`).
+const JJ_CLEAN_FLAGS: &[&str] = &[
+    "--color=never",
+    "--no-pager",
+    r#"--config=ui.color="never""#,
+    r#"--config=ui.paginate="never""#,
+    r#"--config=ui.progress-indicator=false"#,
+    r#"--config=ui.diff-formatter=":color-words""#,
+];
+
+const GIT_CLEAN_FLAGS: &[&str] = &[
+    "--no-pager",
+    "-c",
+    "color.ui=never",
+    "-c",
+    "core.quotePath=false",
+    "-c",
+    "diff.external=",
+    "-c",
+    "diff.relative=false",
+    "-c",
+    "status.relativePaths=true",
+    "-c",
+    "status.showUntrackedFiles=all",
+];
 
 /// Record `ws_dir`'s own jj working copy (never the primary checkout) so
 /// `--ignore-working-copy` checks see every unignored edit and new file.
@@ -28,38 +58,151 @@ pub(crate) fn record_jj_working_copy_with_timeout(ws_dir: &Path, timeout: Durati
     if !ws_dir.join(".jj").exists() {
         bail!("missing .jj directory in {}", sanitize_single_line(&ws_dir.display().to_string()));
     }
-    let output = run_jj_with_timeout(ws_dir, &["status", "--color=never"], timeout)
+    let sparse_out = Cmd::new("jj")
+        .in_dir(ws_dir)
+        .env_remove("JJ_PAGER")
+        .args(["sparse", "list", "--ignore-working-copy"])
+        .args(JJ_CLEAN_FLAGS)
+        .timeout(timeout)
+        .run()
         .map_err(|err| anyhow::anyhow!("{}", one_line_run_error(&err)))?;
-    if let Some(reason) = refused_snapshot_reason(&output.stderr) {
-        bail!("{reason}");
-    }
-    Ok(())
+    let sparse_stdout =
+        String::from_utf8(sparse_out.stdout).map_err(|_| anyhow::anyhow!("`jj sparse list` output was not utf-8"))?;
+    parse::check_full_sparse_tree(&sparse_stdout)?;
+
+    let output = Cmd::new("jj")
+        .in_dir(ws_dir)
+        .env_remove("JJ_PAGER")
+        .args(["status"])
+        .args(JJ_CLEAN_FLAGS)
+        .arg(r#"--config=templates.commit_summary="commit_id""#)
+        .timeout(timeout)
+        .run()
+        .map_err(|err| anyhow::anyhow!("{}", one_line_run_error(&err)))?;
+    let stdout = String::from_utf8(output.stdout).map_err(|_| anyhow::anyhow!("`jj status` output was not utf-8"))?;
+    parse::check_jj_status(&stdout, &output.stderr)
 }
 
-/// Run `jj` in `dir`, surfacing any failure as a single-line error.
-pub(crate) fn run_jj_one_line(dir: &Path, args: &[&str]) -> Result<()> {
-    run_jj(dir, args).map(|_| ()).map_err(|err| anyhow::anyhow!("{}", one_line_run_error(&err)))
+/// Run `jj` with `--ignore-working-copy` and output-isolation flags, returning raw output.
+pub(crate) fn run_jj_clean_raw(dir: &Path, subcmd: &[&str], args: &[&str]) -> Result<RunOutput> {
+    Cmd::new("jj")
+        .in_dir(dir)
+        .env_remove("JJ_PAGER")
+        .args(subcmd)
+        .arg("--ignore-working-copy")
+        .args(JJ_CLEAN_FLAGS)
+        .args(args)
+        .run()
+        .map_err(|err| anyhow::anyhow!("{}", one_line_run_error(&err)))
 }
 
-/// Run `jj` in `dir` and return trimmed stdout, or a single-line error.
-pub(crate) fn run_jj_utf8_one_line(dir: &Path, args: &[&str]) -> Result<String> {
-    run_jj_utf8(dir, args).map_err(|err| anyhow::anyhow!("{}", one_line_run_error(&err)))
+/// Run `jj` cleanly (`--ignore-working-copy`, no color, no pager, clean UI config),
+/// surfacing any failure as a single-line error.
+pub(crate) fn run_jj_clean(dir: &Path, subcmd: &[&str], args: &[&str]) -> Result<()> {
+    run_jj_clean_raw(dir, subcmd, args).map(|_| ())
 }
 
-/// Run `jj` in `dir`, returning raw untrimmed UTF-8 stdout, or a single-line error.
+/// Run `jj` cleanly and return raw untrimmed UTF-8 stdout, failing on non-UTF-8.
+pub(crate) fn run_jj_clean_utf8(dir: &Path, subcmd: &[&str], args: &[&str]) -> Result<String> {
+    let output = run_jj_clean_raw(dir, subcmd, args)?;
+    String::from_utf8(output.stdout).map_err(|_| anyhow::anyhow!("jj {} output was not utf-8", subcmd.join(" ")))
+}
+
+/// Run `jj` cleanly, prefixing any failure with sanitized `label`.
 pub(crate) fn run_jj_raw_utf8_one_line(dir: &Path, args: &[&str], label: &str) -> Result<String> {
-    let output = run_jj(dir, args).map_err(|err| anyhow::anyhow!("{label}: {}", one_line_run_error(&err)))?;
-    String::from_utf8(output.stdout).map_err(|_| anyhow::anyhow!("{label} was not utf-8"))
+    let clean_label = sanitize_single_line(label);
+    let output = Cmd::new("jj")
+        .in_dir(dir)
+        .env_remove("JJ_PAGER")
+        .args(args)
+        .args(JJ_CLEAN_FLAGS)
+        .run()
+        .map_err(|err| anyhow::anyhow!("{clean_label}: {}", one_line_run_error(&err)))?;
+    String::from_utf8(output.stdout).map_err(|_| anyhow::anyhow!("{clean_label} was not utf-8"))
 }
 
-/// Run `git` in `dir`, surfacing any failure as a single-line error.
+/// Walk `revset`'s commit history via `jj op log` and `--at-operation`, isolated from
+/// user output config and failing closed on any unreadable id or command error.
+pub(crate) fn jj_revset_history_clean(project_dir: &Path, revset: &str) -> Result<Vec<String>> {
+    let op_stdout = run_jj_clean_utf8(project_dir, &["op", "log"], &["--no-graph", "-T", r#"id ++ "\n""#])?;
+    let op_ids = parse::parse_hex_ids(&op_stdout, "jj op")?;
+    if op_ids.is_empty() {
+        bail!("jj op log returned no operations");
+    }
+    let wrapped = format!("present({revset})");
+    let mut seen = HashSet::new();
+    let mut history = Vec::new();
+    for op_id in &op_ids {
+        let out = Cmd::new("jj")
+            .in_dir(project_dir)
+            .env_remove("JJ_PAGER")
+            .args(["--at-operation", op_id, "log", "--ignore-working-copy"])
+            .args(JJ_CLEAN_FLAGS)
+            .args(["-r", &wrapped, "--no-graph", "-T", r#"commit_id ++ "\n""#])
+            .run()
+            .map_err(|err| anyhow::anyhow!("{}", one_line_run_error(&err)))?;
+        let text = String::from_utf8(out.stdout).map_err(|_| anyhow::anyhow!("jj log output was not utf-8"))?;
+        let cids = parse::parse_hex_ids(&text, "jj commit")?;
+        if cids.is_empty() {
+            break;
+        }
+        for cid in cids {
+            if seen.insert(cid.clone()) {
+                history.push(cid);
+            }
+        }
+    }
+    Ok(history)
+}
+
+/// Run read/inspect `git` ignoring user/system config that alters output format, color, or pager.
+pub(crate) fn run_git_clean_raw(dir: &Path, args: &[&str]) -> Result<RunOutput> {
+    Cmd::new("git")
+        .in_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_PAGER")
+        .args(GIT_CLEAN_FLAGS)
+        .args(args)
+        .run()
+        .map_err(|err| anyhow::anyhow!("{}", one_line_run_error(&err)))
+}
+
+/// Run read/inspect `git` cleanly and decode UTF-8 stdout, failing on non-UTF-8.
+pub(crate) fn run_git_clean_utf8(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = run_git_clean_raw(dir, args)?;
+    String::from_utf8(out.stdout).map_err(|_| anyhow::anyhow!("git output was not utf-8"))
+}
+
+/// Check `git merge-base --is-ancestor`, distinguishing exit 1 ("not an ancestor")
+/// from real errors (e.g. exit 128 on corrupt objects).
+pub(crate) fn run_git_clean_is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
+    let res = Cmd::new("git")
+        .in_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_PAGER")
+        .args(GIT_CLEAN_FLAGS)
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .run();
+    match res {
+        Ok(_) => Ok(true),
+        Err(RunError::NonZeroExit { status, .. }) if status.code() == Some(1) => Ok(false),
+        Err(err) => bail!("{}", one_line_run_error(&err)),
+    }
+}
+
+/// Run mutating `git` (e.g. `commit`/`branch`) keeping user identity config while
+/// disabling color and pager, surfacing any failure as a single-line error.
 pub(crate) fn run_git_one_line(dir: &Path, args: &[&str]) -> Result<()> {
-    run_git(dir, args).map(|_| ()).map_err(|err| anyhow::anyhow!("{}", one_line_run_error(&err)))
-}
-
-/// Run `git` in `dir` and return trimmed stdout, or a single-line error.
-pub(crate) fn run_git_utf8_one_line(dir: &Path, args: &[&str]) -> Result<String> {
-    run_git_utf8(dir, args).map_err(|err| anyhow::anyhow!("{}", one_line_run_error(&err)))
+    Cmd::new("git")
+        .in_dir(dir)
+        .env_remove("GIT_PAGER")
+        .args(["--no-pager", "-c", "color.ui=never"])
+        .args(args)
+        .run()
+        .map(|_| ())
+        .map_err(|err| anyhow::anyhow!("{}", one_line_run_error(&err)))
 }
 
 /// Format any subprocess failure as one clean terminal-safe line.
@@ -108,10 +251,17 @@ pub(crate) fn refused_snapshot_reason(stderr: &str) -> Option<String> {
 }
 
 /// Collapse multi-line jj/git stderr into one line, dropping trailing `Hint:`
-/// blocks and preferring any `Error:` line over preceding benign warnings.
+/// blocks and preferring any `Error:`, `Internal error:`, or `fatal:` line over
+/// preceding benign warnings.
 pub(crate) fn flatten_stderr(stderr: &str) -> String {
     let lines: Vec<&str> = stderr.lines().collect();
-    let start = lines.iter().position(|line| sanitize_single_line(line).starts_with("Error:")).unwrap_or(0);
+    let start = lines
+        .iter()
+        .position(|line| {
+            let lower = sanitize_single_line(line).to_ascii_lowercase();
+            lower.starts_with("error:") || lower.starts_with("internal error:") || lower.starts_with("fatal:")
+        })
+        .unwrap_or(0);
     flatten_lines(&lines[start..])
 }
 
@@ -127,7 +277,7 @@ fn flatten_lines(lines: &[&str]) -> String {
             in_caused_by = true;
             continue;
         }
-        if clean.starts_with("Hint:") || clean.starts_with("= ") {
+        if clean.to_ascii_lowercase().starts_with("hint:") || clean.starts_with("= ") {
             break;
         }
         let part = strip_prefixes(&clean, in_caused_by);
@@ -150,12 +300,15 @@ fn flatten_lines(lines: &[&str]) -> String {
     truncate_chars(&acc, MAX_REASON_CHARS)
 }
 
+fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then(|| &text[prefix.len()..])
+}
+
 fn strip_prefixes(line: &str, in_caused_by: bool) -> &str {
-    let line = line
-        .strip_prefix("Error:")
-        .or_else(|| line.strip_prefix("Warning:"))
-        .or_else(|| line.strip_prefix("error:"))
-        .or_else(|| line.strip_prefix("warning:"))
+    let line = strip_prefix_ci(line, "error:")
+        .or_else(|| strip_prefix_ci(line, "warning:"))
+        .or_else(|| strip_prefix_ci(line, "fatal:"))
         .map(str::trim_start)
         .unwrap_or(line);
     if in_caused_by
@@ -287,9 +440,42 @@ mod tests {
             return;
         }
         let tmp = tempfile::tempdir().unwrap();
-        Command::new("jj").args(["git", "init"]).current_dir(tmp.path()).output().unwrap();
+        Command::new("jj")
+            .args(["git", "init"])
+            .current_dir(tmp.path())
+            .env("HOME", tmp.path())
+            .env("XDG_CONFIG_HOME", tmp.path())
+            .env_remove("JJ_CONFIG")
+            .output()
+            .unwrap();
         let err = record_jj_working_copy_with_timeout(tmp.path(), Duration::from_nanos(1)).unwrap_err().to_string();
         assert!(err.contains("timed out") || err.contains("missing"), "{err}");
+    }
+
+    #[test]
+    fn run_jj_raw_utf8_one_line_sanitizes_label() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("no-such-dir");
+        let err = run_jj_raw_utf8_one_line(&missing, &["status"], "jj workspace list in /tmp/bad\n\x1b[31mdir")
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains('\n'), "{err:?}");
+        assert!(!err.contains('\x1b'), "{err:?}");
+    }
+
+    #[test]
+    fn flatten_stderr_finds_internal_error_and_fatal_past_earlier_hints() {
+        let internal = "Warning: Name and email not configured.\n\
+                        Hint: Configure user.name and user.email\n\
+                        Internal error: Failed to snapshot working copy\n";
+        let flat_internal = flatten_stderr(internal);
+        assert!(flat_internal.contains("Failed to snapshot working copy"), "{flat_internal:?}");
+
+        let fatal = "warning: something benign\n\
+                     hint: ignore this hint\n\
+                     fatal: Unable to create '/tmp/index.lock': File exists.\n";
+        let flat_fatal = flatten_stderr(fatal);
+        assert!(flat_fatal.contains("index.lock"), "{flat_fatal:?}");
     }
 
     proptest! {

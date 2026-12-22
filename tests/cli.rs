@@ -1358,8 +1358,16 @@ fn jj_bin() -> Option<PathBuf> {
     (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
-fn jj(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new(jj_bin().expect("jj")).args(args).current_dir(dir).output().expect("jj runs");
+fn jj_in(world: &World, dir: &Path, args: &[&str]) -> String {
+    let out = Command::new(jj_bin().expect("jj"))
+        .args(args)
+        .current_dir(dir)
+        .env("HOME", world.home())
+        .env("XDG_CONFIG_HOME", world.home().join(".config"))
+        .env_remove("JJ_CONFIG")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("jj runs");
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(out.status.success(), "jj {args:?} in {} failed\n{stdout}{stderr}", dir.display());
@@ -1378,8 +1386,8 @@ fn assert_removed_soon(dir: &Path) {
     }
 }
 
-fn jj_names(proj: &Path) -> Vec<String> {
-    jj(proj, &["--ignore-working-copy", "--color=never", "workspace", "list", "-T", "name ++ \"\\n\""])
+fn jj_names(world: &World, proj: &Path) -> Vec<String> {
+    jj_in(world, proj, &["--ignore-working-copy", "--color=never", "workspace", "list", "-T", "name ++ \"\\n\""])
         .lines()
         .filter(|l| !l.is_empty())
         .map(str::to_string)
@@ -1409,7 +1417,7 @@ impl JjRepo {
         std::fs::create_dir_all(&proj).expect("project dir");
         world.git(&proj, &["init", "-q", "-b", "main"]);
         world.git(&proj, &["commit", "-q", "--allow-empty", "-m", "init"]);
-        jj(&proj, &["git", "init", "--colocate"]);
+        jj_in(&world, &proj, &["git", "init", "--colocate"]);
         Some(Self { world, proj })
     }
 
@@ -1419,7 +1427,7 @@ impl JjRepo {
             std::fs::create_dir_all(parent).expect("workspace parent");
         }
         let path = dir.to_str().expect("workspace path is utf-8");
-        jj(&self.proj, &["workspace", "add", path, "--name", name, "-r", "@"]);
+        jj_in(&self.world, &self.proj, &["workspace", "add", path, "--name", name, "-r", "@"]);
         link_git_worktree(&self.world, &self.proj, dir, name);
     }
 }
@@ -1451,7 +1459,11 @@ fn listed_workspace_with_an_unprefixed_directory_can_be_pathed_and_destroyed() {
         .clone();
     let destroyed = String::from_utf8_lossy(&destroyed);
     assert!(destroyed.contains("Forgot jj workspace odd"), "{destroyed}");
-    assert!(!jj_names(&repo.proj).iter().any(|n| n == "odd"), "jj still has odd: {:?}", jj_names(&repo.proj));
+    assert!(
+        !jj_names(&repo.world, &repo.proj).iter().any(|n| n == "odd"),
+        "jj still has odd: {:?}",
+        jj_names(&repo.world, &repo.proj)
+    );
 }
 
 /// A jj workspace name with a space is a `RefSymbol`. `list` quotes it, and
@@ -1477,7 +1489,8 @@ fn destroy_forgets_a_workspace_whose_name_has_a_space() {
         .clone();
     let destroyed = String::from_utf8_lossy(&destroyed);
     assert!(destroyed.lines().any(|line| line == "Forgot jj workspace my workspace"), "{destroyed}");
-    let listed = jj(
+    let listed = jj_in(
+        &repo.world,
         &repo.proj,
         &["--ignore-working-copy", "--color=never", "workspace", "list", "-T", "name.escape_json() ++ \"\\n\""],
     );
@@ -1514,7 +1527,7 @@ fn destroy_leaves_the_directory_when_jj_forget_fails() {
     assert!(destroyed.contains("forget failed"), "{destroyed}");
     assert!(destroyed.lines().all(|line| !line.starts_with("Forgot jj workspace")), "{destroyed}");
     assert!(dir.exists(), "deleted the directory after forget failed");
-    assert!(jj_names(&repo.proj).iter().any(|n| n == "proj-feature"), "registration was removed");
+    assert!(jj_names(&repo.world, &repo.proj).iter().any(|n| n == "proj-feature"), "registration was removed");
 }
 
 /// `default` is the project's own checkout. `path` prints it. `destroy` leaves
@@ -1539,7 +1552,7 @@ fn path_and_destroy_default_leave_the_project_checkout() {
     let destroyed = String::from_utf8_lossy(&destroyed);
     assert!(destroyed.contains("not a workspace under"), "{destroyed}");
     assert!(repo.proj.exists(), "deleted the project checkout");
-    assert!(jj_names(&repo.proj).iter().any(|n| n == "default"), "registration was removed");
+    assert!(jj_names(&repo.world, &repo.proj).iter().any(|n| n == "default"), "registration was removed");
     assert!(destroyed.lines().all(|line| !line.starts_with("Forgot jj workspace")), "{destroyed}");
 }
 
@@ -1564,7 +1577,7 @@ fn destroy_of_a_worktrees_sibling_leaves_the_directory_and_registration() {
     let destroyed = String::from_utf8_lossy(&destroyed);
     assert!(destroyed.contains("not a workspace under"), "{destroyed}");
     assert!(dir.exists(), "deleted the sibling");
-    assert!(jj_names(&repo.proj).iter().any(|n| n == "beside"), "registration was removed");
+    assert!(jj_names(&repo.world, &repo.proj).iter().any(|n| n == "beside"), "registration was removed");
     assert!(destroyed.lines().all(|line| !line.starts_with("Forgot jj workspace")), "{destroyed}");
 }
 
@@ -1588,7 +1601,7 @@ fn destroy_of_an_outside_registration_leaves_the_directory_and_registration() {
     let destroyed = String::from_utf8_lossy(&destroyed);
     assert!(destroyed.contains("not a workspace under"), "{destroyed}");
     assert!(dir.exists(), "deleted the outside workspace");
-    assert!(jj_names(&repo.proj).iter().any(|n| n == "extra"), "registration was removed");
+    assert!(jj_names(&repo.world, &repo.proj).iter().any(|n| n == "extra"), "registration was removed");
     assert!(destroyed.lines().all(|line| !line.starts_with("Forgot jj workspace")), "{destroyed}");
 }
 
@@ -1601,9 +1614,9 @@ fn destroy_finishes_a_forgotten_workspace_by_its_directory() {
     let sibling = repo.world.worktrees().join("proj-other");
     repo.add(&dir, "proj-feature");
     repo.add(&sibling, "proj-other");
-    jj(&repo.proj, &["workspace", "forget", "proj-feature"]);
+    jj_in(&repo.world, &repo.proj, &["workspace", "forget", "proj-feature"]);
     assert!(dir.exists(), "the fixture removed the directory");
-    assert!(!jj_names(&repo.proj).iter().any(|n| n == "proj-feature"));
+    assert!(!jj_names(&repo.world, &repo.proj).iter().any(|n| n == "proj-feature"));
 
     let destroyed = repo
         .world
@@ -1618,7 +1631,7 @@ fn destroy_finishes_a_forgotten_workspace_by_its_directory() {
     assert!(destroyed.lines().all(|line| !line.starts_with("Forgot jj workspace")), "{destroyed}");
     assert_removed_soon(&dir);
     assert!(sibling.exists(), "destroyed the sibling");
-    let names = jj_names(&repo.proj);
+    let names = jj_names(&repo.world, &repo.proj);
     assert!(names.iter().any(|n| n == "proj-other"), "jj lost the sibling: {names:?}");
     assert!(!names.iter().any(|n| n == "proj-feature"), "jj still has proj-feature: {names:?}");
 }
@@ -1645,7 +1658,10 @@ fn destroy_of_a_subdirectory_inside_a_workspace_leaves_it() {
     assert!(destroyed.contains("is not named"), "{destroyed}");
     assert!(nested.exists(), "deleted a subdirectory of the workspace: {destroyed}");
     assert!(dir.exists(), "deleted the workspace: {destroyed}");
-    assert!(jj_names(&repo.proj).iter().any(|n| n == "proj-feature"), "registration was removed: {destroyed}");
+    assert!(
+        jj_names(&repo.world, &repo.proj).iter().any(|n| n == "proj-feature"),
+        "registration was removed: {destroyed}"
+    );
     assert!(destroyed.lines().all(|line| !line.starts_with("Forgot jj workspace")), "{destroyed}");
 }
 
@@ -1656,7 +1672,7 @@ fn destroy_of_a_forgotten_outside_directory_leaves_it() {
     std::fs::create_dir_all(repo.world.worktrees()).unwrap();
     let dir = repo.world.path().join("outside").join("extra");
     repo.add(&dir, "extra");
-    jj(&repo.proj, &["workspace", "forget", "extra"]);
+    jj_in(&repo.world, &repo.proj, &["workspace", "forget", "extra"]);
     assert!(dir.exists(), "the fixture removed the directory");
 
     let destroyed = repo
@@ -1705,7 +1721,7 @@ fn destroy_forgets_the_jj_workspace_whose_root_is_the_directory() {
     );
     assert_removed_soon(&dir);
     assert!(sibling.exists(), "destroyed the sibling");
-    let names = jj_names(&repo.proj);
+    let names = jj_names(&repo.world, &repo.proj);
     assert!(!names.iter().any(|n| n == "proj-feature"), "jj still has proj-feature: {names:?}");
     assert!(names.iter().any(|n| n == "proj-other"), "jj lost the sibling: {names:?}");
 }
@@ -1729,7 +1745,7 @@ fn list_reports_jj_registrations_workon_does_not_manage() {
 
     let path = repo.world.workon(&repo.proj).args(["path", "extra"]).assert().success().get_output().stdout.clone();
     assert_eq!(String::from_utf8_lossy(&path).trim(), outside.to_str().unwrap());
-    assert!(jj_names(&repo.proj).iter().any(|n| n == "extra"), "reporting extra must not forget it");
+    assert!(jj_names(&repo.world, &repo.proj).iter().any(|n| n == "extra"), "reporting extra must not forget it");
 }
 
 /// Every jj repo registers a workspace named `default`, so that line would show
@@ -1738,7 +1754,7 @@ fn list_reports_jj_registrations_workon_does_not_manage() {
 #[test]
 fn list_does_not_report_the_default_jj_workspace() {
     let Some(repo) = JjRepo::new() else { return };
-    assert_eq!(jj_names(&repo.proj), ["default".to_string()], "the repo should register only default");
+    assert_eq!(jj_names(&repo.world, &repo.proj), ["default".to_string()], "the repo should register only default");
 
     for args in [&["list"][..], &["list", "--json"]] {
         let listed = repo.world.workon(&repo.proj).args(args).assert().success().get_output().clone();
@@ -2080,8 +2096,9 @@ fn jj_create_named(repo: &JjRepo, name: &str, base: Option<&str>) -> (String, Pa
     (ws_id, ws_dir)
 }
 
-fn jj_empty_flag(repo_dir: &Path, rev: &str) -> String {
-    jj(
+fn jj_empty_flag(world: &World, repo_dir: &Path, rev: &str) -> String {
+    jj_in(
+        world,
         repo_dir,
         &["--ignore-working-copy", "--no-pager", "--color=never", "log", "--no-graph", "-r", rev, "-T", "empty"],
     )
@@ -2089,8 +2106,9 @@ fn jj_empty_flag(repo_dir: &Path, rev: &str) -> String {
     .to_string()
 }
 
-fn jj_commit_id(repo_dir: &Path, rev: &str) -> String {
-    jj(
+fn jj_commit_id(world: &World, repo_dir: &Path, rev: &str) -> String {
+    jj_in(
+        world,
         repo_dir,
         &["--ignore-working-copy", "--no-pager", "--color=never", "log", "--no-graph", "-r", rev, "-T", "commit_id"],
     )
@@ -2117,8 +2135,8 @@ fn destroy_records_and_saves_unrecorded_file_without_touching_primary() {
 
     // Unsnapshotted file in the primary checkout must remain untouched by teardown.
     std::fs::write(repo.proj.join("primary.txt"), "primary\n").unwrap();
-    let primary_before = jj_commit_id(&repo.proj, "default@");
-    assert_eq!(jj_empty_flag(&repo.proj, "default@"), "true");
+    let primary_before = jj_commit_id(&repo.world, &repo.proj, "default@");
+    assert_eq!(jj_empty_flag(&repo.world, &repo.proj, "default@"), "true");
 
     let out = repo
         .world
@@ -2134,10 +2152,14 @@ fn destroy_records_and_saves_unrecorded_file_without_touching_primary() {
     assert_eq!(report["saved"], serde_json::json!([bookmark]), "{report}");
     assert_removed_soon(&ws_dir);
 
-    let rescued = jj(&repo.proj, &["--ignore-working-copy", "--no-pager", "file", "show", "new.txt", "-r", &bookmark]);
+    let rescued = jj_in(
+        &repo.world,
+        &repo.proj,
+        &["--ignore-working-copy", "--no-pager", "file", "show", "new.txt", "-r", &bookmark],
+    );
     assert_eq!(rescued, "x\n");
-    assert_eq!(jj_empty_flag(&repo.proj, "default@"), "true", "primary checkout was snapshotted");
-    assert_eq!(jj_commit_id(&repo.proj, "default@"), primary_before, "primary @ commit changed");
+    assert_eq!(jj_empty_flag(&repo.world, &repo.proj, "default@"), "true", "primary checkout was snapshotted");
+    assert_eq!(jj_commit_id(&repo.world, &repo.proj, "default@"), primary_before, "primary @ commit changed");
 }
 
 /// Session exit with closed stdin (`workon -w < /dev/null`) in a jj repo also records
@@ -2149,13 +2171,13 @@ fn w_session_exit_eof_records_and_saves_unrecorded_file_in_jj() {
     let world = World::new();
     world.stubs.set("jj", &format!("exec '{}' \"$@\"", bin.display()));
     let proj = world.project(&[("README.md", "hi\n")]);
-    jj(&proj, &["git", "init", "--colocate"]);
-    jj(&proj, &["bookmark", "track", "main@origin"]);
+    jj_in(&world, &proj, &["git", "init", "--colocate"]);
+    jj_in(&world, &proj, &["bookmark", "track", "main@origin"]);
     // Record primary's clean state before attach, then write an unsnapshotted file
     // in primary *during* the session (after `provision`'s `pre_copy_sync`) so any
     // snapshot during teardown is caught.
-    jj(&proj, &["status"]);
-    let primary_before = jj_commit_id(&proj, "default@");
+    jj_in(&world, &proj, &["status"]);
+    let primary_before = jj_commit_id(&world, &proj, "default@");
     let primary_file = proj.join("primary.txt");
     world.stubs.set(
         "zellij",
@@ -2175,10 +2197,11 @@ fn w_session_exit_eof_records_and_saves_unrecorded_file_in_jj() {
     let ws_id = ws_dir.file_name().unwrap().to_string_lossy().strip_prefix("proj-").unwrap().to_string();
     let bookmark = format!("workon/{ws_id}");
     assert_removed_soon(&ws_dir);
-    let rescued = jj(&proj, &["--ignore-working-copy", "--no-pager", "file", "show", "session.txt", "-r", &bookmark]);
+    let rescued =
+        jj_in(&world, &proj, &["--ignore-working-copy", "--no-pager", "file", "show", "session.txt", "-r", &bookmark]);
     assert_eq!(rescued, "from-session\n");
-    assert_eq!(jj_empty_flag(&proj, "default@"), "true", "primary @ was snapshotted by -w teardown");
-    assert_eq!(jj_commit_id(&proj, "default@"), primary_before, "primary @ commit changed");
+    assert_eq!(jj_empty_flag(&world, &proj, "default@"), "true", "primary @ was snapshotted by -w teardown");
+    assert_eq!(jj_commit_id(&world, &proj, "default@"), primary_before, "primary @ commit changed");
 }
 
 /// Files written by a passing `before-destroy` command are recorded and saved too.
@@ -2201,7 +2224,11 @@ fn destroy_records_files_written_by_before_destroy_hook() {
     let bookmark = format!("workon/{ws_id}");
     assert_eq!(report["saved"], serde_json::json!([bookmark]), "{report}");
     assert_removed_soon(&ws_dir);
-    let rescued = jj(&repo.proj, &["--ignore-working-copy", "--no-pager", "file", "show", "hook.txt", "-r", &bookmark]);
+    let rescued = jj_in(
+        &repo.world,
+        &repo.proj,
+        &["--ignore-working-copy", "--no-pager", "file", "show", "hook.txt", "-r", &bookmark],
+    );
     assert_eq!(rescued, "written by hook\n");
 }
 
@@ -2211,12 +2238,16 @@ fn destroy_records_files_written_by_before_destroy_hook() {
 fn destroy_keeps_jj_workspace_on_stale_working_copy_unless_no_save() {
     let Some(repo) = JjRepo::new() else { return };
     let (_ws_id, ws_dir) = jj_create_named(&repo, "stale", Some("main"));
-    let op_before = jj(&repo.proj, &["op", "log", "--ignore-working-copy", "--no-graph", "-n1", "-T", "id.short()"])
-        .trim()
-        .to_string();
+    let op_before = jj_in(
+        &repo.world,
+        &repo.proj,
+        &["op", "log", "--ignore-working-copy", "--no-graph", "-n1", "-T", "id.short()"],
+    )
+    .trim()
+    .to_string();
     std::fs::write(ws_dir.join("first.txt"), "one\n").unwrap();
-    jj(&ws_dir, &["status"]);
-    jj(&repo.proj, &["op", "restore", &op_before]);
+    jj_in(&repo.world, &ws_dir, &["status"]);
+    jj_in(&repo.world, &repo.proj, &["op", "restore", &op_before]);
     std::fs::write(ws_dir.join("second.txt"), "two\n").unwrap();
 
     let out = repo
@@ -2418,4 +2449,515 @@ fn destroy_keeps_git_worktree_when_uncommitted_file_cannot_be_saved() {
         "expected lock reason: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+fn write_jj_user_config(world: &World, toml: &str) {
+    let dir = world.home().join(".config/jj");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.toml"), toml).unwrap();
+}
+
+/// Finding 2 reproduction: when `snapshot.auto-track` excludes new files, `jj status`
+/// leaves them untracked on stdout. `destroy` must keep the workspace and name them.
+#[test]
+fn destroy_keeps_jj_workspace_when_auto_track_excludes_new_file() {
+    let Some(repo) = JjRepo::new() else { return };
+    write_jj_user_config(&repo.world, "[snapshot]\nauto-track = \"none()\"\n");
+    let (_ws_id, ws_dir) = jj_create_named(&repo, "autotrack", Some("main"));
+    std::fs::write(ws_dir.join("new2.txt"), "untracked\n").unwrap();
+
+    let out = repo
+        .world
+        .workon(&repo.proj)
+        .args(["destroy", ws_dir.to_str().unwrap(), "--json"])
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    assert!(out.stdout.is_empty(), "no JSON on failure: {}", String::from_utf8_lossy(&out.stdout));
+    let line = single_error_line(&out.stderr);
+    assert!(line.contains("new2.txt"), "expected untracked path in error: {line}");
+    assert!(ws_dir.join("new2.txt").is_file(), "untracked new2.txt must stay on disk");
+
+    repo.world.workon(&repo.proj).args(["destroy", "--no-save", ws_dir.to_str().unwrap()]).assert().success();
+    assert_removed_soon(&ws_dir);
+}
+
+/// Finding 3 reproduction: sparse jj workspace patterns hide files outside the sparse view
+/// from `jj status`. `destroy` must keep the workspace and say why.
+#[test]
+fn destroy_keeps_sparse_jj_workspace() {
+    let Some(repo) = JjRepo::new() else { return };
+    let (_ws_id, ws_dir) = jj_create_named(&repo, "sparse", Some("main"));
+    std::fs::write(repo.proj.join("README.md"), "hi\n").unwrap();
+    jj_in(&repo.world, &ws_dir, &["sparse", "set", "--clear", "--add", "README.md"]);
+    std::fs::create_dir_all(ws_dir.join("sub")).unwrap();
+    std::fs::write(ws_dir.join("sub/unsaved.txt"), "hidden outside sparse\n").unwrap();
+
+    let out = repo
+        .world
+        .workon(&repo.proj)
+        .args(["destroy", ws_dir.to_str().unwrap(), "--json"])
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    assert!(out.stdout.is_empty(), "no JSON on failure: {}", String::from_utf8_lossy(&out.stdout));
+    let line = single_error_line(&out.stderr);
+    assert!(line.to_ascii_lowercase().contains("sparse"), "expected sparse reason: {line}");
+    assert!(ws_dir.join("sub/unsaved.txt").is_file(), "file outside sparse pattern must stay");
+
+    repo.world.workon(&repo.proj).args(["destroy", "--no-save", ws_dir.to_str().unwrap()]).assert().success();
+    assert_removed_soon(&ws_dir);
+}
+
+/// Finding 4 reproduction: `[ui]\ncolor = "always"` in jj config breaks `changed_files`
+/// and `stranded_work` if `--color=never` is missing.
+#[test]
+fn destroy_saves_jj_work_and_stranded_commit_under_ui_color_always() {
+    let Some(repo) = JjRepo::new() else { return };
+    let (ws_id, ws_dir) = jj_create_named(&repo, "color", Some("main"));
+    std::fs::write(ws_dir.join("orphan.txt"), "stranded under color\n").unwrap();
+    jj_in(&repo.world, &ws_dir, &["describe", "-m", "stranded commit"]);
+    jj_in(&repo.world, &ws_dir, &["new", "main", "-m", "current work"]);
+    std::fs::write(ws_dir.join("color3.txt"), "saved under color\n").unwrap();
+    write_jj_user_config(&repo.world, "[ui]\ncolor = \"always\"\n");
+
+    let out = repo
+        .world
+        .workon(&repo.proj)
+        .args(["destroy", ws_dir.to_str().unwrap(), "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("destroy --json");
+    let saved = report["saved"].as_array().expect("saved array");
+    let bookmark = format!("workon/{ws_id}");
+    assert!(saved.iter().any(|v| v.as_str() == Some(&bookmark)), "{report}");
+    assert!(saved.iter().any(|v| v.as_str().is_some_and(|s| s.starts_with(&format!("{bookmark}-")))), "{report}");
+    assert_removed_soon(&ws_dir);
+
+    assert_eq!(
+        jj_in(
+            &repo.world,
+            &repo.proj,
+            &["--ignore-working-copy", "--no-pager", "file", "show", "color3.txt", "-r", &bookmark]
+        ),
+        "saved under color\n"
+    );
+    let stranded_bm = saved.iter().filter_map(|v| v.as_str()).find(|s| s.starts_with(&format!("{bookmark}-"))).unwrap();
+    assert_eq!(
+        jj_in(
+            &repo.world,
+            &repo.proj,
+            &["--ignore-working-copy", "--no-pager", "file", "show", "orphan.txt", "-r", stranded_bm]
+        ),
+        "stranded under color\n"
+    );
+}
+
+/// Finding 5 reproduction: a jj workspace registered with a name requiring revset quoting
+/// (`"my workspace"`) can be destroyed both when clean and when dirty without `--no-save`.
+#[test]
+fn destroy_handles_clean_and_dirty_jj_workspace_with_quoted_name() {
+    let Some(repo) = JjRepo::new() else { return };
+    let base = jj_commit_id(&repo.world, &repo.proj, "main");
+    let git_dir = repo.world.git(&repo.proj, &["rev-parse", "--absolute-git-dir"]);
+    std::fs::write(format!("{}/info/exclude", git_dir.trim()), ".workon.json\n").unwrap();
+
+    // 1. Clean workspace registered as "my workspace"
+    let clean_dir = repo.world.worktrees().join("spaced-clean");
+    repo.add(&clean_dir, "my workspace");
+    std::fs::write(clean_dir.join(".workon.json"), format!("{{\"base\":\"{base}\"}}")).unwrap();
+
+    let clean_out = repo
+        .world
+        .workon(&repo.proj)
+        .args(["destroy", clean_dir.to_str().unwrap(), "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let clean_report: serde_json::Value = serde_json::from_slice(&clean_out.stdout).unwrap();
+    assert_eq!(clean_report["saved"], serde_json::json!([]), "{clean_report}");
+    assert_removed_soon(&clean_dir);
+
+    // 2. Dirty workspace registered as "my workspace"
+    let dirty_dir = repo.world.worktrees().join("spaced-dirty");
+    repo.add(&dirty_dir, "my workspace");
+    std::fs::write(dirty_dir.join(".workon.json"), format!("{{\"base\":\"{base}\"}}")).unwrap();
+    std::fs::write(dirty_dir.join("notes.txt"), "quoted ws work\n").unwrap();
+
+    let dirty_out = repo
+        .world
+        .workon(&repo.proj)
+        .args(["destroy", dirty_dir.to_str().unwrap(), "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let dirty_report: serde_json::Value = serde_json::from_slice(&dirty_out.stdout).unwrap();
+    assert_eq!(dirty_report["saved"], serde_json::json!(["workon/my workspace"]), "{dirty_report}");
+    assert_removed_soon(&dirty_dir);
+    assert_eq!(
+        jj_in(
+            &repo.world,
+            &repo.proj,
+            &["--ignore-working-copy", "--no-pager", "file", "show", "notes.txt", "-r", r#""workon/my workspace""#],
+        ),
+        "quoted ws work\n"
+    );
+}
+
+/// Finding 6a reproduction: when `save_work` fails, non-interactive `destroy` emits strictly
+/// one sanitized error line (no `Cleaning up workspace` / `Workspace has unsaved work` banners).
+#[test]
+fn destroy_save_failure_emits_one_sanitized_line_without_banners() {
+    let Some(bin) = jj_bin() else { return };
+    let Some(repo) = JjRepo::new() else { return };
+    let (_ws_id, ws_dir) = jj_create_named(&repo, "save-fail-clean", Some("main"));
+    std::fs::write(ws_dir.join("file\x1b[31m.txt"), "keep\n").unwrap();
+    repo.world.stubs.set(
+        "jj",
+        &format!(
+            "case \"$*\" in *\"bookmark set\"*) echo 'Error: No space left on device' >&2; exit 1 ;; esac\n\
+             exec '{}' \"$@\"",
+            bin.display()
+        ),
+    );
+
+    let out = repo
+        .world
+        .workon(&repo.proj)
+        .args(["destroy", ws_dir.to_str().unwrap(), "--json"])
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    assert!(out.stdout.is_empty(), "no JSON when save fails");
+    let line = single_error_line(&out.stderr);
+    assert!(line.contains("No space left on device"), "{line}");
+    assert!(!line.contains('\x1b'), "raw escape in stderr: {line:?}");
+    assert!(ws_dir.join("file\x1b[31m.txt").is_file());
+}
+
+#[derive(Clone, Copy, Debug)]
+enum MatrixConfig {
+    ColorAlways,
+    CustomDiffFormat,
+    Pager,
+    TemplateOverride,
+    AnotherDefaultRevset,
+}
+
+const ALL_MATRIX_CONFIGS: [MatrixConfig; 5] = [
+    MatrixConfig::ColorAlways,
+    MatrixConfig::CustomDiffFormat,
+    MatrixConfig::Pager,
+    MatrixConfig::TemplateOverride,
+    MatrixConfig::AnotherDefaultRevset,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MatrixWorkKind {
+    NewFile,
+    Edited,
+    Deleted,
+    Renamed,
+    IgnoredButListed,
+    CommitNoBookmark,
+    StaleWorkingCopy,
+}
+
+const ALL_MATRIX_WORK_KINDS: [MatrixWorkKind; 7] = [
+    MatrixWorkKind::NewFile,
+    MatrixWorkKind::Edited,
+    MatrixWorkKind::Deleted,
+    MatrixWorkKind::Renamed,
+    MatrixWorkKind::IgnoredButListed,
+    MatrixWorkKind::CommitNoBookmark,
+    MatrixWorkKind::StaleWorkingCopy,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MatrixBackend {
+    Jj,
+    Git,
+}
+
+const RENAME_BODY: &str = "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\n";
+
+fn write_git_user_config_append(world: &World, extra: &str) {
+    let path = world.home().join(".gitconfig");
+    let base = std::fs::read_to_string(&path).unwrap_or_default();
+    std::fs::write(path, format!("{base}\n{extra}")).unwrap();
+}
+
+fn apply_matrix_user_config(world: &World, backend: MatrixBackend, cfg: MatrixConfig) {
+    match backend {
+        MatrixBackend::Jj => {
+            let toml = match cfg {
+                MatrixConfig::ColorAlways => "[ui]\ncolor = \"always\"\n",
+                MatrixConfig::CustomDiffFormat => "[ui]\ndiff-formatter = [\"sh\", \"-c\", \"echo CUSTOM_DIFF\"]\n",
+                MatrixConfig::Pager => "[ui]\npager = \"false\"\npaginate = \"auto\"\n",
+                MatrixConfig::TemplateOverride => concat!(
+                    "[templates]\n",
+                    "log = '\"OVERRIDDEN_LOG\\n\"'\n",
+                    "commit_summary = '\"OVERRIDDEN_SUMMARY\"'\n",
+                    "op_log = '\"OVERRIDDEN_OPLOG\\n\"'\n",
+                    "workspace_list = '\"OVERRIDDEN_WS\\n\"'\n",
+                    "bookmark_list = '\"OVERRIDDEN_BM\\n\"'\n",
+                ),
+                MatrixConfig::AnotherDefaultRevset => {
+                    "[revsets]\nlog = \"none()\"\nlog-graph-prioritize = \"none()\"\n"
+                }
+            };
+            write_jj_user_config(world, toml);
+        }
+        MatrixBackend::Git => {
+            let ini = match cfg {
+                MatrixConfig::ColorAlways => {
+                    "[color]\n\tui = always\n[color \"status\"]\n\tadded = red\n\tchanged = red\n\tuntracked = red\n"
+                }
+                MatrixConfig::CustomDiffFormat => {
+                    "[diff]\n\texternal = false\n\tmnemonicPrefix = true\n\tnoprefix = true\n"
+                }
+                MatrixConfig::Pager => {
+                    "[core]\n\tpager = false\n[pager]\n\tstatus = true\n\tdiff = true\n\tlog = true\n\tbranch = true\n\trev-list = true\n"
+                }
+                MatrixConfig::TemplateOverride => {
+                    "[format]\n\tpretty = format:OVERRIDDEN_%s\n[status]\n\tshort = true\n\tbranch = true\n"
+                }
+                MatrixConfig::AnotherDefaultRevset => {
+                    "[status]\n\tshowUntrackedFiles = no\n[log]\n\tdecorate = full\n[diff]\n\trenames = false\n"
+                }
+            };
+            write_git_user_config_append(world, ini);
+        }
+    }
+}
+
+fn setup_matrix_repo_and_ws(backend: MatrixBackend) -> Option<(World, PathBuf, String, PathBuf)> {
+    let seed = [
+        ("README.md", "base\n"),
+        ("obsolete.txt", "to delete\n"),
+        ("rename-src.txt", RENAME_BODY),
+        (".gitignore", "*.ignored\n"),
+    ];
+    let world = match backend {
+        MatrixBackend::Jj => {
+            let bin = jj_bin()?;
+            let world = World::new();
+            world.stubs.set("jj", &format!("exec '{}' \"$@\"", bin.display()));
+            world
+        }
+        MatrixBackend::Git => World::new(),
+    };
+    let proj = world.project(&seed);
+    if backend == MatrixBackend::Jj {
+        jj_in(&world, &proj, &["git", "init", "--colocate"]);
+    }
+    let create_out =
+        world.workon(&proj).args(["create", "--name", "matrix"]).assert().success().get_output().stdout.clone();
+    let ws_dir = PathBuf::from(String::from_utf8_lossy(&create_out).lines().last().unwrap());
+    let ws_id = ws_dir.file_name().unwrap().to_string_lossy().strip_prefix("proj-").unwrap().to_string();
+    Some((world, proj, ws_id, ws_dir))
+}
+
+fn apply_matrix_work(world: &World, proj: &Path, ws_dir: &Path, backend: MatrixBackend, kind: MatrixWorkKind) {
+    match (backend, kind) {
+        (_, MatrixWorkKind::NewFile) => std::fs::write(ws_dir.join("new-file.txt"), "matrix new\n").unwrap(),
+        (_, MatrixWorkKind::Edited) => std::fs::write(ws_dir.join("README.md"), "base\nedited line\n").unwrap(),
+        (_, MatrixWorkKind::Deleted) => std::fs::remove_file(ws_dir.join("obsolete.txt")).unwrap(),
+        (_, MatrixWorkKind::Renamed) => {
+            std::fs::rename(ws_dir.join("rename-src.txt"), ws_dir.join("rename-dst.txt")).unwrap();
+        }
+        (MatrixBackend::Jj, MatrixWorkKind::IgnoredButListed) => {
+            std::fs::write(ws_dir.join("listed.ignored"), "ignored but listed\n").unwrap();
+            jj_in(
+                world,
+                ws_dir,
+                &["--no-pager", "--color=never", "file", "track", "--include-ignored", "listed.ignored"],
+            );
+        }
+        (MatrixBackend::Git, MatrixWorkKind::IgnoredButListed) => {
+            std::fs::write(ws_dir.join("listed.ignored"), "ignored but listed\n").unwrap();
+            world.git(ws_dir, &["add", "-f", "listed.ignored"]);
+        }
+        (MatrixBackend::Jj, MatrixWorkKind::CommitNoBookmark) => {
+            std::fs::write(ws_dir.join("committed.txt"), "unbookmarked commit\n").unwrap();
+            jj_in(world, ws_dir, &["--no-pager", "--color=never", "commit", "-m", "unbookmarked work"]);
+        }
+        (MatrixBackend::Git, MatrixWorkKind::CommitNoBookmark) => {
+            std::fs::write(ws_dir.join("committed.txt"), "unbookmarked commit\n").unwrap();
+            world.git(ws_dir, &["add", "committed.txt"]);
+            world.git(ws_dir, &["commit", "-q", "-m", "unbookmarked work"]);
+        }
+        (MatrixBackend::Jj, MatrixWorkKind::StaleWorkingCopy) => {
+            let op_before = jj_in(
+                world,
+                proj,
+                &[
+                    "--ignore-working-copy",
+                    "--no-pager",
+                    "--color=never",
+                    "op",
+                    "log",
+                    "--no-graph",
+                    "-n1",
+                    "-T",
+                    "id.short()",
+                ],
+            )
+            .trim()
+            .to_string();
+            std::fs::write(ws_dir.join("pre-stale.txt"), "before\n").unwrap();
+            jj_in(world, ws_dir, &["--no-pager", "--color=never", "status"]);
+            jj_in(world, proj, &["--no-pager", "--color=never", "op", "restore", &op_before]);
+            std::fs::write(ws_dir.join("stale-unsaved.txt"), "must survive stale\n").unwrap();
+        }
+        (MatrixBackend::Git, MatrixWorkKind::StaleWorkingCopy) => {
+            std::fs::write(ws_dir.join("stale-unsaved.txt"), "must survive stale\n").unwrap();
+            let wt_git = world.git(ws_dir, &["rev-parse", "--absolute-git-dir"]);
+            let idx = PathBuf::from(wt_git.trim()).join("index");
+            assert!(idx.exists(), "expected worktree index at {}", idx.display());
+            std::fs::write(idx, b"CORRUPT-INDEX\0").unwrap();
+        }
+    }
+}
+
+fn verify_saved_in_jj(world: &World, proj: &Path, bookmark: &str, kind: MatrixWorkKind) {
+    let show = |file: &str| {
+        jj_in(
+            world,
+            proj,
+            &[
+                "--ignore-working-copy",
+                "--no-pager",
+                "--color=never",
+                "--config=templates.file_show=\"\"",
+                "file",
+                "show",
+                file,
+                "-r",
+                bookmark,
+            ],
+        )
+    };
+    let list = || {
+        jj_in(
+            world,
+            proj,
+            &[
+                "--ignore-working-copy",
+                "--no-pager",
+                "--color=never",
+                "file",
+                "list",
+                "-T",
+                "stringify(path) ++ \"\\n\"",
+                "-r",
+                bookmark,
+            ],
+        )
+    };
+    match kind {
+        MatrixWorkKind::NewFile => assert_eq!(show("new-file.txt"), "matrix new\n"),
+        MatrixWorkKind::Edited => assert_eq!(show("README.md"), "base\nedited line\n"),
+        MatrixWorkKind::Deleted => {
+            let files = list();
+            assert!(!files.lines().any(|l| l == "obsolete.txt"), "{files}");
+            assert!(files.lines().any(|l| l == "README.md"), "{files}");
+        }
+        MatrixWorkKind::Renamed => {
+            let files = list();
+            assert!(!files.lines().any(|l| l == "rename-src.txt"), "{files}");
+            assert_eq!(show("rename-dst.txt"), RENAME_BODY);
+        }
+        MatrixWorkKind::IgnoredButListed => assert_eq!(show("listed.ignored"), "ignored but listed\n"),
+        MatrixWorkKind::CommitNoBookmark => assert_eq!(show("committed.txt"), "unbookmarked commit\n"),
+        MatrixWorkKind::StaleWorkingCopy => unreachable!(),
+    }
+}
+
+fn verify_saved_in_git(world: &World, proj: &Path, branch: &str, kind: MatrixWorkKind) {
+    let show =
+        |file: &str| world.git(proj, &["--no-pager", "-c", "color.ui=never", "show", &format!("{branch}:{file}")]);
+    let list = || world.git(proj, &["--no-pager", "-c", "color.ui=never", "ls-tree", "-r", "--name-only", branch]);
+    match kind {
+        MatrixWorkKind::NewFile => assert_eq!(show("new-file.txt"), "matrix new\n"),
+        MatrixWorkKind::Edited => assert_eq!(show("README.md"), "base\nedited line\n"),
+        MatrixWorkKind::Deleted => {
+            let files = list();
+            assert!(!files.lines().any(|l| l == "obsolete.txt"), "{files}");
+            assert!(files.lines().any(|l| l == "README.md"), "{files}");
+        }
+        MatrixWorkKind::Renamed => {
+            let files = list();
+            assert!(!files.lines().any(|l| l == "rename-src.txt"), "{files}");
+            assert_eq!(show("rename-dst.txt"), RENAME_BODY);
+        }
+        MatrixWorkKind::IgnoredButListed => assert_eq!(show("listed.ignored"), "ignored but listed\n"),
+        MatrixWorkKind::CommitNoBookmark => assert_eq!(show("committed.txt"), "unbookmarked commit\n"),
+        MatrixWorkKind::StaleWorkingCopy => unreachable!(),
+    }
+}
+
+fn assert_matrix_cell(backend: MatrixBackend, cfg: MatrixConfig, kind: MatrixWorkKind) {
+    let Some((world, proj, ws_id, ws_dir)) = setup_matrix_repo_and_ws(backend) else { return };
+    apply_matrix_user_config(&world, backend, cfg);
+    apply_matrix_work(&world, &proj, &ws_dir, backend, kind);
+
+    let out = world.workon(&proj).args(["destroy", ws_dir.to_str().unwrap(), "--json"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let ctx = format!("{backend:?}/{cfg:?}/{kind:?}");
+
+    if kind == MatrixWorkKind::StaleWorkingCopy {
+        assert!(!out.status.success(), "{ctx}: stale must fail, stdout={stdout:?} stderr={stderr:?}");
+        assert!(out.stdout.is_empty(), "{ctx}: unexpected stdout on stale: {stdout:?}");
+        let line = single_error_line(&out.stderr);
+        assert!(line.contains(ws_dir.to_str().unwrap()), "{ctx}: error must name workspace path: {line}");
+        assert_eq!(
+            std::fs::read_to_string(ws_dir.join("stale-unsaved.txt")).unwrap(),
+            "must survive stale\n",
+            "{ctx}: stale work missing from {ws_dir:?}"
+        );
+        world.workon(&proj).args(["destroy", "--no-save", ws_dir.to_str().unwrap()]).assert().success();
+        assert_removed_soon(&ws_dir);
+        return;
+    }
+
+    assert!(out.status.success(), "{ctx}: destroy failed stdout={stdout:?} stderr={stderr:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("destroy --json");
+    let expected = format!("workon/{ws_id}");
+    assert_eq!(report["saved"], serde_json::json!([expected]), "{ctx}: {report}");
+    assert!(stderr.contains(&expected), "{ctx}: stderr notice did not name {expected}: {stderr:?}");
+    assert_removed_soon(&ws_dir);
+    match backend {
+        MatrixBackend::Jj => verify_saved_in_jj(&world, &proj, &expected, kind),
+        MatrixBackend::Git => verify_saved_in_git(&world, &proj, &expected, kind),
+    }
+}
+
+#[test]
+fn destroy_matrix_jj_user_config_by_work_kind() {
+    if jj_bin().is_none() {
+        return;
+    }
+    for cfg in ALL_MATRIX_CONFIGS {
+        for kind in ALL_MATRIX_WORK_KINDS {
+            assert_matrix_cell(MatrixBackend::Jj, cfg, kind);
+        }
+    }
+}
+
+#[test]
+fn destroy_matrix_git_user_config_by_work_kind() {
+    for cfg in ALL_MATRIX_CONFIGS {
+        for kind in ALL_MATRIX_WORK_KINDS {
+            assert_matrix_cell(MatrixBackend::Git, cfg, kind);
+        }
+    }
 }

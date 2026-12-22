@@ -57,7 +57,7 @@ fn stack_revset(workspace: &str) -> String {
 }
 
 /// A jj double-quoted symbol. `\` and `"` are escaped.
-fn quote_symbol(name: &str) -> String {
+pub(crate) fn quote_symbol(name: &str) -> String {
     let mut out = String::from("\"");
     for c in name.chars() {
         if c == '\\' || c == '"' {

@@ -1,5 +1,6 @@
 mod git;
 pub(crate) mod jj;
+pub(crate) mod parse;
 pub(crate) mod record;
 mod trunk;
 pub use self::trunk::PinnedBase;
@@ -11,6 +12,21 @@ use vcs_runner::{jj_available, run_git_utf8};
 
 pub use self::git::GitBackend;
 pub use self::jj::JjBackend;
+
+/// A non-empty commit stranded off the workspace's stack (still unsaved).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrandedCommit {
+    /// Full hexadecimal commit ID.
+    pub id: String,
+    /// Single-line commit summary (first line of the description).
+    pub summary: String,
+}
+
+impl StrandedCommit {
+    pub(crate) fn display_line(&self) -> String {
+        format!("{}  {}", record::sanitize_single_line(&self.id), record::sanitize_single_line(&self.summary))
+    }
+}
 
 pub trait Vcs: Send + Sync {
     fn detect_trunk(&self, project_dir: &Path) -> Result<String>;
@@ -39,24 +55,31 @@ pub trait Vcs: Send + Sync {
     /// the pinned branch-point commit returned by `create_workspace`.
     fn changed_files(&self, ws_id: &str, base: &str, project_dir: &Path, ws_dir: &Path) -> Result<Vec<String>>;
 
-    /// Bookmark/branch the unsaved in-stack work under `workon/<ws_id>`.
-    fn save_work(&self, ws_id: &str, base: &str, project_dir: &Path, ws_dir: &Path) -> Result<()>;
+    /// Bookmark/branch the unsaved in-stack work under `workon/<ws_id>`,
+    /// returning a single-line human confirmation on success.
+    fn save_work(&self, ws_id: &str, base: &str, project_dir: &Path, ws_dir: &Path) -> Result<String>;
     fn forget_workspace(&self, ws_id: &str, project_dir: &Path, ws_dir: &Path) -> Result<()>;
 
-    /// One-line `<commit-id>  <desc>` rows for non-empty commits that **this
-    /// workspace** stranded off its stack and that are still unsaved (no
-    /// bookmark/branch, not pushed, unreachable). Attribution is per-workspace
-    /// via the workspace's own pointer history — jj's operation log, git's
-    /// per-worktree HEAD reflog — so a concurrent workspace's orphans are never
-    /// misattributed here. `base` is the pinned branch point. Default: none.
-    fn stranded_work(&self, _ws_id: &str, _base: &str, _project_dir: &Path, _ws_dir: &Path) -> Vec<String> {
-        Vec::new()
+    /// Stranded non-empty commits that **this workspace** abandoned off its
+    /// stack and that are still unsaved (no bookmark/branch, not pushed,
+    /// unreachable). Attribution is per-workspace via the workspace's own pointer
+    /// history — jj's operation log, git's per-worktree HEAD reflog — so a
+    /// concurrent workspace's orphans are never misattributed here. `base` is
+    /// the pinned branch point. Default: none.
+    fn stranded_work(
+        &self,
+        _ws_id: &str,
+        _base: &str,
+        _project_dir: &Path,
+        _ws_dir: &Path,
+    ) -> Result<Vec<StrandedCommit>> {
+        Ok(Vec::new())
     }
 
     /// Bookmark a single stranded commit under `workon/<ws_id>-<id>` so it
-    /// survives teardown. Default: no-op.
-    fn save_stranded(&self, _project_dir: &Path, _ws_id: &str, _commit_id: &str) -> Result<()> {
-        Ok(())
+    /// survives teardown, returning a single-line human confirmation. Default: no-op.
+    fn save_stranded(&self, _project_dir: &Path, _ws_id: &str, _commit_id: &str) -> Result<String> {
+        Ok(String::new())
     }
 
     /// Stop a workon-generated file (e.g. `.env.test.local`) from surfacing as
@@ -151,8 +174,8 @@ mod tests {
         fn changed_files(&self, _: &str, _: &str, _: &Path, _: &Path) -> Result<Vec<String>> {
             Ok(Vec::new())
         }
-        fn save_work(&self, _: &str, _: &str, _: &Path, _: &Path) -> Result<()> {
-            Ok(())
+        fn save_work(&self, _: &str, _: &str, _: &Path, _: &Path) -> Result<String> {
+            Ok(String::new())
         }
         fn forget_workspace(&self, _: &str, _: &Path, _: &Path) -> Result<()> {
             Ok(())
@@ -165,6 +188,6 @@ mod tests {
     #[test]
     fn stranded_work_defaults_to_none() {
         let dir = Path::new("/nonexistent");
-        assert!(Minimal.stranded_work("ws", "base", dir, dir).is_empty());
+        assert!(Minimal.stranded_work("ws", "base", dir, dir).unwrap().is_empty());
     }
 }

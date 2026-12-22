@@ -150,3 +150,11 @@ test = "tests/tui/mod.rs::w_jj_save_prompt_no_discards_new_file"
 [[pty]]
 what = "-w in a jj repo keeps the workspace and exits non-zero when recording fails"
 test = "tests/tui/mod.rs::w_jj_keeps_workspace_when_recording_fails"
+
+[[pty]]
+what = "-w in a jj repo keeps a late file written while waiting at the save prompt"
+test = "tests/tui/mod.rs::w_jj_save_prompt_keeps_late_file_written_at_prompt"
+
+[[pty]]
+what = "-w in a git repo keeps a late file written while waiting at the stranded-work prompt"
+test = "tests/tui/mod.rs::w_git_save_prompt_keeps_late_file_written_at_stranded_prompt"

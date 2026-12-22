@@ -85,6 +85,13 @@ owed = []
   "a_nickname_selects_the_registered_name",
   "only_the_workspace_named_default_is_left_unreported",
 ]
+"src/vcs/parse.rs" = [
+  "jj_diff_records_round_trip_arbitrary_paths_and_reject_truncation",
+  "git_status_z_round_trips_and_consumes_renames",
+  "git_diff_name_status_z_round_trips_entries",
+  "untracked_paths_reason_captures_every_untracked_file",
+  "hex_id_parser_accepts_only_valid_ids",
+]
 "src/zellij_reply.rs" = ["a_listing_finds_exactly_the_sessions_named_first_on_a_line"]
 
 [effectful]
