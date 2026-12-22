@@ -261,8 +261,16 @@ jobs:
 
       - name: Create git tag
         run: |
-          git tag "v${{ needs.check-version.outputs.version }}"
-          git push origin "v${{ needs.check-version.outputs.version }}"
+          TAG="v${{ needs.check-version.outputs.version }}"
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            echo "Tag $TAG already exists on origin"
+            git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          else
+            if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+              git tag "$TAG"
+            fi
+            git push origin "$TAG"
+          fi
 
       - name: Generate release notes
         run: |

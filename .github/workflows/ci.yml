@@ -22,6 +22,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       # A bare install reads rust-toolchain.toml: the pinned version and its components.
       - name: Rust toolchain (rust-toolchain.toml)
@@ -76,6 +78,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - name: rust-version from Cargo.toml
         id: msrv
         run: echo "version=$(sed -nE 's/^rust-version = "([^"]+)".*/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
@@ -129,6 +133,8 @@ jobs:
       JJ_VERSION: v0.45.1
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - name: Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2

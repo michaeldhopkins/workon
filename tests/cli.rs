@@ -4283,3 +4283,93 @@ proptest::proptest! {
         }
     }
 }
+
+fn sqlite_has_widgets_table(db: &Path) -> bool {
+    let out = Command::new("/usr/bin/sqlite3")
+        .args([db.to_str().unwrap(), "SELECT name FROM sqlite_master WHERE type='table' AND name='widgets';"])
+        .output()
+        .expect("sqlite3 runs");
+    assert!(out.status.success(), "sqlite3 failed: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim() == "widgets"
+}
+
+/// Issue #8 scenario (SQLite, runnable locally without a DB server): an app whose
+/// `config/database.yml` adds a suffix built from the folder name when `.git` is a
+/// file. After `create`, the workspace's development database must exist, have the
+/// schema, and belong only to this workspace; `destroy` must drop only it and leave
+/// the primary checkout's database intact.
+#[test]
+#[ignore = "known gap: workon does not prepare a SQLite database whose name depends on the checkout"]
+fn create_and_destroy_sqlite_app_with_dot_git_folder_suffix() {
+    let world = World::new();
+    let yml = "\
+default: &default
+  adapter: sqlite3
+  pool: 5
+
+development:
+  <<: *default
+  database: <%= File.file?(\".git\") ? \"storage/dev_#{File.basename(Dir.pwd)}.sqlite3\" : \"storage/dev.sqlite3\" %>
+
+test:
+  <<: *default
+  database: <%= File.file?(\".git\") ? \"storage/test_#{File.basename(Dir.pwd)}.sqlite3\" : \"storage/test.sqlite3\" %>
+";
+    let schema = "\
+ActiveRecord::Schema[7.1].define(version: 1) do
+  create_table :widgets do |t|
+    t.string :name
+  end
+end
+";
+    let proj = world.project(&[
+        (".gitignore", "/storage/*.sqlite3\n"),
+        ("config/application.rb", "module Issue8Sqlite\nend\n"),
+        ("config/database.yml", yml),
+        ("db/schema.rb", schema),
+        ("storage/.keep", ""),
+    ]);
+
+    let primary_dev_db = proj.join("storage/dev.sqlite3");
+    let status = Command::new("/usr/bin/sqlite3")
+        .args([primary_dev_db.to_str().unwrap(), "CREATE TABLE widgets (id INTEGER PRIMARY KEY, name TEXT);"])
+        .status()
+        .expect("sqlite3 creates primary db");
+    assert!(status.success());
+    assert!(sqlite_has_widgets_table(&primary_dev_db));
+    assert!(proj.join(".git").is_dir());
+
+    let create_one = || {
+        let out = world.workon(&proj).args(["create", "--json"]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["failed_steps"], serde_json::json!([]), "{report}");
+        let ws = PathBuf::from(report["path"].as_str().unwrap());
+        let ws_id = report["ws_id"].as_str().unwrap().to_string();
+        assert!(ws.join(".git").is_file(), "workspace .git must be a file: {}", ws.display());
+        let folder = ws.file_name().unwrap().to_str().unwrap();
+        let dev_db = ws.join(format!("storage/dev_{folder}.sqlite3"));
+        (ws, ws_id, dev_db)
+    };
+
+    let (ws1, ws1_id, ws1_dev_db) = create_one();
+    let (_ws2, _ws2_id, ws2_dev_db) = create_one();
+
+    assert_ne!(ws1_dev_db, primary_dev_db);
+    assert_ne!(ws1_dev_db, ws2_dev_db);
+    assert!(
+        ws1_dev_db.is_file(),
+        "workspace development database {} does not exist after create",
+        ws1_dev_db.display()
+    );
+    assert!(sqlite_has_widgets_table(&ws1_dev_db), "workspace development database lacks widgets schema");
+    assert!(ws2_dev_db.is_file(), "second workspace development database {} does not exist", ws2_dev_db.display());
+    assert!(sqlite_has_widgets_table(&ws2_dev_db));
+
+    world.workon(&proj).args(["destroy", &ws1_id, "--no-save", "--json"]).assert().success();
+    assert_removed_soon(&ws1);
+    assert!(!ws1_dev_db.exists(), "destroyed workspace development database still exists");
+    assert!(ws2_dev_db.is_file(), "sibling workspace development database must survive destroy");
+    assert!(primary_dev_db.is_file(), "primary development database must survive destroy");
+    assert!(sqlite_has_widgets_table(&primary_dev_db));
+}

@@ -1174,4 +1174,147 @@ test:
             }
         }
     }
+
+    fn configured_dev_database(ws: &Path, env: &[(String, String)]) -> String {
+        let out = rails_output(
+            ws,
+            env,
+            &[
+                "exec",
+                "rails",
+                "runner",
+                "puts ActiveRecord::Base.configurations.configs_for(env_name: 'development').first.database",
+            ],
+            None,
+        );
+        assert!(
+            out.status.success(),
+            "rails runner failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).lines().last().unwrap_or("").trim().to_string()
+    }
+
+    fn prepare_dot_git_suffix_repo(repo: &Path, dev_bare: &str, test_bare: &str) {
+        let fixture = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/rails"));
+        assert!(Command::new("cp")
+            .args(["-R", fixture.to_str().unwrap(), repo.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success());
+
+        let yml = format!(
+            "\
+default: &default
+  adapter: postgresql
+  pool: 5
+
+development:
+  primary:
+    <<: *default
+    database: <%= File.file?(\".git\") ? \"{dev_bare}_#{{File.basename(Dir.pwd)}}\" : \"{dev_bare}\" %>
+
+test:
+  primary:
+    <<: *default
+    database: <%= File.file?(\".git\") ? \"{test_bare}_#{{File.basename(Dir.pwd)}}\" : \"{test_bare}\" %>
+"
+        );
+        std::fs::write(repo.join("config/database.yml"), &yml).unwrap();
+        for bare in [dev_bare, test_bare] {
+            assert!(!db_exists(bare), "primary database must not already exist: {bare}");
+        }
+
+        git(repo, &["init", "--initial-branch=main"]);
+        git(repo, &["config", "user.email", "t@t.com"]);
+        git(repo, &["config", "user.name", "T"]);
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-m", "init"]);
+        vcs_runner::run_jj(repo, &["git", "init", "--colocate"]).unwrap();
+    }
+
+    fn setup_rails_ws(repo: &Path, ws: &Path, ws_id: &str, data: &Path) -> Setup {
+        use crate::vcs::{JjBackend, Vcs};
+
+        JjBackend.create_workspace(repo, ws, ws_id, "main").unwrap();
+        assert!(ws.join(".git").is_file());
+        copy_bundle(repo, ws);
+        let mise = HashMap::new();
+        with_data_dir(data, || {
+            Rails
+                .setup(&ProvisionCtx { project_dir: repo, project_name: "proj", ws_id, ws_dir: ws, mise_vars: &mise })
+                .unwrap()
+        })
+    }
+
+    /// Issue #8 scenario (live Postgres, runs in CI's provisioners job): an app whose
+    /// `config/database.yml` adds a suffix built from the folder name when `.git` is a
+    /// file. After setup, each workspace's development database exists, has the schema,
+    /// is distinct from sibling workspaces and from the primary checkout, and teardown
+    /// drops only that workspace's databases.
+    #[test]
+    fn rails_per_checkout_dot_git_suffix_postgres_cycle() {
+        if !require_ready(vcs_runner::jj_available(), "jj") {
+            return;
+        }
+        if !require_ready(postgres_up(), "Postgres") {
+            return;
+        }
+        let fixture = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/rails"));
+        if !require_ready(bundle_ready(fixture), "the Rails fixture bundle") {
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let data = tmp.path().join("workon-data");
+        let token = format!("w{:x}{:x}", std::process::id(), rand::random::<u32>());
+        let dev_bare = format!("{token}_dev");
+        let test_bare = format!("{token}_test");
+        prepare_dot_git_suffix_repo(&repo, &dev_bare, &test_bare);
+        assert!(repo.join(".git").is_dir());
+
+        let primary_guard = DropDbs(vec![
+            Resource::PostgresDb { name: dev_bare.clone() },
+            Resource::PostgresDb { name: test_bare.clone() },
+        ]);
+        let prep_primary = Command::new("bundle")
+            .args(["exec", "rails", "db:prepare"])
+            .current_dir(&repo)
+            .env("RAILS_ENV", "development")
+            .env_remove("DATABASE_URL")
+            .output()
+            .unwrap();
+        assert!(prep_primary.status.success(), "{prep_primary:?}");
+        assert!(db_exists(&dev_bare));
+        assert_eq!(widgets(&dev_bare), "widgets");
+
+        let ws1 = tmp.path().join("proj-ws-a");
+        let ws2 = tmp.path().join("proj-ws-b");
+        let setup1 = setup_rails_ws(&repo, &ws1, "ws-i8a", &data);
+        let guard1 = DropDbs(setup1.resources.clone());
+        let setup2 = setup_rails_ws(&repo, &ws2, "ws-i8b", &data);
+        let guard2 = DropDbs(setup2.resources.clone());
+        assert!(setup1.failed_steps.is_empty(), "{:?}", setup1.failed_steps);
+        assert!(setup2.failed_steps.is_empty(), "{:?}", setup2.failed_steps);
+
+        let ws1_dev_db = configured_dev_database(&ws1, &setup1.session_env);
+        let ws2_dev_db = configured_dev_database(&ws2, &setup2.session_env);
+        assert_ne!(ws1_dev_db, dev_bare);
+        assert_ne!(ws1_dev_db, ws2_dev_db);
+        assert!(db_exists(&ws1_dev_db), "workspace 1 dev db {ws1_dev_db} does not exist");
+        assert_eq!(widgets(&ws1_dev_db), "widgets");
+        assert!(db_exists(&ws2_dev_db), "workspace 2 dev db {ws2_dev_db} does not exist");
+        assert_eq!(widgets(&ws2_dev_db), "widgets");
+
+        drop(guard1);
+        assert!(!db_exists(&ws1_dev_db), "teardown must drop workspace 1 dev db {ws1_dev_db}");
+        assert!(db_exists(&ws2_dev_db), "teardown must keep workspace 2 dev db {ws2_dev_db}");
+        assert!(db_exists(&dev_bare), "teardown must keep primary dev db {dev_bare}");
+        assert_eq!(widgets(&dev_bare), "widgets");
+
+        drop(guard2);
+        drop(primary_guard);
+    }
 }
