@@ -63,6 +63,8 @@ What it does:
 6. Launches a Zellij session in the workspace
 7. On exit: prompts to bookmark uncommitted work, forgets the jj workspace, drops any test database, and removes the directory in the background
 
+`--skip-copy PATH` (repeatable) leaves one gitignored path out of that copy. It is relative to the repository root and names a file or a directory. `skip_copy` in `~/.config/workon/config.toml` is the same list; the flag and the file add together. `--skip-copy-ignored` copies none.
+
 The primary session (plain `workon`) is unaffected — it works directly in the project directory as before.
 
 ### Limitations
@@ -82,7 +84,7 @@ workon attach fix-bug                # open it in a session (survives on quit)
 workon destroy fix-bug               # tear down, saving rescued work
 ```
 
-- `create` provisions the worktree (jj/git workspace, gitignored-file copy, Rails DB, mise) and prints its path to stdout. It does not start a session. `--json` prints `{ ws_id, path, dbs, failed_steps }`. A setup step that fails (a test database, schema load or migration) does not stop `create`: its error is printed, it is listed in `failed_steps`, and the last lines say the workspace is not ready and give the command that opens it anyway (`workon attach <ws_id>`). `create` then exits with status 3 and keeps the workspace.
+- `create` provisions the worktree (jj/git workspace, gitignored-file copy, Rails DB, mise) and prints its path to stdout. It does not start a session. `--json` prints `{ ws_id, path, dbs, failed_steps }`, and `skip_copy` (`{ entry, matched }` per path) when a skip list is set. A setup step that fails (a test database, schema load or migration) does not stop `create`: its error is printed, it is listed in `failed_steps`, and the last lines say the workspace is not ready and give the command that opens it anyway (`workon attach <ws_id>`). `create` then exits with status 3 and keeps the workspace.
 - `attach [REF]` opens an existing workspace and returns when the session quits — no teardown. `REF` is a ws_id, a `--name` nickname (given as stored or slugified), or a path; omit it to use the workspace the cwd is inside.
 - `destroy [REF]` bookmarks rescued work under `workon/<ws_id>` and removes the worktree. `--no-save` discards instead. `--json` prints `{ ws_id, saved, dropped }`. It refuses any path that isn't under `~/.worktrees`.
 - `list` shows workspaces whose project is at or under the cwd, plus any `stale` worktrees (a leaked `create` with no matching `destroy`), which are shown from anywhere. `--json` prints an array.

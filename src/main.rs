@@ -31,7 +31,7 @@ fn exit_code(ready: bool) -> ExitCode {
 
 fn run_subcommand(command: cli::Command) -> Result<ExitCode> {
     match command {
-        cli::Command::Create { name, config, skip_copy_ignored, base, json } => {
+        cli::Command::Create { name, config, skip_copy_ignored, skip_copy, base, json } => {
             let project = resolve::resolve()?;
             let mut vcs = vcs::detect(&project.dir)?;
             if let Some(rev) = base.as_deref() {
@@ -39,6 +39,7 @@ fn run_subcommand(command: cli::Command) -> Result<ExitCode> {
             }
             let args = workspace::CreateArgs {
                 skip_copy_ignored,
+                skip_copy: &skip_copy,
                 name: cli::given_name(name.as_deref()),
                 config: config.as_deref(),
                 json,
@@ -125,6 +126,7 @@ fn run_session(session: cli::SessionArgs) -> Result<ExitCode> {
         let vcs = vcs::detect(&project.dir)?;
         let opts = WorkspaceOptions {
             skip_copy_ignored: session.skip_copy_ignored,
+            skip_copy: &session.skip_copy,
             label: name,
             resume: session.resume.as_deref(),
             config,

@@ -82,8 +82,15 @@ fn create_help_lists_its_flags() {
         .success()
         .stdout(predicate::str::contains("--name"))
         .stdout(predicate::str::contains("--skip-copy-ignored"))
+        .stdout(predicate::str::contains("--skip-copy"))
+        .stdout(predicate::str::contains("config.toml"))
         .stdout(predicate::str::contains("--base"))
         .stdout(predicate::str::contains("--json"));
+}
+
+#[test]
+fn skip_copy_requires_workspace() {
+    workon(&["--skip-copy", "target"]).failure().stderr(predicate::str::contains("--skip-copy"));
 }
 
 #[test]
@@ -233,6 +240,112 @@ fn create_reports_the_gitignored_files_it_copies() {
         assert!(stderr.contains("Warning: could not clone dir config/bad"), "{stderr}");
         assert!(stderr.contains("Cloned 5 gitignored files (1 dirs cloned, 2 copied individually)"), "{stderr}");
     }
+}
+
+fn write_workon_config(world: &World, body: &str) {
+    let dir = world.home().join(".config/workon");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.toml"), body).unwrap();
+}
+
+fn ignored_file(proj: &Path, rel: &str, body: &str) {
+    let path = proj.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, body).unwrap();
+}
+
+/// Flag entries and config entries add. `--json` reports each entry and whether it matched.
+/// `target` does not take `target2`. A nested path leaves its sibling. A flag that matches
+/// nothing warns once; a config entry that matches nothing does not.
+#[test]
+fn create_skip_copy_reports_flag_and_config_entries() {
+    let world = World::new();
+    let proj = world.project(&[(".gitignore", "secret.key\ntarget/\ntarget2/\nbuild/\n")]);
+    ignored_file(&proj, "secret.key", "hidden");
+    ignored_file(&proj, "target/app", "no");
+    ignored_file(&proj, "target2/app", "yes");
+    ignored_file(&proj, "build/out.o", "object");
+    ignored_file(&proj, "build/sub/lib.a", "archive");
+    write_workon_config(&world, "skip_copy = [\"target\", \"also-missing\"]\n");
+
+    let output = world
+        .workon(&proj)
+        .args(["create", "--json", "--skip-copy", "secret.key", "--skip-copy", "missing", "--skip-copy", "build/sub"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let ws = PathBuf::from(report["path"].as_str().unwrap());
+
+    assert!(!ws.join("secret.key").exists(), "a skipped file stays behind");
+    assert!(!ws.join("target").exists(), "a skipped directory stays behind");
+    assert_eq!(std::fs::read_to_string(ws.join("target2/app")).unwrap(), "yes");
+    assert_eq!(std::fs::read_to_string(ws.join("build/out.o")).unwrap(), "object");
+    assert!(!ws.join("build/sub").exists(), "a nested skip must not ride along in the parent clone");
+    assert_eq!(
+        report["skip_copy"],
+        serde_json::json!([
+            {"entry": "secret.key", "matched": true},
+            {"entry": "missing", "matched": false},
+            {"entry": "build/sub", "matched": true},
+            {"entry": "target", "matched": true},
+            {"entry": "also-missing", "matched": false},
+        ]),
+        "{report}"
+    );
+    assert!(stderr.contains("Warning: --skip-copy 'missing' matched no gitignored file"), "{stderr}");
+    assert_eq!(stderr.matches("matched no gitignored file").count(), 1, "{stderr}");
+    assert!(!stderr.contains("also-missing"), "{stderr}");
+}
+
+/// A path that is absolute, empty, or contains `..` is refused before a workspace is created,
+/// whether it came from the flag or the config file.
+#[test]
+fn create_refuses_a_skip_path_that_is_not_relative() {
+    let world = World::new();
+    let proj = world.project(&[]);
+    for (args, needle) in [
+        (vec!["create", "--skip-copy", "../secret"], ".."),
+        (vec!["create", "--skip-copy", "/tmp/secret"], "absolute"),
+        (vec!["create", "--skip-copy", ""], "empty"),
+        (vec!["create", "--skip-copy-ignored", "--skip-copy", "/tmp/secret"], "absolute"),
+    ] {
+        let output = world.workon(&proj).args(&args).output().unwrap();
+        assert!(!output.status.success(), "{args:?} {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(needle), "{args:?}: {stderr}");
+    }
+    write_workon_config(&world, "skip_copy = [\"/etc/passwd\"]\n");
+    let output = world.workon(&proj).args(["create"]).output().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("absolute"), "{stderr}");
+    let listed = std::fs::read_dir(world.worktrees());
+    assert!(listed.is_err() || listed.unwrap().next().is_none(), "a refused path creates no workspace");
+}
+
+/// `--skip-copy-ignored` still copies nothing, and a skip list beside it changes nothing:
+/// no `skip_copy` in the JSON, and no warning for a path that was not applied.
+#[test]
+fn create_skip_copy_ignored_still_skips_everything() {
+    let world = World::new();
+    let proj = world.project(&[(".gitignore", "secret.key\n")]);
+    ignored_file(&proj, "secret.key", "hidden");
+    write_workon_config(&world, "skip_copy = [\"secret.key\"]\n");
+
+    let output = world
+        .workon(&proj)
+        .args(["create", "--json", "--skip-copy-ignored", "--skip-copy", "secret.key"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let ws = PathBuf::from(report["path"].as_str().unwrap());
+    assert!(!ws.join("secret.key").exists());
+    assert!(report.get("skip_copy").is_none(), "{report}");
+    assert!(!stderr.contains("matched no gitignored file"), "{stderr}");
 }
 
 /// workon#6: `workon create` used to clone build output (`public/packs-test`) that no longer matched the commit the workspace checked out. The

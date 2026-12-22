@@ -42,6 +42,11 @@ pub struct SessionArgs {
     #[arg(long, requires = "workspace")]
     pub skip_copy_ignored: bool,
 
+    /// Gitignored path to leave out of the copy, relative to the repo root. Repeatable.
+    /// The same list is `skip_copy` in `~/.config/workon/config.toml`.
+    #[arg(long, value_name = "PATH", requires = "workspace")]
+    pub skip_copy: Vec<String>,
+
     /// Resume an agent session by ID (printed when a workspace exits)
     #[arg(short = 'r', long, requires = "workspace")]
     pub resume: Option<String>,
@@ -76,10 +81,14 @@ pub enum Command {
         /// Skip copying gitignored files into the workspace
         #[arg(long)]
         skip_copy_ignored: bool,
+        /// Gitignored path to leave out of the copy, relative to the repo root. Repeatable.
+        /// The same list is `skip_copy` in `~/.config/workon/config.toml`.
+        #[arg(long, value_name = "PATH")]
+        skip_copy: Vec<String>,
         /// Branch from this jj revision instead of the detected trunk, e.g. `default@-`
         #[arg(long, value_name = "REV")]
         base: Option<String>,
-        /// Print `{ ws_id, path, dbs, failed_steps }` as JSON on stdout
+        /// Print `{ ws_id, path, dbs, failed_steps }` as JSON on stdout. A skip list adds `skip_copy`: `{ entry, matched }`.
         #[arg(long)]
         json: bool,
     },

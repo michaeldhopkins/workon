@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::copy_ignored::CopyIgnored;
 
 use anyhow::{bail, Context, Result};
 use clap_complete::engine::CompletionCandidate;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use vcs_runner::run_git_utf8;
 
 use crate::claude_trust;
 use crate::deps;
@@ -40,6 +40,8 @@ const CLAUDE: &str = "claude";
 
 pub struct WorkspaceOptions<'a> {
     pub skip_copy_ignored: bool,
+    /// `--skip-copy` paths. The config file's list is read later and added to these.
+    pub skip_copy: &'a [String],
     pub label: Option<&'a str>,
     pub resume: Option<&'a str>,
     /// The config's *name*, recorded in `.workon.json` as provenance.
@@ -72,6 +74,8 @@ struct Workspace {
     resources: Vec<Resource>,
     /// Setup steps that failed during this process's `provision`; never read back from disk.
     failed_steps: Vec<String>,
+    /// Skip-list rows for `create --json`. Empty when the list was not applied.
+    skip_copy: Vec<crate::skip_copy::SkipHit>,
 }
 
 /// On-disk contents of `.workon.json`. Every field is written explicitly (as
@@ -138,9 +142,9 @@ pub fn run_workspace(
     opts: WorkspaceOptions<'_>,
     vcs: &dyn Vcs,
 ) -> Result<bool> {
-    let WorkspaceOptions { skip_copy_ignored, label, resume, config, cfg } = opts;
+    let WorkspaceOptions { skip_copy_ignored, skip_copy, label, resume, config, cfg } = opts;
     Gate::load()?; // fail early; each teardown reads the gate afresh (see `Gate::load`)
-    let ws = provision(project_dir, project_name, skip_copy_ignored, label, config, vcs)?;
+    let ws = provision(project_dir, project_name, skip_copy_ignored, skip_copy, label, config, vcs)?;
     // The stdin lock is released at the end of this statement; teardown's save prompt reads stdin too.
     let open = not_ready::ask_open_anyway(&ws.failed_steps, &mut std::io::stdin().lock(), &mut std::io::stderr());
     if !open {
@@ -168,15 +172,17 @@ fn provision(
     project_dir: &Path,
     project_name: &str,
     skip_copy_ignored: bool,
+    skip_copy: &[String],
     label: Option<&str>,
     config: Option<&str>,
     vcs: &dyn Vcs,
 ) -> Result<Workspace> {
-    let ws = provision_in(
+    let entries = crate::copy_ignored::resolve(skip_copy_ignored, skip_copy)?;
+    let ws = provision_copied(
         &discover::worktrees_dir()?,
         project_dir,
         project_name,
-        skip_copy_ignored,
+        CopyIgnored { skip_all: skip_copy_ignored, entries: &entries },
         label,
         config,
         vcs,
@@ -191,13 +197,36 @@ fn provision(
 
 /// `provision` against an explicit worktrees root and provisioner list. Split
 /// out so tests can point it at a tempdir and inject a mock provisioner instead
-/// of the real `~/.worktrees` + registry.
-#[allow(clippy::too_many_arguments)]
+/// of the real `~/.worktrees` + registry. The skip list is empty here; `provision`
+/// reads it.
+#[cfg(test)]
 fn provision_in(
     worktrees: &Path,
     project_dir: &Path,
     project_name: &str,
     skip_copy_ignored: bool,
+    label: Option<&str>,
+    config: Option<&str>,
+    vcs: &dyn Vcs,
+    provisioners: &[Box<dyn Provisioner>],
+) -> Result<Workspace> {
+    provision_copied(
+        worktrees,
+        project_dir,
+        project_name,
+        CopyIgnored { skip_all: skip_copy_ignored, entries: &[] },
+        label,
+        config,
+        vcs,
+        provisioners,
+    )
+}
+
+fn provision_copied(
+    worktrees: &Path,
+    project_dir: &Path,
+    project_name: &str,
+    copy: CopyIgnored<'_>,
     label: Option<&str>,
     config: Option<&str>,
     vcs: &dyn Vcs,
@@ -213,13 +242,17 @@ fn provision_in(
     let trunk = vcs.detect_trunk(project_dir)?;
     let base = vcs.create_workspace(project_dir, &ws_dir, &ws_id, &trunk)?;
 
-    if !skip_copy_ignored {
+    let mut skip_copy = Vec::new();
+    if !copy.skip_all {
         vcs.pre_copy_sync(project_dir);
 
         // The clone landed; check the cloned dependency trees against the
         // lockfiles the workspace's own commit holds (workon#6).
-        match copy_gitignored_files(project_dir, &ws_dir) {
-            Ok(()) => stale::warn_lockfile_drift(project_dir, &ws_dir),
+        match crate::copy_ignored::copy_gitignored_files(project_dir, &ws_dir, copy.entries) {
+            Ok(report) => {
+                skip_copy = report;
+                stale::warn_lockfile_drift(project_dir, &ws_dir);
+            }
             Err(e) => eprintln!("Warning: failed to copy gitignored files: {e}"),
         }
     }
@@ -289,6 +322,7 @@ fn provision_in(
         config: config.map(String::from),
         resources,
         failed_steps,
+        skip_copy,
     })
 }
 
@@ -474,6 +508,7 @@ fn load_workspace(reference: Option<&str>) -> Result<Workspace> {
         config: meta.config,
         resources,
         failed_steps: Vec::new(),
+        skip_copy: Vec::new(),
     })
 }
 
@@ -517,6 +552,8 @@ fn find_by_token(token: &str) -> Result<PathBuf> {
 
 pub struct CreateArgs<'a> {
     pub skip_copy_ignored: bool,
+    /// `--skip-copy` paths. The config file's list is read later and added to these.
+    pub skip_copy: &'a [String],
     pub name: Option<&'a str>,
     pub config: Option<&'a str>,
     pub json: bool,
@@ -526,15 +563,18 @@ pub struct CreateArgs<'a> {
 /// stdout (so `WS=$(workon create)` works). No session, no teardown. Returns
 /// `false` when a setup step failed; the workspace is kept either way.
 pub fn cmd_create(project_dir: &Path, project_name: &str, args: CreateArgs<'_>, vcs: &dyn Vcs) -> Result<bool> {
-    let ws = provision(project_dir, project_name, args.skip_copy_ignored, args.name, args.config, vcs)?;
+    let ws = provision(project_dir, project_name, args.skip_copy_ignored, args.skip_copy, args.name, args.config, vcs)?;
     if args.json {
         let dbs: Vec<&str> = ws.resources.iter().map(Resource::db_name).collect();
-        let obj = serde_json::json!({
+        let mut obj = serde_json::json!({
             "ws_id": ws.ws_id,
             "path": path_str(&ws.ws_dir),
             "dbs": dbs,
             "failed_steps": ws.failed_steps,
         });
+        if !ws.skip_copy.is_empty() {
+            obj["skip_copy"] = serde_json::to_value(&ws.skip_copy)?;
+        }
         println!("{obj}");
     } else {
         println!("{}", path_str(&ws.ws_dir));
@@ -752,132 +792,6 @@ fn humanize_age(secs: u64) -> String {
     }
 }
 
-fn copy_gitignored_files(project_dir: &Path, ws_dir: &Path) -> Result<()> {
-    let files = stale::without_stale_output(&enumerate_gitignored_files(project_dir)?);
-    if files.is_empty() {
-        return Ok(());
-    }
-    let total = files.len();
-    // On macOS/APFS, clonefile handles ~20k files/sec. On other platforms
-    // the per-file reflink fallback is closer to ~3k files/sec.
-    let rate = if cfg!(target_os = "macos") { 20_000 } else { 3_000 };
-    let est_secs = total / rate;
-    if est_secs >= 2 {
-        eprintln!("Cloning {total} gitignored files (~{est_secs}s, skip with --skip-copy-ignored)...");
-    } else {
-        eprintln!("Cloning {total} gitignored files (skip with --skip-copy-ignored)...");
-    }
-    let cancelled = AtomicBool::new(false);
-    let silent = AtomicBool::new(false);
-    do_copy_files(project_dir, ws_dir, &files, &cancelled, &silent);
-    Ok(())
-}
-
-fn enumerate_gitignored_files(project_dir: &Path) -> Result<Vec<String>> {
-    let stdout = run_git_utf8(project_dir, &["ls-files", "--others", "--ignored", "--exclude-standard"])
-        .map_err(|e| anyhow::anyhow!("failed to list gitignored files: {e}"))?;
-
-    Ok(stdout
-        .lines()
-        .filter(|l| !l.is_empty() && !l.starts_with(".jj/"))
-        .map(|l| l.strip_suffix('/').unwrap_or(l).to_string())
-        .collect())
-}
-
-fn do_copy_files(project_dir: &Path, ws_dir: &Path, files: &[String], cancelled: &AtomicBool, silent: &AtomicBool) {
-    let total = files.len();
-
-    // Collect unique first-level path components (dirs and root files).
-    let mut top_level: Vec<String> = files
-        .iter()
-        .map(|l| match l.find('/') {
-            Some(i) => l[..i].to_string(),
-            None => l.clone(),
-        })
-        .collect();
-    top_level.sort_unstable();
-    top_level.dedup();
-
-    let opts = clonetree::Options::new();
-    let mut cloned: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for name in &top_level {
-        if cancelled.load(Ordering::Relaxed) {
-            return;
-        }
-
-        let src = project_dir.join(name);
-        let dst = ws_dir.join(name);
-
-        if dst.exists() {
-            continue;
-        }
-
-        if src.is_dir() {
-            if clonetree::clone_tree(&src, &dst, &opts).is_ok() {
-                cloned.insert(name);
-            }
-        } else if src.is_file() && std::fs::copy(&src, &dst).is_ok() {
-            cloned.insert(name);
-        }
-    }
-
-    // Copy any stragglers whose top-level clone failed.
-    let stragglers: Vec<&str> = files
-        .iter()
-        .filter(|l| {
-            let top = match l.find('/') {
-                Some(i) => &l[..i],
-                None => l.as_str(),
-            };
-            !cloned.contains(top)
-        })
-        .map(String::as_str)
-        .collect();
-
-    let mut copied = 0usize;
-    for rel_path in &stragglers {
-        if cancelled.load(Ordering::Relaxed) {
-            return;
-        }
-
-        let dst = ws_dir.join(rel_path);
-        if dst.exists() {
-            continue;
-        }
-        let src = project_dir.join(rel_path);
-        if src.is_dir() {
-            // Nested git repos (e.g. bundler git gem checkouts) appear as
-            // directory entries in `git ls-files --others`. Clone them whole.
-            if let Some(parent) = dst.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            match clonetree::clone_tree(&src, &dst, &opts) {
-                Ok(()) => copied += 1,
-                Err(e) => {
-                    if !silent.load(Ordering::Relaxed) {
-                        eprintln!("\rWarning: could not clone dir {rel_path}: {e}");
-                    }
-                }
-            }
-        } else if src.is_file() {
-            if let Some(parent) = dst.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Err(e) = std::fs::copy(&src, &dst) {
-                if !silent.load(Ordering::Relaxed) {
-                    eprintln!("\rWarning: could not copy {rel_path}: {e}");
-                }
-            } else {
-                copied += 1;
-            }
-        }
-    }
-
-    if !silent.load(Ordering::Relaxed) {
-        eprintln!("Cloned {total} gitignored files ({} dirs cloned, {copied} copied individually)", cloned.len(),);
-    }
-}
-
 /// Copy a Claude session file from wherever it was originally stored to the new
 /// workspace's project directory so `claude --resume` can find it.
 fn migrate_claude_session(session_id: &str, new_ws_dir: &Path) {
@@ -956,6 +870,7 @@ pub(crate) fn path_str(p: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use std::process::{Command, Stdio};
+    use std::sync::atomic::AtomicBool;
 
     use super::*;
 
@@ -2026,7 +1941,7 @@ mod tests {
             .status()
             .unwrap();
 
-        copy_gitignored_files(&project, &ws).unwrap();
+        crate::copy_ignored::copy_gitignored_files(&project, &ws, &[]).unwrap();
 
         assert_eq!(std::fs::read_to_string(ws.join("secret.key")).unwrap(), "supersecret");
         assert_eq!(std::fs::read_to_string(ws.join("config/creds/master.key")).unwrap(), "key123");
@@ -2064,7 +1979,7 @@ mod tests {
             .status()
             .unwrap();
 
-        copy_gitignored_files(&project, &ws).unwrap();
+        crate::copy_ignored::copy_gitignored_files(&project, &ws, &[]).unwrap();
 
         assert_eq!(std::fs::read_to_string(ws.join("secret.key")).unwrap(), "keep");
         assert!(!ws.join(".jj").exists(), ".jj/ should not be copied");
@@ -2102,7 +2017,7 @@ mod tests {
 
         std::fs::write(ws.join("secret.key"), "already_here").unwrap();
 
-        copy_gitignored_files(&project, &ws).unwrap();
+        crate::copy_ignored::copy_gitignored_files(&project, &ws, &[]).unwrap();
 
         assert_eq!(std::fs::read_to_string(ws.join("secret.key")).unwrap(), "already_here");
     }
@@ -2141,7 +2056,7 @@ mod tests {
             .status()
             .unwrap();
 
-        copy_gitignored_files(&project, &ws).unwrap();
+        crate::copy_ignored::copy_gitignored_files(&project, &ws, &[]).unwrap();
 
         assert_eq!(std::fs::read_to_string(ws.join("secret.key")).unwrap(), "root_file");
         assert_eq!(std::fs::read_to_string(ws.join("build/out.o")).unwrap(), "compiled");
@@ -2188,7 +2103,7 @@ mod tests {
             .status()
             .unwrap();
 
-        copy_gitignored_files(&project, &ws).unwrap();
+        crate::copy_ignored::copy_gitignored_files(&project, &ws, &[]).unwrap();
 
         assert_eq!(std::fs::read_to_string(ws.join("node_modules/leftpad/index.js")).unwrap(), "module.exports = {}\n");
         assert_eq!(std::fs::read_to_string(ws.join("build-output/local.sh")).unwrap(), "echo hi\n");
@@ -2230,7 +2145,7 @@ mod tests {
         std::fs::create_dir_all(ws.join("config")).unwrap();
         std::fs::write(ws.join("config/settings.toml"), "tracked").unwrap();
 
-        copy_gitignored_files(&project, &ws).unwrap();
+        crate::copy_ignored::copy_gitignored_files(&project, &ws, &[]).unwrap();
 
         assert_eq!(std::fs::read_to_string(ws.join("config/creds/secret.key")).unwrap(), "hidden");
         assert_eq!(std::fs::read_to_string(ws.join("config/settings.toml")).unwrap(), "tracked");
@@ -2292,7 +2207,7 @@ mod tests {
         std::fs::create_dir_all(ws.join("vendor")).unwrap();
         std::fs::write(ws.join("vendor/tracked.txt"), "tracked").unwrap();
 
-        copy_gitignored_files(&project, &ws).unwrap();
+        crate::copy_ignored::copy_gitignored_files(&project, &ws, &[]).unwrap();
 
         assert!(
             ws.join("vendor/bundle/gems/some_gem-abc123/lib.rb").exists(),
@@ -2343,8 +2258,8 @@ mod tests {
         // Cancel immediately before copying starts
         let cancelled = AtomicBool::new(true);
         let silent = AtomicBool::new(false);
-        let files = enumerate_gitignored_files(&project).unwrap();
-        do_copy_files(&project, &ws, &files, &cancelled, &silent);
+        let files = crate::copy_ignored::enumerate_gitignored_files(&project).unwrap();
+        crate::copy_ignored::do_copy_files(&project, &ws, &files, &cancelled, &silent, &[]);
 
         assert!(!ws.join("a.key").exists(), "no files should be copied when cancelled");
         assert!(!ws.join("b.key").exists());
@@ -2385,8 +2300,8 @@ mod tests {
 
         let cancelled = AtomicBool::new(false);
         let silent = AtomicBool::new(true);
-        let files = enumerate_gitignored_files(&project).unwrap();
-        do_copy_files(&project, &ws, &files, &cancelled, &silent);
+        let files = crate::copy_ignored::enumerate_gitignored_files(&project).unwrap();
+        crate::copy_ignored::do_copy_files(&project, &ws, &files, &cancelled, &silent, &[]);
 
         assert_eq!(std::fs::read_to_string(ws.join("secret.key")).unwrap(), "value");
     }
@@ -2432,7 +2347,7 @@ mod tests {
         std::fs::write(ws.join("src.txt"), "code").unwrap();
         std::fs::create_dir_all(ws.join(".jj/working_copy")).unwrap();
 
-        copy_gitignored_files(&project, &ws).unwrap();
+        crate::copy_ignored::copy_gitignored_files(&project, &ws, &[]).unwrap();
 
         assert_eq!(std::fs::read_to_string(ws.join("target/debug/app")).unwrap(), "binary");
         assert_eq!(std::fs::read_to_string(ws.join(".env")).unwrap(), "SECRET=123");
