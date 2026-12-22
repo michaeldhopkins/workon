@@ -329,7 +329,14 @@ fn create_refuses_a_skip_path_that_is_not_relative() {
 /// skip path — flag or config, `create` or `-w` — must fail before that.
 #[test]
 fn a_refused_skip_in_a_git_repo_fails_before_jj_is_initialized() {
-    let jj = which::which("jj").unwrap_or_else(|err| panic!("jj is required to show the init: {err}"));
+    // Stands in for jj, so the test runs where jj is not installed: `jj git init` leaves a `.jj`.
+    let starts_jj = "case \"$1\" in --version) echo 'jj 0.38.0' ;; git) /bin/mkdir -p .jj ;; esac";
+    let control = World::new();
+    control.stubs.set("jj", starts_jj);
+    let proj = control.project(&[]);
+    control.workon(&proj).args(["create"]).output().unwrap();
+    assert!(proj.join(".jj").exists(), "a create that refuses nothing must reach the init this test watches for");
+
     let cases: &[(&[&str], Option<&str>)] = &[
         (&["create", "--skip-copy", "../secret"], None),
         (&["create"], Some("skip_copy = [\"/etc/passwd\"]\n")),
@@ -338,7 +345,7 @@ fn a_refused_skip_in_a_git_repo_fails_before_jj_is_initialized() {
     ];
     for (args, config) in cases {
         let world = World::new();
-        world.stubs.set("jj", &format!("exec '{}' \"$@\"", jj.display()));
+        world.stubs.set("jj", starts_jj);
         if let Some(body) = config {
             write_workon_config(&world, body);
         }
