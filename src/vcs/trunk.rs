@@ -107,7 +107,7 @@ impl Vcs for PinnedBase {
     fn inspect_workspace(
         &self,
         ws_id: &str,
-        base: &str,
+        base: Option<&str>,
         project_dir: &Path,
         ws_dir: &Path,
     ) -> Result<super::WorkspaceFacts> {
@@ -116,7 +116,7 @@ impl Vcs for PinnedBase {
     fn save_work(
         &self,
         ws_id: &str,
-        base: &str,
+        base: Option<&str>,
         project_dir: &Path,
         ws_dir: &Path,
         include_working_copy: bool,
@@ -129,7 +129,7 @@ impl Vcs for PinnedBase {
     fn stranded_work(
         &self,
         ws_id: &str,
-        base: &str,
+        base: Option<&str>,
         project_dir: &Path,
         ws_dir: &Path,
     ) -> Result<Vec<super::StrandedCommit>> {

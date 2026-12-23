@@ -1,7 +1,6 @@
 //! Recording a workspace's working copy before teardown looks for unsaved work,
 //! and collapsing VCS command failures into a single-line reason.
 
-use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
@@ -141,38 +140,6 @@ pub(crate) fn run_jj_raw_utf8_one_line(dir: &Path, args: &[&str], label: &str) -
     String::from_utf8(output.stdout).map_err(|_| anyhow::anyhow!("{clean_label} was not utf-8"))
 }
 
-/// Walk `revset`'s commit history via `jj op log` and `--at-operation`, isolated from
-/// user output config and failing closed on any unreadable id or command error.
-pub(crate) fn jj_revset_history_clean(project_dir: &Path, revset: &str) -> Result<Vec<String>> {
-    let op_stdout = run_jj_clean_utf8(project_dir, &["op", "log"], &["--no-graph", "-T", r#"self.id() ++ "\n""#])?;
-    let op_ids = parse::parse_hex_ids(&op_stdout, "jj op")?;
-    if op_ids.is_empty() {
-        bail!("jj op log returned no operations");
-    }
-    let wrapped = format!("present({revset})");
-    let mut seen = HashSet::new();
-    let mut history = Vec::new();
-    for op_id in &op_ids {
-        let out = jj_cmd(
-            project_dir,
-            &["--at-operation", op_id, "log", "--ignore-working-copy"],
-            &["-r", &wrapped, "--no-graph", "-T", r#"self.commit_id() ++ "\n""#],
-            None,
-        )?;
-        let text = String::from_utf8(out.stdout).map_err(|_| anyhow::anyhow!("jj log output was not utf-8"))?;
-        let cids = parse::parse_hex_ids(&text, "jj commit")?;
-        if cids.is_empty() {
-            break;
-        }
-        for cid in cids {
-            if seen.insert(cid.clone()) {
-                history.push(cid);
-            }
-        }
-    }
-    Ok(history)
-}
-
 /// The one choke point every teardown/record `git` subprocess goes through.
 /// Keeps user/system config intact (such as `core.excludesFile` and
 /// `safe.directory`) while disabling pager, color, quoting, and signature text.
@@ -195,20 +162,15 @@ pub(crate) fn run_git_clean_utf8(dir: &Path, args: &[&str]) -> Result<String> {
     String::from_utf8(out.stdout).map_err(|_| anyhow::anyhow!("git output was not utf-8"))
 }
 
-/// Run `git` cleanly with `stdin` bytes and decode UTF-8 stdout.
-pub(crate) fn run_git_clean_stdin_utf8(dir: &Path, args: &[&str], stdin: &[u8]) -> Result<String> {
-    let out = run_git_cmd(dir, args, Some(stdin)).map_err(|err| anyhow::anyhow!("{}", one_line_run_error(&err)))?;
-    String::from_utf8(out.stdout).map_err(|_| anyhow::anyhow!("git output was not utf-8"))
+/// Run `git` cleanly with `stdin` bytes, returning raw output.
+pub(crate) fn run_git_clean_stdin_raw(dir: &Path, args: &[&str], stdin: &[u8]) -> Result<RunOutput> {
+    run_git_cmd(dir, args, Some(stdin)).map_err(|err| anyhow::anyhow!("{}", one_line_run_error(&err)))
 }
 
-/// Check `git merge-base --is-ancestor`, distinguishing exit 1 ("not an ancestor")
-/// from real errors (e.g. exit 128 on corrupt objects).
-pub(crate) fn run_git_clean_is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
-    match run_git_cmd(dir, &["merge-base", "--is-ancestor", ancestor, descendant], None) {
-        Ok(_) => Ok(true),
-        Err(RunError::NonZeroExit { status, .. }) if status.code() == Some(1) => Ok(false),
-        Err(err) => bail!("{}", one_line_run_error(&err)),
-    }
+/// Run `git` cleanly with `stdin` bytes and decode UTF-8 stdout.
+pub(crate) fn run_git_clean_stdin_utf8(dir: &Path, args: &[&str], stdin: &[u8]) -> Result<String> {
+    let out = run_git_clean_stdin_raw(dir, args, stdin)?;
+    String::from_utf8(out.stdout).map_err(|_| anyhow::anyhow!("git output was not utf-8"))
 }
 
 /// Run mutating `git` (e.g. `commit`/`branch`) keeping user config while

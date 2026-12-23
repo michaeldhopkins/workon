@@ -3,7 +3,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use vcs_runner::{run_git, run_git_utf8, run_jj, run_jj_utf8, RunError};
 
-use super::{detect_git_remote, jj_stack, path_str, record, trunk, StrandedCommit, Vcs, WorkspaceFacts};
+use super::{detect_git_remote, jj_stack, path_str, record, trunk, Vcs, WorkspaceFacts};
 
 pub struct JjBackend;
 
@@ -229,10 +229,20 @@ impl Vcs for JjBackend {
         record::jj_working_copy_commit_id(ws_dir)
     }
 
-    fn inspect_workspace(&self, ws_id: &str, base: &str, project_dir: &Path, ws_dir: &Path) -> Result<WorkspaceFacts> {
+    fn inspect_workspace(
+        &self,
+        ws_id: &str,
+        base: Option<&str>,
+        project_dir: &Path,
+        ws_dir: &Path,
+    ) -> Result<WorkspaceFacts> {
         let ws_head_id = record::jj_working_copy_commit_id(ws_dir)?;
         let mut unbranched_commits = jj_stack::unbookmarked_commits(ws_id, base, project_dir, &ws_head_id)?;
-        let status_paths = jj_stack::working_copy_changed_paths(ws_id, project_dir)?;
+        let status_paths = if unbranched_commits.iter().any(|c| c.is_jj_working_copy) {
+            jj_stack::working_copy_changed_paths(ws_id, project_dir)?
+        } else {
+            Vec::new()
+        };
         for commit in &mut unbranched_commits {
             if commit.can_leave_out_if_generated_only {
                 commit.wc_changed_paths = status_paths.clone();
@@ -244,7 +254,7 @@ impl Vcs for JjBackend {
     fn save_work(
         &self,
         ws_id: &str,
-        base: &str,
+        base: Option<&str>,
         project_dir: &Path,
         ws_dir: &Path,
         include_working_copy: bool,
@@ -252,13 +262,15 @@ impl Vcs for JjBackend {
         let ws_head = format!("{}@", crate::divergence::quote_symbol(ws_id));
         let target = if include_working_copy {
             ws_head.clone()
-        } else {
-            let rev = format!("heads(({base}..{ws_head}) ~ {ws_head})");
+        } else if let Some(b) = jj_stack::usable_base(project_dir, base)? {
+            let rev = format!("heads(({b}..{ws_head}) ~ {ws_head})");
             let heads = jj_stack::revset_commit_ids(project_dir, &rev)?;
             match heads.as_slice() {
                 [single] => single.clone(),
                 _ => ws_head,
             }
+        } else {
+            ws_head
         };
 
         let bookmark = format!("workon/{ws_id}");
@@ -268,35 +280,6 @@ impl Vcs for JjBackend {
             record::run_jj_wc(ws_dir, &["new"])?;
         }
         Ok(format!("Bookmarked as {}", record::sanitize_single_line(&bookmark)))
-    }
-
-    fn stranded_work(
-        &self,
-        ws_id: &str,
-        _base: &str,
-        project_dir: &Path,
-        _ws_dir: &Path,
-    ) -> Result<Vec<StrandedCommit>> {
-        let orphans = jj_stack::repo_orphans(project_dir)?;
-        if orphans.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mine = jj_stack::abandoned_by_workspace(ws_id, project_dir, &orphans)?;
-        if mine.is_empty() {
-            return Ok(Vec::new());
-        }
-        jj_stack::stranded_records(project_dir, &mine)
-    }
-
-    fn save_stranded(&self, project_dir: &Path, ws_id: &str, commit_id: &str) -> Result<String> {
-        let name = format!("workon/{ws_id}-{commit_id}");
-        let quoted_name = crate::divergence::quote_symbol(&name);
-        record::run_jj_clean(project_dir, &["bookmark", "set"], &["-r", commit_id, "--", &quoted_name])?;
-        Ok(format!(
-            "Saved stranded commit {} as {}",
-            record::sanitize_single_line(commit_id),
-            record::sanitize_single_line(&name)
-        ))
     }
 
     fn forget_workspace(&self, _ws_id: &str, project_dir: &Path, ws_dir: &Path) -> Result<()> {
@@ -813,7 +796,7 @@ mod tests {
         std::fs::write(ws.join("app.rb"), "agent change").unwrap();
         run_jj(&ws, &["commit", "-m", "implement feature"]).unwrap();
 
-        let facts = JjBackend.inspect_workspace("wsa", &base, &repo, &ws).unwrap();
+        let facts = JjBackend.inspect_workspace("wsa", Some(&base), &repo, &ws).unwrap();
         let eval = crate::save_prompt::evaluate_workspace(&facts, |_| false);
         assert!(
             eval.unsaved_commits.iter().any(|c| c.summary == "implement feature"),
@@ -834,7 +817,7 @@ mod tests {
         std::fs::write(ws.join("app.rb"), "agent change").unwrap();
         run_jj(&ws, &["commit", "-m", "implement feature"]).unwrap();
 
-        JjBackend.save_work("wsb", &base, &repo, &ws, false).unwrap();
+        JjBackend.save_work("wsb", Some(&base), &repo, &ws, false).unwrap();
 
         let out = run_jj_utf8(
             &repo,
@@ -867,60 +850,37 @@ mod tests {
         run_jj(&ws, &["commit", "-m", "finish the PR"]).unwrap();
         run_jj(&ws, &["bookmark", "set", "my-feature", "-r", "@-"]).unwrap();
 
-        let facts = JjBackend.inspect_workspace("wse", &base, &repo, &ws).unwrap();
+        let facts = JjBackend.inspect_workspace("wse", Some(&base), &repo, &ws).unwrap();
         let eval = crate::save_prompt::evaluate_workspace(&facts, |_| false);
         assert!(eval.is_clean(), "bookmarked work is already saved and must not prompt: {eval:?}");
     }
 
-    /// The bug op-log attribution fixes: two workspaces sharing the repo each
-    /// strand an orphan. A repo-wide scan would let either teardown claim both;
-    /// per-workspace attribution must return only that workspace's own.
     #[test]
-    fn stranded_work_attributes_per_workspace() {
+    fn inspect_workspace_without_or_with_bogus_base_checks_current_commit() {
         if !vcs_runner::jj_available() {
             return;
         }
         let tmp = tempfile::tempdir().unwrap();
-        let (repo, ws1) = setup_ws(tmp.path(), "wsone");
-        let ws2 = tmp.path().join("ws-two");
-        run_jj(&repo, &["workspace", "add", &path_str(&ws2), "--name", "wstwo", "-r", "master"]).unwrap();
+        let (repo, ws) = setup_ws(tmp.path(), "wsnobase");
 
-        std::fs::write(ws1.join("app.rb"), "ws1 edit").unwrap();
-        run_jj(&ws1, &["new", "master", "-m", "ws1 fresh"]).unwrap();
-        std::fs::write(ws2.join("app.rb"), "ws2 edit").unwrap();
-        run_jj(&ws2, &["new", "master", "-m", "ws2 fresh"]).unwrap();
+        // Clean current commit with no base -> clean.
+        let clean = JjBackend.inspect_workspace("wsnobase", None, &repo, &ws).unwrap();
+        assert!(crate::save_prompt::evaluate_workspace(&clean, |_| false).is_clean());
 
-        let base = jj_base(&repo);
-        let s1 = JjBackend.stranded_work("wsone", &base, &repo, &ws1).unwrap();
-        let s2 = JjBackend.stranded_work("wstwo", &base, &repo, &ws2).unwrap();
-        assert_eq!(s1.len(), 1, "wsone should see only its own orphan, got {s1:?}");
-        assert_eq!(s2.len(), 1, "wstwo should see only its own orphan, got {s2:?}");
-        assert_ne!(s1[0].id, s2[0].id, "the two workspaces must not be attributed the same commit");
-    }
-
-    #[test]
-    fn stranded_work_empty_for_clean_and_excludes_saved() {
-        if !vcs_runner::jj_available() {
-            return;
+        // Bogus/nonexistent base falls back to checking the workspace's own commit.
+        std::fs::write(ws.join("app.rb"), "edited").unwrap();
+        JjBackend.record_working_copy(&ws).unwrap();
+        for base in [None, Some("not-a-hex-revset)("), Some("deadbeefdeadbeef")] {
+            let dirty = JjBackend.inspect_workspace("wsnobase", base, &repo, &ws).unwrap();
+            let eval = crate::save_prompt::evaluate_workspace(&dirty, |_| false);
+            assert!(!eval.is_clean(), "base={base:?}: {eval:?}");
+            assert!(eval.changed_paths.contains(&"app.rb".to_string()));
         }
-        let tmp = tempfile::tempdir().unwrap();
-        let (repo, ws) = setup_ws(tmp.path(), "wsx");
-        let base = jj_base(&repo);
-        assert!(
-            JjBackend.stranded_work("wsx", &base, &repo, &ws).unwrap().is_empty(),
-            "clean workspace strands nothing"
-        );
 
-        std::fs::write(ws.join("app.rb"), "edit").unwrap();
-        run_jj(&ws, &["new", "master", "-m", "fresh"]).unwrap();
-        let s = JjBackend.stranded_work("wsx", &base, &repo, &ws).unwrap();
-        assert_eq!(s.len(), 1, "the jj-new orphan should be attributed, got {s:?}");
-
-        JjBackend.save_stranded(&repo, "wsx", &s[0].id).unwrap();
-        assert!(
-            JjBackend.stranded_work("wsx", &base, &repo, &ws).unwrap().is_empty(),
-            "a saved (bookmarked) stranded commit is no longer stranded"
-        );
+        // Bookmarked working copy is clean even without base.
+        run_jj(&ws, &["bookmark", "set", "kept", "-r", "@"]).unwrap();
+        let bookmarked = JjBackend.inspect_workspace("wsnobase", None, &repo, &ws).unwrap();
+        assert!(crate::save_prompt::evaluate_workspace(&bookmarked, |_| false).is_clean());
     }
 
     /// The base-pinning fix: a long session can outlive a fetch that advances
@@ -950,7 +910,7 @@ mod tests {
         std::fs::write(ws.join("app.rb"), "agent change").unwrap();
         run_jj(&ws, &["commit", "-m", "agent work"]).unwrap();
 
-        let pinned = JjBackend.inspect_workspace("wspin", &base, &repo, &ws).unwrap();
+        let pinned = JjBackend.inspect_workspace("wspin", Some(&base), &repo, &ws).unwrap();
         assert_eq!(pinned.unbranched_commits.iter().filter(|c| !c.can_leave_out_if_generated_only).count(), 1);
         assert!(pinned.unbranched_commits.iter().any(|c| c.summary == "agent work"), "{pinned:?}");
 

@@ -2511,8 +2511,9 @@ fn destroy_keeps_sparse_jj_workspace() {
     assert_removed_soon(&ws_dir);
 }
 
-/// Finding 4 reproduction: `[ui]\ncolor = "always"` in jj config breaks `changed_files`
-/// and `stranded_work` if `--color=never` is missing.
+/// `[ui]\ncolor = "always"` in jj config must not break `inspect_workspace`,
+/// `record_working_copy`, or `save_work`, and an earlier unbookmarked commit
+/// remains in `jj log -r 'all()'` without creating extra guessing bookmarks.
 #[test]
 fn destroy_saves_jj_work_and_stranded_commit_under_ui_color_always() {
     let Some(repo) = JjRepo::new() else { return };
@@ -2532,10 +2533,8 @@ fn destroy_saves_jj_work_and_stranded_commit_under_ui_color_always() {
         .get_output()
         .clone();
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("destroy --json");
-    let saved = report["saved"].as_array().expect("saved array");
     let bookmark = format!("workon/{ws_id}");
-    assert!(saved.iter().any(|v| v.as_str() == Some(&bookmark)), "{report}");
-    assert!(saved.iter().any(|v| v.as_str().is_some_and(|s| s.starts_with(&format!("{bookmark}-")))), "{report}");
+    assert_eq!(report["saved"], serde_json::json!([bookmark]), "{report}");
     assert_removed_soon(&ws_dir);
 
     assert_eq!(
@@ -2546,12 +2545,19 @@ fn destroy_saves_jj_work_and_stranded_commit_under_ui_color_always() {
         ),
         "saved under color\n"
     );
-    let stranded_bm = saved.iter().filter_map(|v| v.as_str()).find(|s| s.starts_with(&format!("{bookmark}-"))).unwrap();
     assert_eq!(
         jj_in(
             &repo.world,
             &repo.proj,
-            &["--ignore-working-copy", "--no-pager", "file", "show", "orphan.txt", "-r", stranded_bm]
+            &[
+                "--ignore-working-copy",
+                "--no-pager",
+                "file",
+                "show",
+                "orphan.txt",
+                "-r",
+                "description(substring:\"stranded commit\")",
+            ]
         ),
         "stranded under color\n"
     );
@@ -3798,4 +3804,482 @@ fn destroy_handles_git_file_replaced_by_dir_and_du_conflict() {
     assert!(world.git(&ws2, &["status", "--porcelain=v1"]).contains("DU README.md"));
     let br2 = format!("workon/{}", c2["ws_id"].as_str().unwrap());
     assert_eq!(destroy_json(&world, &proj, &ws2, "du conflict")["saved"], serde_json::json!([br2]));
+}
+
+fn setup_backend_repo(backend: TableBackend) -> Option<(World, PathBuf, String, PathBuf)> {
+    setup_table_repo(backend, TableCase::UntrackedFile)
+}
+
+fn show_file_in_rev(world: &World, proj: &Path, backend: TableBackend, rev: &str, rel: &str) -> String {
+    if backend == TableBackend::Git {
+        world.git(proj, &["show", &format!("{rev}:{rel}")])
+    } else {
+        jj_in(world, proj, &["--ignore-working-copy", "--no-pager", "file", "show", rel, "-r", rev])
+    }
+}
+
+/// Finding 1 across git, jj colocated, and jj not colocated: a missing
+/// `.workon.json` must never skip unsaved-work detection.
+#[test]
+fn destroy_finding_1_missing_workon_json_still_checks_and_saves() {
+    for backend in [TableBackend::Git, TableBackend::JjColocated, TableBackend::JjNotColocated] {
+        // 1. Clean workspace without .workon.json still destroys cleanly.
+        let Some((world, proj, _ws_id, ws_dir)) = setup_backend_repo(backend) else { continue };
+        let meta = ws_dir.join(".workon.json");
+        if meta.exists() {
+            std::fs::remove_file(&meta).unwrap();
+        }
+        let clean = destroy_json(&world, &proj, &ws_dir, &format!("f1-clean-{backend:?}"));
+        assert_eq!(clean["saved"], serde_json::json!([]), "{backend:?}: {clean}");
+
+        // 2. Edited tracked file after removing .workon.json must be saved.
+        let Some((world, proj, ws_id, ws_dir)) = setup_backend_repo(backend) else { continue };
+        if ws_dir.join(".workon.json").exists() {
+            std::fs::remove_file(ws_dir.join(".workon.json")).unwrap();
+        }
+        std::fs::write(ws_dir.join("README.md"), "edited without meta\n").unwrap();
+        let edited = destroy_json(&world, &proj, &ws_dir, &format!("f1-edit-{backend:?}"));
+        let expected = format!("workon/{ws_id}");
+        assert_eq!(edited["saved"], serde_json::json!([expected]), "{backend:?}: {edited}");
+        assert_eq!(show_file_in_rev(&world, &proj, backend, &expected, "README.md"), "edited without meta\n");
+    }
+
+    // 3. Git: `git clean -fdx` removes `.workon.json`, leaving committed work.
+    {
+        let Some((world, proj, ws_id, ws_dir)) = setup_backend_repo(TableBackend::Git) else { return };
+        std::fs::write(ws_dir.join("work.txt"), "committed before clean\n").unwrap();
+        world.git(&ws_dir, &["add", "work.txt"]);
+        world.git(&ws_dir, &["commit", "-q", "-m", "important commit"]);
+        world.git(&ws_dir, &["clean", "-fdx", "-q"]);
+        assert!(!ws_dir.join(".workon.json").exists());
+        let report = destroy_json(&world, &proj, &ws_dir, "f1-git-clean-fdx");
+        let branch = format!("workon/{ws_id}");
+        assert_eq!(report["saved"], serde_json::json!([branch]), "{report}");
+        assert_eq!(world.git(&proj, &["show", &format!("{branch}:work.txt")]), "committed before clean\n");
+    }
+
+    // 4. JJ non-colocated: routine `jj new main` removes tracked `.workon.json`.
+    if let Some(bin) = jj_bin() {
+        let (world, proj) = non_colocated_jj_world(&bin);
+        let info = create_json(&world, &proj, "f1-jjnc-newmain");
+        let (ws_id, ws_dir) = (info["ws_id"].as_str().unwrap(), PathBuf::from(info["path"].as_str().unwrap()));
+        jj_in(&world, &ws_dir, &["new", "main"]);
+        assert!(!ws_dir.join(".workon.json").exists());
+        std::fs::write(ws_dir.join("after_new.txt"), "must keep\n").unwrap();
+        let report = destroy_json(&world, &proj, &ws_dir, "f1-jjnc-newmain");
+        let bookmark = format!("workon/{ws_id}");
+        assert_eq!(report["saved"], serde_json::json!([bookmark]), "{report}");
+        assert_eq!(
+            jj_in(
+                &world,
+                &proj,
+                &["--ignore-working-copy", "--no-pager", "file", "show", "after_new.txt", "-r", &bookmark]
+            ),
+            "must keep\n"
+        );
+    }
+}
+
+fn setup_no_main_repo(backend: TableBackend) -> Option<(World, PathBuf, String, PathBuf)> {
+    match backend {
+        TableBackend::Git => {
+            let (world, proj, ws_id, ws_dir) = setup_backend_repo(TableBackend::Git)?;
+            // Migrate the repo off `main` after workspace creation so `detect_trunk` cannot find `main`.
+            world.git(&proj, &["branch", "-m", "main", "trunk"]);
+            let head_sha = world.git(&proj, &["rev-parse", "trunk"]);
+            world.git(&proj, &["update-ref", "refs/remotes/origin/trunk", head_sha.trim()]);
+            world.git(&proj, &["update-ref", "-d", "refs/remotes/origin/main"]);
+            Some((world, proj, ws_id, ws_dir))
+        }
+        TableBackend::JjColocated => {
+            let bin = jj_bin()?;
+            let world = World::new();
+            world.stubs.set("jj", &format!("exec '{}' \"$@\"", bin.display()));
+            let proj = world.path().join("proj");
+            std::fs::create_dir_all(&proj).unwrap();
+            world.git(&proj, &["init", "-q", "-b", "trunk"]);
+            std::fs::write(proj.join("README.md"), "base\n").unwrap();
+            world.git(&proj, &["add", "README.md"]);
+            world.git(&proj, &["commit", "-q", "-m", "init"]);
+            jj_in(&world, &proj, &["git", "init", "--colocate"]);
+            jj_in(&world, &proj, &["bookmark", "delete", "trunk"]);
+            let out = world
+                .workon(&proj)
+                .args(["create", "--name", "nomain", "--base", "default@-", "--json"])
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone();
+            let info: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            Some((world, proj, info["ws_id"].as_str().unwrap().into(), PathBuf::from(info["path"].as_str().unwrap())))
+        }
+        TableBackend::JjNotColocated => {
+            let bin = jj_bin()?;
+            let world = World::new();
+            world.stubs.set("jj", &format!("exec '{}' \"$@\"", bin.display()));
+            let proj = world.path().join("proj");
+            std::fs::create_dir_all(&proj).unwrap();
+            jj_in(&world, &proj, &["git", "init"]);
+            std::fs::write(proj.join("README.md"), "base\n").unwrap();
+            jj_in(&world, &proj, &["commit", "-m", "init"]);
+            let out = world
+                .workon(&proj)
+                .args(["create", "--name", "nomain", "--base", "default@-", "--json"])
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone();
+            let info: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            Some((world, proj, info["ws_id"].as_str().unwrap().into(), PathBuf::from(info["path"].as_str().unwrap())))
+        }
+    }
+}
+
+/// Finding 2 across git, jj colocated, and jj not colocated: an unreadable
+/// `.workon.json` (chmod 000), a folder `.workon.json`, or a symlink
+/// `.workon.json` only means `base` is not known — VCS checks still run,
+/// ignored entries stay ignored, and unignored work is saved (or refused if
+/// unreadable by the VCS itself).
+#[test]
+fn destroy_finding_2_unreadable_folder_or_symlink_meta_still_checks_vcs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for backend in [TableBackend::Git, TableBackend::JjColocated, TableBackend::JjNotColocated] {
+        for kind in ["chmod000", "folder", "symlink"] {
+            let Some((world, proj, ws_id, ws_dir)) = setup_no_main_repo(backend) else { continue };
+            std::fs::write(ws_dir.join("work.txt"), "keep me\n").unwrap();
+            let meta = ws_dir.join(".workon.json");
+            match kind {
+                "chmod000" => {
+                    std::fs::set_permissions(&meta, std::fs::Permissions::from_mode(0o000)).unwrap();
+                }
+                "folder" => {
+                    if meta.exists() {
+                        std::fs::remove_file(&meta).unwrap();
+                    }
+                    std::fs::create_dir(&meta).unwrap();
+                    std::fs::write(meta.join("secret.txt"), "hidden\n").unwrap();
+                }
+                "symlink" => {
+                    if meta.exists() {
+                        std::fs::remove_file(&meta).unwrap();
+                    }
+                    std::os::unix::fs::symlink("/etc/hosts", &meta).unwrap();
+                }
+                _ => unreachable!(),
+            }
+
+            let ctx = format!("f2-{backend:?}-{kind}");
+            let report = destroy_json(&world, &proj, &ws_dir, &ctx);
+            let saved_name = format!("workon/{ws_id}");
+            assert_eq!(report["saved"], serde_json::json!([saved_name]), "{ctx}: {report}");
+            assert_eq!(show_file_in_rev(&world, &proj, backend, &saved_name, "work.txt"), "keep me\n", "{ctx}");
+        }
+    }
+}
+
+/// Finding 4 across git, jj colocated, and jj not colocated: `workon destroy .`
+/// from inside the workspace resolves `.` to its real absolute path, saves
+/// unsaved work if any, and removes the workspace directory.
+#[test]
+fn destroy_finding_4_dot_from_inside_workspace() {
+    for backend in [TableBackend::Git, TableBackend::JjColocated, TableBackend::JjNotColocated] {
+        // 1. Clean workspace destroyed via `.`
+        let Some((world, _proj, _ws_id, ws_dir)) = setup_backend_repo(backend) else { continue };
+        let out = world.workon(&ws_dir).args(["destroy", ".", "--json"]).output().unwrap();
+        assert!(
+            out.status.success(),
+            "clean destroy . ({backend:?}): stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("destroy --json");
+        assert_eq!(report["saved"], serde_json::json!([]), "{backend:?}: {report}");
+        assert_removed_soon(&ws_dir);
+
+        // 2. Dirty workspace destroyed via `.`
+        let Some((world, proj, ws_id, ws_dir)) = setup_backend_repo(backend) else { continue };
+        std::fs::write(ws_dir.join("work.txt"), "from dot\n").unwrap();
+        let out = world.workon(&ws_dir).args(["destroy", ".", "--json"]).output().unwrap();
+        assert!(
+            out.status.success(),
+            "dirty destroy . ({backend:?}): stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("destroy --json");
+        let saved_name = format!("workon/{ws_id}");
+        assert_eq!(report["saved"], serde_json::json!([saved_name]), "{backend:?}: {report}");
+        assert_removed_soon(&ws_dir);
+        assert_eq!(show_file_in_rev(&world, &proj, backend, &saved_name, "work.txt"), "from dot\n");
+    }
+}
+
+/// Proof that forgetting a jj workspace never drops committed work in jj,
+/// orphaned or not: commit, `jj new main`, destroy, then find the commit in
+/// `jj log -r 'all()'`.
+#[test]
+fn destroy_jj_forgetting_keeps_all_commits_in_repo_log() {
+    for backend in [TableBackend::JjColocated, TableBackend::JjNotColocated] {
+        let Some((world, proj, _ws_id, ws_dir)) = setup_backend_repo(backend) else { continue };
+        std::fs::write(ws_dir.join("secret.txt"), "must not lose\n").unwrap();
+        jj_in(&world, &ws_dir, &["commit", "-m", "c1 secret"]);
+        jj_in(&world, &ws_dir, &["describe", "-m", "c2 orphan"]);
+        std::fs::write(ws_dir.join("secret2.txt"), "also kept\n").unwrap();
+        jj_in(&world, &ws_dir, &["new", "main"]);
+
+        let report = destroy_json(&world, &proj, &ws_dir, &format!("jj-proof-{backend:?}"));
+        assert_eq!(report["saved"], serde_json::json!([]), "{backend:?}: {report}");
+
+        let all_log = jj_in(
+            &world,
+            &proj,
+            &[
+                "--ignore-working-copy",
+                "--no-pager",
+                "log",
+                "--no-graph",
+                "-r",
+                "all()",
+                "-T",
+                "description.first_line() ++ \"\\n\"",
+            ],
+        );
+        assert!(all_log.lines().any(|l| l == "c1 secret"), "{backend:?}: {all_log}");
+        assert!(all_log.lines().any(|l| l == "c2 orphan"), "{backend:?}: {all_log}");
+        assert_eq!(
+            jj_in(
+                &world,
+                &proj,
+                &[
+                    "--ignore-working-copy",
+                    "--no-pager",
+                    "file",
+                    "show",
+                    "secret.txt",
+                    "-r",
+                    "description(substring:\"c1 secret\")"
+                ]
+            ),
+            "must not lose\n"
+        );
+        assert_eq!(
+            jj_in(
+                &world,
+                &proj,
+                &[
+                    "--ignore-working-copy",
+                    "--no-pager",
+                    "file",
+                    "show",
+                    "secret2.txt",
+                    "-r",
+                    "description(substring:\"c2 orphan\")"
+                ]
+            ),
+            "also kept\n"
+        );
+    }
+}
+
+#[derive(Clone, Debug)]
+enum HistoryAction {
+    Edit { slot: u8, ignored: bool },
+    Delete { slot: u8 },
+    Commit { empty: bool },
+    New,
+    Reset { hard: bool },
+    Tag { slot: u8 },
+    Branch { slot: u8, delete: bool },
+    DropMeta,
+}
+
+fn history_action_strategy() -> impl proptest::strategy::Strategy<Value = HistoryAction> {
+    use proptest::prelude::*;
+    prop_oneof![
+        (0u8..3, any::<bool>()).prop_map(|(slot, ignored)| HistoryAction::Edit { slot, ignored }),
+        (0u8..3).prop_map(|slot| HistoryAction::Delete { slot }),
+        any::<bool>().prop_map(|empty| HistoryAction::Commit { empty }),
+        Just(HistoryAction::New),
+        any::<bool>().prop_map(|hard| HistoryAction::Reset { hard }),
+        (0u8..2).prop_map(|slot| HistoryAction::Tag { slot }),
+        (0u8..2, any::<bool>()).prop_map(|(slot, delete)| HistoryAction::Branch { slot, delete }),
+        Just(HistoryAction::DropMeta),
+    ]
+}
+
+fn git_repo_contains_token(world: &World, proj: &Path, token: &str) -> bool {
+    let commits = world.git(proj, &["rev-list", "--branches", "--tags", "--remotes"]);
+    for cid in commits.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let out = Command::new("/usr/bin/git")
+            .args(["grep", "-F", "-q", token, cid])
+            .current_dir(proj)
+            .env("HOME", world.home())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+        if out.success() {
+            return true;
+        }
+    }
+    false
+}
+
+fn jj_repo_contains_token(world: &World, proj: &Path, token: &str) -> bool {
+    let diffs =
+        jj_in(world, proj, &["--ignore-working-copy", "--no-pager", "log", "--no-graph", "-r", "all()", "-p", "--git"]);
+    diffs.contains(token)
+}
+
+fn collect_git_reflog_tokens(world: &World, ws_dir: &Path, expected: &mut Vec<String>) {
+    let shas = world.git(ws_dir, &["reflog", "show", "--format=%H", "HEAD"]);
+    for sha in shas.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let tree = world.git(ws_dir, &["ls-tree", "-r", "--name-only", sha]);
+        for name in tree.lines().map(str::trim).filter(|n| n.starts_with("work_")) {
+            let content = world.git(ws_dir, &["show", &format!("{sha}:{name}")]);
+            if !content.trim().is_empty() {
+                expected.push(content.trim().to_string());
+            }
+        }
+    }
+}
+
+fn collect_jj_commit_tokens(world: &World, proj: &Path, expected: &mut Vec<String>) {
+    let cids = jj_in(
+        world,
+        proj,
+        &["--ignore-working-copy", "--no-pager", "log", "--no-graph", "-r", "all()", "-T", "commit_id ++ \"\\n\""],
+    );
+    for cid in cids.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let files = jj_in(world, proj, &["--ignore-working-copy", "--no-pager", "file", "list", "-r", cid]);
+        for name in files.lines().map(str::trim).filter(|n| n.starts_with("work_")) {
+            let content = jj_in(world, proj, &["--ignore-working-copy", "--no-pager", "file", "show", name, "-r", cid]);
+            if !content.trim().is_empty() {
+                expected.push(content.trim().to_string());
+            }
+        }
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig {
+        cases: 30,
+        failure_persistence: None,
+        ..proptest::prelude::ProptestConfig::default()
+    })]
+    #[test]
+    fn destroy_preserves_all_unignored_worktree_and_reflog_contents_over_random_histories(
+        backend_idx in 0usize..3,
+        actions in proptest::collection::vec(history_action_strategy(), 1..8),
+    ) {
+        let backend = match backend_idx {
+            0 => TableBackend::Git,
+            1 => TableBackend::JjColocated,
+            _ => TableBackend::JjNotColocated,
+        };
+        let Some((world, proj, _ws_id, ws_dir)) = setup_backend_repo(backend) else {
+            return Ok(());
+        };
+        for (step, action) in actions.iter().enumerate() {
+            match (backend, action) {
+                (_, HistoryAction::Edit { slot, ignored }) => {
+                    let name = if *ignored { format!("scratch_{slot}.ignored") } else { format!("work_{slot}.txt") };
+                    std::fs::write(ws_dir.join(name), format!("token-{step}-{slot}\n")).unwrap();
+                }
+                (_, HistoryAction::Delete { slot }) => {
+                    let p = ws_dir.join(format!("work_{slot}.txt"));
+                    if p.exists() {
+                        std::fs::remove_file(p).unwrap();
+                    }
+                }
+                (TableBackend::Git, HistoryAction::Commit { empty }) => {
+                    if *empty {
+                        let _ = Command::new("/usr/bin/git").args(["commit", "-q", "--allow-empty", "-m", &format!("step {step}")]).current_dir(&ws_dir).env("HOME", world.home()).env("GIT_CONFIG_NOSYSTEM", "1").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+                    } else {
+                        let _ = Command::new("/usr/bin/git").args(["add", "-A"]).current_dir(&ws_dir).env("HOME", world.home()).env("GIT_CONFIG_NOSYSTEM", "1").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+                        let _ = Command::new("/usr/bin/git").args(["commit", "-q", "-m", &format!("step {step}")]).current_dir(&ws_dir).env("HOME", world.home()).env("GIT_CONFIG_NOSYSTEM", "1").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+                    }
+                }
+                (_, HistoryAction::Commit { empty }) => {
+                    if *empty {
+                        jj_in(&world, &ws_dir, &["describe", "-m", &format!("step {step}")]);
+                        jj_in(&world, &ws_dir, &["new"]);
+                    } else {
+                        jj_in(&world, &ws_dir, &["commit", "-m", &format!("step {step}")]);
+                    }
+                }
+                (TableBackend::Git, HistoryAction::New) => {
+                    let _ = Command::new("/usr/bin/git").args(["checkout", "-q", "--detach", "origin/main"]).current_dir(&ws_dir).env("HOME", world.home()).env("GIT_CONFIG_NOSYSTEM", "1").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+                }
+                (_, HistoryAction::New) => {
+                    jj_in(&world, &ws_dir, &["new", "main"]);
+                }
+                (TableBackend::Git, HistoryAction::Reset { hard }) => {
+                    let flag = if *hard { "--hard" } else { "--soft" };
+                    let _ = Command::new("/usr/bin/git").args(["reset", "-q", flag, "HEAD~1"]).current_dir(&ws_dir).env("HOME", world.home()).env("GIT_CONFIG_NOSYSTEM", "1").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+                }
+                (_, HistoryAction::Reset { .. }) => {
+                    jj_in(&world, &ws_dir, &["new", "main"]);
+                }
+                (TableBackend::Git, HistoryAction::Tag { slot }) => {
+                    let _ = Command::new("/usr/bin/git").args(["tag", "-f", &format!("tag_{slot}")]).current_dir(&ws_dir).env("HOME", world.home()).env("GIT_CONFIG_NOSYSTEM", "1").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+                }
+                (_, HistoryAction::Tag { .. }) => {}
+                (TableBackend::Git, HistoryAction::Branch { slot, delete }) => {
+                    let name = format!("br_{slot}");
+                    if *delete {
+                        let _ = Command::new("/usr/bin/git").args(["branch", "-D", &name]).current_dir(&ws_dir).env("HOME", world.home()).env("GIT_CONFIG_NOSYSTEM", "1").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+                    } else {
+                        let _ = Command::new("/usr/bin/git").args(["checkout", "-q", "-B", &name]).current_dir(&ws_dir).env("HOME", world.home()).env("GIT_CONFIG_NOSYSTEM", "1").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+                    }
+                }
+                (_, HistoryAction::Branch { slot, delete }) => {
+                    let name = format!("br_{slot}");
+                    if *delete {
+                        let _ = Command::new(jj_bin().unwrap()).args(["bookmark", "delete", &name]).current_dir(&ws_dir).env("HOME", world.home()).env("XDG_CONFIG_HOME", world.home().join(".config")).env_remove("JJ_CONFIG").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+                    } else {
+                        jj_in(&world, &ws_dir, &["bookmark", "set", &name, "-r", "@"]);
+                    }
+                }
+                (_, HistoryAction::DropMeta) => {
+                    let meta = ws_dir.join(".workon.json");
+                    if meta.exists() {
+                        let _ = std::fs::remove_file(meta);
+                    }
+                }
+            }
+        }
+
+        let mut expected_tokens = Vec::new();
+        for slot in 0u8..3 {
+            let p = ws_dir.join(format!("work_{slot}.txt"));
+            if p.is_file() {
+                expected_tokens.push(std::fs::read_to_string(p).unwrap().trim().to_string());
+            }
+        }
+        if backend == TableBackend::Git {
+            collect_git_reflog_tokens(&world, &ws_dir, &mut expected_tokens);
+        } else {
+            collect_jj_commit_tokens(&world, &proj, &mut expected_tokens);
+        }
+        expected_tokens.sort();
+        expected_tokens.dedup();
+
+        let out = world.workon(&proj).args(["destroy", ws_dir.to_str().unwrap(), "--json"]).output().unwrap();
+        if !out.status.success() {
+            proptest::prop_assert!(ws_dir.is_dir(), "refused destroy must keep workspace");
+        } else {
+            assert_removed_soon(&ws_dir);
+            for token in &expected_tokens {
+                let found = if backend == TableBackend::Git {
+                    git_repo_contains_token(&world, &proj, token)
+                } else {
+                    jj_repo_contains_token(&world, &proj, token)
+                };
+                proptest::prop_assert!(found, "{backend:?}: lost token {token:?} across {actions:?}");
+            }
+        }
+    }
 }

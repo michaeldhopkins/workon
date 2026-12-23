@@ -485,18 +485,18 @@ fn w_prompt_edit_in_place_keeps_workspace_jj() {
     if jj_bin().is_none() {
         return;
     }
-    for (stranded, answer) in [(false, "y\r"), (false, "n\r"), (true, "y\r"), (true, "n\r")] {
+    for (with_parent, answer) in [(false, "y\r"), (false, "n\r"), (true, "y\r"), (true, "n\r")] {
         let Some((world, proj)) = jj_world() else { return };
-        let on_launch = if stranded {
-            "printf 'orphan\\n' > orphan.txt && jj new main -m stranded && printf 'draft 1\\n' > notes.txt"
+        let on_launch = if with_parent {
+            "printf 'prior\\n' > prior.txt && jj commit -m prior && printf 'draft 1\\n' > notes.txt"
         } else {
             "printf 'draft 1\\n' > notes.txt"
         };
         world.stubs.set("zellij", &zellij_that(on_launch, NO_SESSIONS));
 
         let mut tui = world.tui(&proj, &["-w"]);
-        if stranded {
-            tui.wait_for_text("stranded:");
+        if with_parent {
+            tui.wait_for_text("commit:");
         }
         tui.wait_for_text("changed:  notes.txt");
         tui.wait_for_text("? [Y/n]");
@@ -504,11 +504,11 @@ fn w_prompt_edit_in_place_keeps_workspace_jj() {
         std::fs::write(ws_dir.join("notes.txt"), "final version\n").unwrap();
         tui.press(answer);
 
-        assert_ne!(tui.wait_for_exit_code(), 0, "stranded={stranded} answer={answer:?}\n{}", tui.screen());
+        assert_ne!(tui.wait_for_exit_code(), 0, "with_parent={with_parent} answer={answer:?}\n{}", tui.screen());
         assert_eq!(
             std::fs::read_to_string(ws_dir.join("notes.txt")).unwrap(),
             "final version\n",
-            "stranded={stranded} answer={answer:?}: edited file lost"
+            "with_parent={with_parent} answer={answer:?}: edited file lost"
         );
     }
 }

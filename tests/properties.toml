@@ -93,6 +93,7 @@ owed = []
   "untracked_paths_captures_every_untracked_file",
   "untracked_paths_requires_question_line",
   "hex_id_parser_accepts_only_valid_ids",
+  "git_stranded_tips_returns_only_maximal_commits_and_rejects_truncation",
 ]
 "src/zellij_reply.rs" = ["a_listing_finds_exactly_the_sessions_named_first_on_a_line"]
 
@@ -125,7 +126,7 @@ owed = []
 "src/trust.rs" = "reads and writes the trust manifest and the configs it hashes"
 "src/vcs/git.rs" = "runs git"
 "src/vcs/jj.rs" = "runs jj and git"
-"src/vcs/jj_stack.rs" = "runs jj to read unsaved stack diffs, commit metadata, and per-workspace orphans"
+"src/vcs/jj_stack.rs" = "runs jj to read unsaved stack diffs and commit metadata"
 "src/vcs/record.rs" = "runs jj status and git status/commit/branch; sanitize_single_line, flatten_stderr and refused_snapshot_reason have properties sanitize_single_line_strips_newlines_controls_and_escapes, flattened_error_is_always_a_single_clean_line and refused_snapshot_reason_detects_refusals_past_earlier_warnings"
 "src/vcs/trunk.rs" = "runs jj; its one pure function, unresolved_trunk, has the property the_unresolved_trunk_error_matches_what_the_repo_holds"
 "src/vcs/mod.rs" = "detects the repository's VCS and edits .git/info/exclude"

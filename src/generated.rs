@@ -60,6 +60,20 @@ pub(crate) struct WorkspaceMeta {
     pub meta_sha256: Option<String>,
 }
 
+impl WorkspaceMeta {
+    /// External resources this workspace created (mapping legacy `created_db`
+    /// to a Postgres database when `resources` is empty).
+    pub(crate) fn resources_or_legacy(self) -> Vec<Resource> {
+        if !self.resources.is_empty() {
+            self.resources
+        } else if let Some(name) = self.created_db {
+            vec![Resource::PostgresDb { name }]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
 /// Strict copy of [`WorkspaceMeta`] used only for integrity verification so
 /// any unknown JSON key added by a user fails the unmodified check.
 #[derive(Serialize, Deserialize)]
@@ -120,15 +134,14 @@ pub(crate) fn write_meta(ws_dir: &Path, meta: &WorkspaceMeta) -> Result<()> {
     Ok(())
 }
 
-/// Read `.workon.json` back. A missing file (older workspace, or none written)
-/// or a malformed one decodes to all-`None` — teardown then skips save
-/// detection rather than acting on bad provenance.
+/// Read `.workon.json` back. A missing file, directory, symlink, or malformed
+/// one decodes to all-`None` (`base` is unknown) — teardown still checks VCS.
 pub(crate) fn read_meta(ws_dir: &Path) -> WorkspaceMeta {
     let path = ws_dir.join(WORKON_JSON);
-    let Ok(content) = std::fs::read_to_string(&path) else {
+    let Some(bytes) = read_regular_file(&path) else {
         return WorkspaceMeta::default();
     };
-    serde_json::from_str(&content).unwrap_or_else(|e| {
+    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
         eprintln!("workon: ignoring malformed {}: {e}", path.display());
         WorkspaceMeta::default()
     })
@@ -163,54 +176,11 @@ pub(crate) fn is_unmodified(ws_dir: &Path, relpath: &str) -> bool {
     hashes.get(relpath).is_some_and(|expected| sha256_hex(&raw) == *expected)
 }
 
-/// Classification of `.workon.json` on disk when `Workspace::base` is `None`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum MetaPresence {
-    /// No `.workon.json` directory entry exists in `ws_dir`.
-    Absent,
-    /// `.workon.json` parses as `WorkspaceMeta` with no `base` commit recorded.
-    ValidWithoutBase,
-    /// `.workon.json` exists on disk as a non-regular file, unreadable file, or
-    /// malformed JSON (for example after manual edits).
-    Unreadable(String),
-}
-
-/// Inspect `.workon.json` in `ws_dir` without modifying or discarding user data.
-pub(crate) fn inspect_meta_entry(ws_dir: &Path) -> MetaPresence {
-    let path = ws_dir.join(WORKON_JSON);
-    let Ok(meta) = std::fs::symlink_metadata(&path) else {
-        return MetaPresence::Absent;
-    };
-    if !meta.file_type().is_file() {
-        return MetaPresence::Unreadable("is not a regular file".to_string());
-    }
-    let content = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(err) => return MetaPresence::Unreadable(err.to_string()),
-    };
-    match serde_json::from_str::<WorkspaceMeta>(&content) {
-        Ok(_) => MetaPresence::ValidWithoutBase,
-        Err(err) => MetaPresence::Unreadable(err.to_string()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
 
     use super::*;
-
-    #[test]
-    fn inspect_meta_entry_distinguishes_absent_valid_and_malformed() {
-        let tmp = tempfile::tempdir().unwrap();
-        assert_eq!(inspect_meta_entry(tmp.path()), MetaPresence::Absent);
-
-        write_meta(tmp.path(), &WorkspaceMeta::default()).unwrap();
-        assert_eq!(inspect_meta_entry(tmp.path()), MetaPresence::ValidWithoutBase);
-
-        std::fs::write(tmp.path().join(WORKON_JSON), "{not json").unwrap();
-        assert!(matches!(inspect_meta_entry(tmp.path()), MetaPresence::Unreadable(_)));
-    }
 
     #[test]
     fn unmodified_checks_generated_files_by_content() {

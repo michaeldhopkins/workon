@@ -49,9 +49,8 @@ struct Workspace {
     project_name: String,
     ws_dir: PathBuf,
     /// The commit `create_workspace` pinned as the branch point. Teardown diffs
-    /// against this, never a re-resolved trunk (which may have moved). `None`
-    /// only for a workspace reloaded from a `.workon.json` that predates the
-    /// field or a partial `create` — teardown then skips unsaved-work detection.
+    /// against this in jj when available; `None` only means the base is not
+    /// known (the VCS is still checked).
     base: Option<String>,
     /// Layout the workspace was created with; `attach` falls back to it when no
     /// `-c` is passed.
@@ -326,10 +325,10 @@ fn session_layout(cfg: &Config, ws_dir: &Path, resume: Option<&str>) -> Result<(
     }
 }
 
-/// Final phase: rescue unsaved work (per `save`), then forget the workspace,
-/// drop its test DB, and remove the directory. `session_id` is `Some` only for
-/// the ephemeral flow, and only when workon knows the agent's session id — it
-/// drives the resume hint.
+/// Final phase: record, inspect, run the hook, save unsaved work, then forget
+/// the workspace, drop its test DB, and remove the directory last. `session_id`
+/// is `Some` only for the ephemeral flow, and only when workon knows the
+/// agent's session id — it drives the resume hint.
 fn teardown(
     ws: &Workspace,
     session_id: Option<&str>,
@@ -337,12 +336,12 @@ fn teardown(
     vcs: &dyn Vcs,
     gate: &Gate,
 ) -> Result<TeardownOutcome> {
-    gate.check(&ws.project_dir, &ws.ws_dir)?;
+    let ws_dir = std::fs::canonicalize(&ws.ws_dir).unwrap_or_else(|_| ws.ws_dir.clone());
     let target =
-        TeardownTarget { ws_id: &ws.ws_id, base: ws.base.as_deref(), project_dir: &ws.project_dir, ws_dir: &ws.ws_dir };
-    let saved = match resolve_unsaved_work(&target, &save, vcs) {
+        TeardownTarget { ws_id: &ws.ws_id, base: ws.base.as_deref(), project_dir: &ws.project_dir, ws_dir: &ws_dir };
+    let saved = match resolve_unsaved_work(&target, &save, vcs, gate) {
         SaveVerdict::Saved(names) => names,
-        SaveVerdict::NothingToSave => Vec::new(),
+        SaveVerdict::NothingToLose => Vec::new(),
         SaveVerdict::Unknown(reason) => bail!("{reason}"),
     };
     eprintln!();
@@ -352,20 +351,23 @@ fn teardown(
         eprintln!("  Resume with: workon -w --resume {sid}");
     }
 
-    vcs.forget_workspace(&ws.ws_id, &ws.project_dir, &ws.ws_dir)?;
+    let meta_resources = read_meta(&ws_dir).resources_or_legacy();
+    let resources = if meta_resources.is_empty() { &ws.resources } else { &meta_resources };
+
+    vcs.forget_workspace(&ws.ws_id, &ws.project_dir, &ws_dir)?;
 
     let mut dropped = Vec::new();
-    for resource in &ws.resources {
+    for resource in resources {
         resource.teardown();
         dropped.push(resource.db_name().to_string());
     }
 
     // Spawn rm -rf in the background so the user gets their shell back
     // immediately. The OS will finish the deletion asynchronously.
-    match crate::background::remove_dir_in_background(&ws.ws_dir) {
+    match crate::background::remove_dir_in_background(&ws_dir) {
         Ok(_) => eprintln!("Removing workspace directory in background"),
         Err(_) => {
-            let _ = std::fs::remove_dir_all(&ws.ws_dir);
+            let _ = std::fs::remove_dir_all(&ws_dir);
             eprintln!("Removed workspace directory");
         }
     }
@@ -382,16 +384,7 @@ fn load_workspace(reference: Option<&str>) -> Result<Workspace> {
         project_dir.file_name().map(|n| n.to_string_lossy().into_owned()).context("project directory has no name")?;
     let ws_id = crate::registered::identity(&project_dir, &project_name, &ws_dir)?;
     let meta = read_meta(&ws_dir);
-
-    // Back-compat: a workspace written before the resources list carried a
-    // single `created_db`; map it to a Postgres resource so teardown still drops it.
-    let resources = if !meta.resources.is_empty() {
-        meta.resources
-    } else if let Some(name) = meta.created_db {
-        vec![Resource::PostgresDb { name }]
-    } else {
-        Vec::new()
-    };
+    let resources = meta.clone().resources_or_legacy();
 
     Ok(Workspace {
         ws_id,
@@ -407,15 +400,16 @@ fn load_workspace(reference: Option<&str>) -> Result<Workspace> {
     })
 }
 
-/// Turn a CLI reference into a concrete worktree path: cwd's enclosing
-/// workspace, an explicit path, or a ws_id/nickname looked up under
-/// `~/.worktrees`.
+/// Turn a CLI reference into a canonical absolute worktree path: cwd's
+/// enclosing workspace, an explicit path (including `.`), or a ws_id/nickname
+/// looked up under `~/.worktrees`.
 pub(crate) fn resolve_ws_dir(reference: Option<&str>) -> Result<PathBuf> {
-    match discover::classify_ref(reference) {
-        WsRef::Cwd => find_enclosing_workspace(),
-        WsRef::Path(p) => Ok(p),
-        WsRef::Token(t) => find_by_token(&t),
-    }
+    let path = match discover::classify_ref(reference) {
+        WsRef::Cwd => find_enclosing_workspace()?,
+        WsRef::Path(p) => p,
+        WsRef::Token(t) => find_by_token(&t)?,
+    };
+    discover::canonicalize_ws_path(&path)
 }
 
 /// Walk cwd's ancestors for the one that sits directly under `~/.worktrees` —
@@ -424,9 +418,9 @@ fn find_enclosing_workspace() -> Result<PathBuf> {
     let cwd = std::env::current_dir()?;
     let root = std::fs::canonicalize(discover::worktrees_dir()?).ok();
     for ancestor in cwd.ancestors() {
-        let parent = std::fs::canonicalize(ancestor).ok().and_then(|p| p.parent().map(Path::to_path_buf));
-        if parent.is_some() && parent == root {
-            return Ok(ancestor.to_path_buf());
+        let Ok(canon) = std::fs::canonicalize(ancestor) else { continue };
+        if root.as_ref().is_some_and(|r| canon.parent() == Some(r.as_path())) {
+            return Ok(canon);
         }
     }
     bail!("not inside a workspace — pass a ws_id or name (see: workon list)");
@@ -1641,9 +1635,9 @@ mod tests {
     }
 
     #[test]
-    fn load_workspace_tolerates_absent_meta() {
-        // A worktree with no .workon.json (older or partial create) still loads;
-        // provenance is None so teardown will skip unsaved-work detection.
+    fn load_workspace_checks_absent_meta_without_skipping() {
+        // A worktree with no .workon.json still loads with base=None; teardown
+        // still checks the VCS rather than skipping unsaved-work detection.
         let tmp = tempfile::tempdir().unwrap();
         let (_project, ws_dir) = repo_with_worktree(tmp.path(), "ws-nometa");
 

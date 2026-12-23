@@ -125,7 +125,7 @@ impl Vcs for GitBackend {
     fn inspect_workspace(
         &self,
         _ws_id: &str,
-        base: &str,
+        _base: Option<&str>,
         _project_dir: &Path,
         ws_dir: &Path,
     ) -> Result<WorkspaceFacts> {
@@ -145,7 +145,7 @@ impl Vcs for GitBackend {
 
         let log_out = record::run_git_clean_raw(
             ws_dir,
-            &["log", "-z", "--format=%h%x00%s", &format!("{base}..HEAD"), "--not", "--branches", "--remotes"],
+            &["log", "-z", "--format=%h%x00%s", "HEAD", "--not", "--branches", "--tags", "--remotes"],
         )?;
         let unbranched_commits = parse::parse_git_commit_records(&log_out.stdout)?
             .into_iter()
@@ -164,7 +164,7 @@ impl Vcs for GitBackend {
     fn save_work(
         &self,
         ws_id: &str,
-        _base: &str,
+        _base: Option<&str>,
         project_dir: &Path,
         ws_dir: &Path,
         include_working_copy: bool,
@@ -189,32 +189,40 @@ impl Vcs for GitBackend {
     fn stranded_work(
         &self,
         _ws_id: &str,
-        base: &str,
+        _base: Option<&str>,
         _project_dir: &Path,
         ws_dir: &Path,
     ) -> Result<Vec<StrandedCommit>> {
-        let reflog_raw = record::run_git_clean_utf8(ws_dir, &["reflog", "show", "--format=%H"])?;
+        let reflog_raw = record::run_git_clean_utf8(ws_dir, &["reflog", "show", "--format=%H", "HEAD"])?;
         let shas = parse::parse_hex_ids(&reflog_raw, "git reflog")?;
         let mut seen = std::collections::HashSet::new();
-        let mut stranded = Vec::new();
+        let mut stdin = String::new();
         for sha in shas {
-            if !seen.insert(sha.clone()) {
-                continue;
-            }
-            let ahead_raw = record::run_git_clean_utf8(ws_dir, &["rev-list", "-n", "1", &format!("{base}..{sha}")])?;
-            let ahead = !parse::parse_hex_ids(&ahead_raw, "git rev-list")?.is_empty();
-            let on_stack = record::run_git_clean_is_ancestor(ws_dir, &sha, "HEAD")?;
-            let contained = record::run_git_clean_utf8(
-                ws_dir,
-                &["for-each-ref", "--contains", &sha, "--format=%(refname)", "refs/heads", "refs/remotes"],
-            )?;
-            let on_ref = !contained.trim().is_empty();
-            if ahead && !on_stack && !on_ref {
-                let log_out = record::run_git_clean_raw(ws_dir, &["log", "-1", "-z", "--format=%h%x00%s", &sha])?;
-                stranded.push(parse::parse_git_stranded_record(&log_out.stdout)?);
+            if !sha.bytes().all(|b| b == b'0') && seen.insert(sha.clone()) {
+                stdin.push_str(&sha);
+                stdin.push('\n');
             }
         }
-        Ok(stranded)
+        if stdin.is_empty() {
+            return Ok(Vec::new());
+        }
+        let log_out = record::run_git_clean_stdin_raw(
+            ws_dir,
+            &[
+                "log",
+                "-z",
+                "--format=%H%x00%P%x00%h%x00%s",
+                "--not",
+                "HEAD",
+                "--branches",
+                "--tags",
+                "--remotes",
+                "--not",
+                "--stdin",
+            ],
+            stdin.as_bytes(),
+        )?;
+        parse::parse_git_stranded_tips(&log_out.stdout)
     }
 
     fn save_stranded(&self, project_dir: &Path, ws_id: &str, commit_id: &str) -> Result<String> {
@@ -463,7 +471,7 @@ mod tests {
 
         let backend = GitBackend;
         let base = base_of(&repo, "origin/main");
-        let facts = backend.inspect_workspace("ws-test", &base, &repo, &repo).unwrap();
+        let facts = backend.inspect_workspace("ws-test", Some(&base), &repo, &repo).unwrap();
         assert!(facts.status_paths.is_empty() && facts.unbranched_commits.is_empty());
     }
 
@@ -476,7 +484,7 @@ mod tests {
 
         let backend = GitBackend;
         let base = base_of(&repo, "origin/main");
-        let facts = backend.inspect_workspace("ws-test", &base, &repo, &repo).unwrap();
+        let facts = backend.inspect_workspace("ws-test", Some(&base), &repo, &repo).unwrap();
         assert_eq!(facts.status_paths, vec!["new_file.txt"]);
     }
 
@@ -493,7 +501,7 @@ mod tests {
 
         let backend = GitBackend;
         let base = base_of(&repo, "origin/main");
-        let facts = backend.inspect_workspace("ws-test", &base, &repo, &repo).unwrap();
+        let facts = backend.inspect_workspace("ws-test", Some(&base), &repo, &repo).unwrap();
         assert_eq!(facts.status_paths, vec!["README.md"]);
     }
 
@@ -522,13 +530,13 @@ mod tests {
         let backend = GitBackend;
         let base = base_of(&repo, "origin/main");
         assert_eq!(
-            backend.inspect_workspace("ws-test", &base, &repo, &repo).unwrap().status_paths,
+            backend.inspect_workspace("ws-test", Some(&base), &repo, &repo).unwrap().status_paths,
             vec![".env.test.local"]
         );
 
         backend.ignore_generated_file(&repo, &repo, ".env.test.local");
 
-        let after = backend.inspect_workspace("ws-test", &base, &repo, &repo).unwrap();
+        let after = backend.inspect_workspace("ws-test", Some(&base), &repo, &repo).unwrap();
         assert!(after.status_paths.is_empty(), "excluded file should not surface in git status");
     }
 
@@ -575,7 +583,7 @@ mod tests {
         std::fs::write(ws_dir.join("work.txt"), "important work").unwrap();
 
         let base = base_of(&repo, "origin/main");
-        backend.save_work("ws-abc123", &base, &repo, &ws_dir, true).unwrap();
+        backend.save_work("ws-abc123", Some(&base), &repo, &ws_dir, true).unwrap();
 
         let output = Command::new("git")
             .args(["-C", &path_str(&repo), "branch", "--list", "workon/ws-abc123"])
@@ -613,7 +621,7 @@ mod tests {
         git_c(&ws, &["add", "."]);
         git_c(&ws, &["commit", "-m", "feature work"]);
 
-        let facts = backend.inspect_workspace("ws-x", &base, &repo, &ws).unwrap();
+        let facts = backend.inspect_workspace("ws-x", Some(&base), &repo, &ws).unwrap();
         assert!(facts.unbranched_commits.iter().any(|c| c.summary == "empty note"), "{facts:?}");
         assert!(
             facts.unbranched_commits.iter().any(|c| c.summary == "feature work"),
@@ -639,7 +647,7 @@ mod tests {
         git_c(&ws, &["commit", "-m", "feature work"]);
         git_c(&ws, &["checkout", "-b", "feature"]);
 
-        let facts = backend.inspect_workspace("ws-x", &base, &repo, &ws).unwrap();
+        let facts = backend.inspect_workspace("ws-x", Some(&base), &repo, &ws).unwrap();
         assert!(facts.unbranched_commits.is_empty() && facts.status_paths.is_empty(), "work on a branch is saved");
 
         backend.forget_workspace("ws-x", &repo, &ws).unwrap();
@@ -661,7 +669,7 @@ mod tests {
         let head = run_git_utf8(&ws, &["rev-parse", "HEAD"]).unwrap();
 
         let base = base_of(&repo, "origin/main");
-        backend.save_work("ws-y", &base, &repo, &ws, false).unwrap();
+        backend.save_work("ws-y", Some(&base), &repo, &ws, false).unwrap();
 
         let branch_sha = run_git_utf8(&repo, &["rev-parse", "workon/ws-y"]).unwrap();
         assert_eq!(branch_sha.trim(), head.trim(), "branch should point at the committed work");
@@ -680,23 +688,30 @@ mod tests {
     }
 
     #[test]
-    fn stranded_work_detects_and_excludes_branched() {
+    fn stranded_work_detects_and_excludes_branched_and_tagged() {
         let tmp = tempfile::tempdir().unwrap();
         let (_origin, repo) = init_repo_with_remote(tmp.path());
         let ws = tmp.path().join("wt");
         let backend = GitBackend;
         backend.create_workspace(&repo, &ws, "ws-r", "main").unwrap();
 
-        let base = base_of(&repo, "origin/main");
         strand_via_reflog(&ws, "lost work", "stranded feature");
-        let s = backend.stranded_work("ws-r", &base, &repo, &ws).unwrap();
-        assert_eq!(s.len(), 1, "the reflog orphan should be detected, got {s:?}");
+        let s = backend.stranded_work("ws-r", None, &repo, &ws).unwrap();
+        assert_eq!(s.len(), 1, "the reflog orphan should be detected without base, got {s:?}");
         assert!(s[0].summary.contains("stranded feature"), "got {s:?}");
+
+        // Once it's on a tag, it's saved — no longer stranded.
+        git_c(&repo, &["tag", "tagged-save", &s[0].id]);
+        assert!(
+            backend.stranded_work("ws-r", None, &repo, &ws).unwrap().is_empty(),
+            "a tagged commit is saved, not stranded"
+        );
+        git_c(&repo, &["tag", "-d", "tagged-save"]);
 
         // Once it's on a branch, it's saved — no longer stranded.
         git_c(&repo, &["branch", "rescued", &s[0].id]);
         assert!(
-            backend.stranded_work("ws-r", &base, &repo, &ws).unwrap().is_empty(),
+            backend.stranded_work("ws-r", None, &repo, &ws).unwrap().is_empty(),
             "a branched commit is saved, not stranded"
         );
 
@@ -704,7 +719,7 @@ mod tests {
     }
 
     /// No double-counting: a commit still on the current HEAD stack (HEAD ahead,
-    /// unbranched) is handled by `changed_files`, so `stranded_work` must leave
+    /// unbranched) is handled by `inspect_workspace`, so `stranded_work` must leave
     /// it alone — otherwise teardown would branch the same work twice.
     #[test]
     fn stranded_work_excludes_current_stack() {
@@ -714,18 +729,17 @@ mod tests {
         let backend = GitBackend;
         backend.create_workspace(&repo, &ws, "ws-c", "main").unwrap();
 
-        let base = base_of(&repo, "origin/main");
         // Commit and stay on it (HEAD ahead, unbranched) — do NOT switch away.
         std::fs::write(ws.join("feature.txt"), "work").unwrap();
         git_c(&ws, &["add", "."]);
         git_c(&ws, &["commit", "-m", "in-progress work"]);
 
         assert!(
-            !backend.inspect_workspace("ws-c", &base, &repo, &ws).unwrap().unbranched_commits.is_empty(),
+            !backend.inspect_workspace("ws-c", None, &repo, &ws).unwrap().unbranched_commits.is_empty(),
             "current-stack work is handled by inspect_workspace"
         );
         assert!(
-            backend.stranded_work("ws-c", &base, &repo, &ws).unwrap().is_empty(),
+            backend.stranded_work("ws-c", None, &repo, &ws).unwrap().is_empty(),
             "stranded_work must not also claim the current stack (would double-branch)"
         );
 
@@ -740,15 +754,42 @@ mod tests {
         let backend = GitBackend;
         backend.create_workspace(&repo, &ws, "ws-s", "main").unwrap();
 
-        let base = base_of(&repo, "origin/main");
         strand_via_reflog(&ws, "lost work", "stranded feature");
-        let s = backend.stranded_work("ws-s", &base, &repo, &ws).unwrap();
+        let s = backend.stranded_work("ws-s", None, &repo, &ws).unwrap();
 
         backend.save_stranded(&repo, "ws-s", &s[0].id).unwrap();
         let branches = run_git_utf8(&repo, &["branch", "--list", &format!("workon/ws-s-{}", s[0].id)]).unwrap();
         assert!(branches.contains("workon/ws-s-"), "branch should exist, got {branches:?}");
 
         backend.forget_workspace("ws-s", &repo, &ws).unwrap();
+    }
+
+    #[test]
+    fn inspect_and_stranded_respect_tags_and_orphan_roots_without_base() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_origin, repo) = init_repo_with_remote(tmp.path());
+        let ws = tmp.path().join("wt");
+        let backend = GitBackend;
+        backend.create_workspace(&repo, &ws, "ws-tag", "main").unwrap();
+
+        // A tagged commit on detached HEAD is not unbranched work.
+        std::fs::write(ws.join("tagged.txt"), "tagged\n").unwrap();
+        git_c(&ws, &["add", "tagged.txt"]);
+        git_c(&ws, &["commit", "-m", "tagged commit"]);
+        git_c(&ws, &["tag", "v1"]);
+        assert!(backend.inspect_workspace("ws-tag", None, &repo, &ws).unwrap().unbranched_commits.is_empty());
+
+        // An orphan root commit later abandoned via checkout --detach + branch -D is recovered from reflog.
+        git_c(&ws, &["checkout", "--orphan", "solo"]);
+        std::fs::write(ws.join("solo.txt"), "solo\n").unwrap();
+        git_c(&ws, &["add", "solo.txt"]);
+        git_c(&ws, &["commit", "-m", "orphan root"]);
+        git_c(&ws, &["checkout", "--detach", "origin/main"]);
+        git_c(&ws, &["branch", "-D", "solo"]);
+        let s = backend.stranded_work("ws-tag", None, &repo, &ws).unwrap();
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(s[0].summary, "orphan root");
+        backend.forget_workspace("ws-tag", &repo, &ws).unwrap();
     }
 
     #[test]

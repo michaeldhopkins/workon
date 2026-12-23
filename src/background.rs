@@ -16,6 +16,10 @@ use std::thread;
 pub fn remove_dir_in_background(dir: &Path) -> io::Result<()> {
     let mut cmd = Command::new("rm");
     cmd.arg("-rf").arg(dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    if dir.is_absolute() {
+        // Leave `dir` before deleting it in case workon itself ran from inside it.
+        cmd.current_dir(dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("/")));
+    }
     // Move the child out of a PTY session leader's foreground process group so
     // exiting `workon -w` does not SIGHUP the cleanup before it runs.
     #[cfg(unix)]

@@ -76,6 +76,18 @@ pub fn list_dirs_in(root: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+/// Resolve `path` to its real canonical absolute path, distinguishing missing
+/// directories from other resolution failures.
+pub(crate) fn canonicalize_ws_path(path: &Path) -> Result<PathBuf> {
+    match std::fs::canonicalize(path) {
+        Ok(real) => Ok(real),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            bail!("workspace directory {} does not exist", path.display());
+        }
+        Err(err) => Err(err).with_context(|| format!("cannot resolve workspace path {}", path.display())),
+    }
+}
+
 /// Refuse any path that isn't a proper subdirectory of the canonicalized
 /// `~/.worktrees`. This is the guard that keeps `destroy` from `rm -rf`-ing an
 /// arbitrary location: `..` segments and symlink escapes are resolved away

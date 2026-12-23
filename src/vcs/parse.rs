@@ -147,42 +147,6 @@ pub(crate) fn parse_jj_stack_commits(output: &str, ws_head_id: &str) -> Result<V
     Ok(commits)
 }
 
-/// Parse `jj log -T` records for stranded commits:
-/// `stringify(commit_id).escape_json() ++ "\0" ++ stringify(commit_id.shortest(8)).escape_json() ++ "\0" ++ description.first_line().escape_json() ++ "\0"`.
-/// Fails if any field is unreadable or if the returned commit count/ids do not
-/// match `expected_ids`.
-pub(crate) fn parse_jj_stranded_records(output: &str, expected_ids: &[String]) -> Result<Vec<StrandedCommit>> {
-    let fields = split_nul_terminated_str(output, "jj stranded log")?;
-    let (triples, rem) = fields.as_chunks::<3>();
-    if !rem.is_empty() {
-        bail!("unpaired fields in jj stranded log output");
-    }
-    let expected: HashSet<&str> = expected_ids.iter().map(String::as_str).collect();
-    let mut seen = HashSet::new();
-    let mut commits = Vec::with_capacity(triples.len());
-    for triple in triples {
-        let full_id: String =
-            serde_json::from_str(triple[0]).map_err(|_| anyhow::anyhow!("unreadable jj commit id"))?;
-        validate_hex_id(&full_id, "jj commit")?;
-        if !expected.contains(full_id.as_str()) {
-            bail!("unexpected commit id `{}` in stranded log", sanitize_single_line(&full_id));
-        }
-        if !seen.insert(full_id.clone()) {
-            bail!("duplicate commit id `{}` in stranded log", sanitize_single_line(&full_id));
-        }
-        let short_id: String =
-            serde_json::from_str(triple[1]).map_err(|_| anyhow::anyhow!("unreadable jj short id"))?;
-        validate_hex_id(&short_id, "jj short commit")?;
-        let desc: String = serde_json::from_str(triple[2]).map_err(|_| anyhow::anyhow!("unreadable jj description"))?;
-        let summary = if desc.trim().is_empty() { "(no description set)".to_string() } else { desc };
-        commits.push(StrandedCommit { id: short_id, summary });
-    }
-    if commits.len() != expected.len() {
-        bail!("stranded commit count mismatch: expected {}, got {}", expected.len(), commits.len());
-    }
-    Ok(commits)
-}
-
 fn is_valid_git_status_code(b: u8) -> bool {
     matches!(b, b' ' | b'M' | b'T' | b'A' | b'D' | b'R' | b'C' | b'U' | b'?' | b'!')
 }
@@ -263,13 +227,39 @@ pub(crate) fn parse_git_commit_records(bytes: &[u8]) -> Result<Vec<StrandedCommi
     Ok(commits)
 }
 
-/// Parse `git log -1 -z --format=%h%x00%s` bytes.
-pub(crate) fn parse_git_stranded_record(bytes: &[u8]) -> Result<StrandedCommit> {
-    let mut commits = parse_git_commit_records(bytes)?;
-    if commits.len() != 1 {
-        bail!("unexpected git stranded log commit count: {}", commits.len());
+/// Parse `git log -z --format=%H%x00%P%x00%h%x00%s` and return only the maximal
+/// commits (those with no descendant inside the same commit set). Saving each
+/// tip keeps every ancestor commit in the subgraph reachable too.
+pub(crate) fn parse_git_stranded_tips(bytes: &[u8]) -> Result<Vec<StrandedCommit>> {
+    let fields = split_nul_terminated_bytes(bytes, "git stranded log")?;
+    let (quads, rem) = fields.as_chunks::<4>();
+    if !rem.is_empty() {
+        bail!("unexpected git stranded log field count: {}", fields.len());
     }
-    Ok(commits.remove(0))
+    let mut parents = HashSet::new();
+    let mut rows = Vec::with_capacity(quads.len());
+    for quad in quads {
+        let full = std::str::from_utf8(quad[0]).map_err(|_| anyhow::anyhow!("non-utf-8 git commit id"))?;
+        validate_hex_id(full, "git commit")?;
+        let parents_str = std::str::from_utf8(quad[1]).map_err(|_| anyhow::anyhow!("non-utf-8 git parents"))?;
+        for parent in parents_str.split_whitespace() {
+            validate_hex_id(parent, "git parent")?;
+            parents.insert(parent);
+        }
+        let short = std::str::from_utf8(quad[2]).map_err(|_| anyhow::anyhow!("non-utf-8 git short id"))?;
+        validate_hex_id(short, "git short commit")?;
+        let desc = std::str::from_utf8(quad[3]).map_err(|_| anyhow::anyhow!("non-utf-8 git commit subject"))?;
+        let summary = if desc.trim().is_empty() { "(no description set)".to_string() } else { desc.to_string() };
+        rows.push((full, StrandedCommit { id: short.to_string(), summary }));
+    }
+    let mut seen = HashSet::new();
+    let mut tips = Vec::new();
+    for (full, commit) in rows {
+        if !parents.contains(full) && seen.insert(full) {
+            tips.push(commit);
+        }
+    }
+    Ok(tips)
 }
 
 #[cfg(test)]
@@ -308,19 +298,21 @@ mod tests {
     }
 
     #[test]
-    fn parse_jj_stranded_records_checks_count_and_ids() {
-        let full = "0123456789abcdef";
-        let raw = format!(
-            "{}\0{}\0{}\0",
-            serde_json::to_string(full).unwrap(),
-            serde_json::to_string("01234567").unwrap(),
-            serde_json::to_string("wip").unwrap(),
-        );
-        let got = parse_jj_stranded_records(&raw, &[full.to_string()]).unwrap();
-        assert_eq!(got, vec![StrandedCommit { id: "01234567".into(), summary: "wip".into() }]);
-
-        assert!(parse_jj_stranded_records("", &[full.to_string()]).is_err());
-        assert!(parse_jj_stranded_records(&raw, &[full.to_string(), "fedcba9876543210".into()]).is_err());
+    fn git_stranded_tips_rejects_truncation_and_keeps_only_maximal_commits() {
+        let mut raw = Vec::new();
+        for (full, parents, short, msg) in
+            [("aaaa1111", "", "aaaa111", "first"), ("bbbb2222", "aaaa1111", "bbbb222", "child")]
+        {
+            for field in [full, parents, short, msg] {
+                raw.extend_from_slice(field.as_bytes());
+                raw.push(0);
+            }
+        }
+        let tips = parse_git_stranded_tips(&raw).unwrap();
+        assert_eq!(tips, vec![StrandedCommit { id: "bbbb222".into(), summary: "child".into() }]);
+        if let Some(truncated) = raw.strip_suffix(b"\0") {
+            assert!(parse_git_stranded_tips(truncated).is_err());
+        }
     }
 
     proptest! {
@@ -452,6 +444,39 @@ mod tests {
         fn hex_id_parser_accepts_only_valid_ids(id in "[0-9a-f]{4,40}") {
             prop_assert_eq!(parse_hex_ids(&format!("{id}\n"), "commit").unwrap(), vec![id]);
             prop_assert!(parse_hex_ids("\x1b[31mdeadbeef\x1b[39m\n", "commit").is_err());
+        }
+
+        #[test]
+        fn git_stranded_tips_returns_only_maximal_commits_and_rejects_truncation(
+            count in 0usize..6,
+            links in proptest::collection::vec(any::<usize>(), 0..6),
+        ) {
+            let ids: Vec<String> = (0..count).map(|i| format!("{i:08x}")).collect();
+            let mut has_child = vec![false; count];
+            let mut raw = Vec::new();
+            for i in 0..count {
+                let parents = if i > 0 && links.get(i).is_some_and(|v| v % 2 == 0) {
+                    let p = links[i] % i;
+                    has_child[p] = true;
+                    ids[p].clone()
+                } else {
+                    String::new()
+                };
+                for field in [&ids[i], &parents, &ids[i][..7], "msg"] {
+                    raw.extend_from_slice(field.as_bytes());
+                    raw.push(0);
+                }
+            }
+            let tips = parse_git_stranded_tips(&raw).unwrap();
+            let expected: Vec<String> =
+                (0..count).filter(|&i| !has_child[i]).map(|i| ids[i][..7].to_string()).collect();
+            let got: Vec<String> = tips.into_iter().map(|c| c.id).collect();
+            prop_assert_eq!(got, expected);
+            if let Some(truncated) = raw.strip_suffix(b"\0")
+                && !truncated.is_empty()
+            {
+                prop_assert!(parse_git_stranded_tips(truncated).is_err());
+            }
         }
     }
 }

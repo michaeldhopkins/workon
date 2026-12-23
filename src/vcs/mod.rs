@@ -82,10 +82,16 @@ pub trait Vcs: Send + Sync {
     /// while waiting at the interactive save prompt.
     fn workspace_state(&self, ws_id: &str, project_dir: &Path, ws_dir: &Path) -> Result<String>;
 
-    /// Raw unbranched stack commits and status paths for `ws_id` ahead of the
-    /// pinned `base`. Backends report raw facts; `save_prompt` decides what is
-    /// clean or unsaved.
-    fn inspect_workspace(&self, ws_id: &str, base: &str, project_dir: &Path, ws_dir: &Path) -> Result<WorkspaceFacts>;
+    /// Raw unbranched stack commits and status paths for `ws_id` (`base` when
+    /// recorded, or current commit / all refs when `None`). Backends report raw
+    /// facts; `save_prompt` decides what is clean or unsaved.
+    fn inspect_workspace(
+        &self,
+        ws_id: &str,
+        base: Option<&str>,
+        project_dir: &Path,
+        ws_dir: &Path,
+    ) -> Result<WorkspaceFacts>;
 
     /// Bookmark/branch the unsaved in-stack work under `workon/<ws_id>`,
     /// returning a single-line human confirmation on success. When
@@ -95,7 +101,7 @@ pub trait Vcs: Send + Sync {
     fn save_work(
         &self,
         ws_id: &str,
-        base: &str,
+        base: Option<&str>,
         project_dir: &Path,
         ws_dir: &Path,
         include_working_copy: bool,
@@ -103,15 +109,12 @@ pub trait Vcs: Send + Sync {
     fn forget_workspace(&self, ws_id: &str, project_dir: &Path, ws_dir: &Path) -> Result<()>;
 
     /// Stranded non-empty commits that **this workspace** abandoned off its
-    /// stack and that are still unsaved (no bookmark/branch, not pushed,
-    /// unreachable). Attribution is per-workspace via the workspace's own pointer
-    /// history — jj's operation log, git's per-worktree HEAD reflog — so a
-    /// concurrent workspace's orphans are never misattributed here. `base` is
-    /// the pinned branch point. Default: none.
+    /// stack and that are still unsaved (no branch, tag, or remote reaches
+    /// them). Default: none.
     fn stranded_work(
         &self,
         _ws_id: &str,
-        _base: &str,
+        _base: Option<&str>,
         _project_dir: &Path,
         _ws_dir: &Path,
     ) -> Result<Vec<StrandedCommit>> {
@@ -216,10 +219,10 @@ mod tests {
         fn workspace_state(&self, _: &str, _: &Path, _: &Path) -> Result<String> {
             Ok(String::new())
         }
-        fn inspect_workspace(&self, _: &str, _: &str, _: &Path, _: &Path) -> Result<WorkspaceFacts> {
+        fn inspect_workspace(&self, _: &str, _: Option<&str>, _: &Path, _: &Path) -> Result<WorkspaceFacts> {
             Ok(WorkspaceFacts::default())
         }
-        fn save_work(&self, _: &str, _: &str, _: &Path, _: &Path, _: bool) -> Result<String> {
+        fn save_work(&self, _: &str, _: Option<&str>, _: &Path, _: &Path, _: bool) -> Result<String> {
             Ok(String::new())
         }
         fn forget_workspace(&self, _: &str, _: &Path, _: &Path) -> Result<()> {
@@ -233,6 +236,6 @@ mod tests {
     #[test]
     fn stranded_work_defaults_to_none() {
         let dir = Path::new("/nonexistent");
-        assert!(Minimal.stranded_work("ws", "base", dir, dir).unwrap().is_empty());
+        assert!(Minimal.stranded_work("ws", None, dir, dir).unwrap().is_empty());
     }
 }
