@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use anyhow::{bail, Result};
 
 use super::record::{refused_snapshot_reason, sanitize_single_line};
-use super::StrandedCommit;
+use super::{StackCommit, StrandedCommit};
 
 /// Confirm `text` looks like a hexadecimal commit or operation id.
 pub(crate) fn validate_hex_id(text: &str, context: &str) -> Result<()> {
@@ -44,14 +44,10 @@ pub(crate) fn check_full_sparse_tree(stdout: &str) -> Result<()> {
     bail!("sparse workspace patterns are active ({})", sanitize_single_line(&patterns.join(", ")));
 }
 
-/// Detect an `Untracked paths:` section in `jj status` stdout. Requires at
-/// least one `? ` line after the heading so a tracked filename containing
-/// `\nUntracked paths:` never triggers a false positive, and skips paths
-/// matched by `is_unmodified_generated`.
-pub(crate) fn untracked_paths_reason(
-    stdout: &str,
-    mut is_unmodified_generated: impl FnMut(&str) -> bool,
-) -> Option<String> {
+/// Extract raw untracked paths from `jj status` stdout. Requires at least one
+/// `? ` line after `Untracked paths:` so a tracked filename containing
+/// `\nUntracked paths:` never triggers a false positive.
+pub(crate) fn untracked_paths(stdout: &str) -> Vec<String> {
     let mut in_untracked = false;
     let mut paths = Vec::new();
     for raw in stdout.lines() {
@@ -62,32 +58,21 @@ pub(crate) fn untracked_paths_reason(
             continue;
         }
         if let Some(rest) = raw.strip_prefix("? ") {
-            if is_unmodified_generated(rest) {
-                continue;
-            }
-            let path = sanitize_single_line(rest);
-            paths.push(if path.is_empty() { "(whitespace path)".to_string() } else { path });
+            paths.push(rest.to_string());
         } else if !raw.trim().is_empty() {
             in_untracked = false;
         }
     }
-    (!paths.is_empty()).then(|| format!("untracked files not snapshotted by jj: {}", paths.join(", ")))
+    paths
 }
 
-/// Verify `jj status` output completed cleanly with no refused snapshot or
-/// untracked paths.
-pub(crate) fn check_jj_status(
-    stdout: &str,
-    stderr: &str,
-    is_unmodified_generated: impl FnMut(&str) -> bool,
-) -> Result<()> {
+/// Verify `jj status` had no refused snapshot warning and return any raw
+/// untracked paths listed on stdout.
+pub(crate) fn check_jj_status(stdout: &str, stderr: &str) -> Result<Vec<String>> {
     if let Some(reason) = refused_snapshot_reason(stderr) {
         bail!("{reason}");
     }
-    if let Some(reason) = untracked_paths_reason(stdout, is_unmodified_generated) {
-        bail!("{reason}");
-    }
-    Ok(())
+    Ok(untracked_paths(stdout))
 }
 
 /// Split NUL-terminated string fields, failing if non-empty output lacks a
@@ -122,6 +107,44 @@ pub(crate) fn parse_jj_diff_records(output: &str) -> Result<Vec<String>> {
         paths.push(path);
     }
     Ok(paths)
+}
+
+/// Parse `jj log -T` records for unbookmarked stack commits:
+/// `stringify(commit_id).escape_json() ++ "\0" ++ stringify(commit_id.shortest(8)).escape_json() ++ "\0" ++ description.escape_json() ++ "\0" ++ ("1"|"0") ++ "\0"`.
+pub(crate) fn parse_jj_stack_commits(output: &str, ws_head_id: &str) -> Result<Vec<StackCommit>> {
+    let fields = split_nul_terminated_str(output, "jj stack log")?;
+    let (quads, rem) = fields.as_chunks::<4>();
+    if !rem.is_empty() {
+        bail!("unpaired fields in jj stack log output");
+    }
+    let mut commits = Vec::with_capacity(quads.len());
+    for quad in quads {
+        let full_id: String = serde_json::from_str(quad[0]).map_err(|_| anyhow::anyhow!("unreadable jj commit id"))?;
+        validate_hex_id(&full_id, "jj commit")?;
+        let short_id: String = serde_json::from_str(quad[1]).map_err(|_| anyhow::anyhow!("unreadable jj short id"))?;
+        validate_hex_id(&short_id, "jj short commit")?;
+        let desc: String = serde_json::from_str(quad[2]).map_err(|_| anyhow::anyhow!("unreadable jj description"))?;
+        let single_parent_clean = match quad[3] {
+            "1" => true,
+            "0" => false,
+            other => bail!("unexpected jj commit flag: {}", sanitize_single_line(other)),
+        };
+        let is_jj_working_copy = full_id == ws_head_id;
+        let can_leave_out_if_generated_only = is_jj_working_copy && single_parent_clean && desc.is_empty();
+        let summary = if desc.trim().is_empty() {
+            "(no description set)".to_string()
+        } else {
+            desc.lines().next().unwrap_or("").to_string()
+        };
+        commits.push(StackCommit {
+            id: short_id,
+            summary,
+            is_jj_working_copy,
+            can_leave_out_if_generated_only,
+            wc_changed_paths: Vec::new(),
+        });
+    }
+    Ok(commits)
 }
 
 /// Parse `jj log -T` records for stranded commits:
@@ -222,65 +245,31 @@ pub(crate) fn parse_git_status_entries_z(bytes: &[u8]) -> Result<Vec<GitStatusEn
     Ok(out)
 }
 
-/// Parse `git status --porcelain=v1 -uall -z` paths, rejecting any malformed,
-/// non-UTF-8, or truncated entry.
-pub(crate) fn parse_git_status_z(bytes: &[u8]) -> Result<Vec<String>> {
-    Ok(parse_git_status_entries_z(bytes)?.into_iter().map(|e| e.path).collect())
-}
-
-/// Parse `git diff --name-status -z` bytes, rejecting unknown status codes or
-/// truncated entries.
-pub(crate) fn parse_git_diff_name_status_z(bytes: &[u8]) -> Result<Vec<String>> {
-    let fields = split_nul_terminated_bytes(bytes, "git diff")?;
-    let mut paths = Vec::new();
-    let mut i = 0;
-    while i < fields.len() {
-        let status = std::str::from_utf8(fields[i]).map_err(|_| anyhow::anyhow!("non-utf-8 status in git diff"))?;
-        let Some(kind) = status.chars().next() else {
-            bail!("empty status in git diff");
-        };
-        let rest_ok = status[kind.len_utf8()..].bytes().all(|b| b.is_ascii_digit());
-        if !rest_ok || !matches!(kind, 'M' | 'A' | 'D' | 'T' | 'U' | 'R' | 'C') {
-            bail!("unexpected git diff status: {}", sanitize_single_line(status));
-        }
-        i += 1;
-        let Some(first_bytes) = fields.get(i) else {
-            bail!("missing path in git diff");
-        };
-        let first = std::str::from_utf8(first_bytes).map_err(|_| anyhow::anyhow!("non-utf-8 path in git diff"))?;
-        if first.is_empty() {
-            bail!("empty path in git diff");
-        }
-        i += 1;
-        if matches!(kind, 'R' | 'C') {
-            let Some(second_bytes) = fields.get(i) else {
-                bail!("missing destination path in git diff");
-            };
-            let second =
-                std::str::from_utf8(second_bytes).map_err(|_| anyhow::anyhow!("non-utf-8 path in git diff"))?;
-            if second.is_empty() {
-                bail!("empty destination path in git diff");
-            }
-            paths.push(second.to_string());
-            i += 1;
-        } else {
-            paths.push(first.to_string());
-        }
+/// Parse zero or more `git log -z --format=%h%x00%s` commit records.
+pub(crate) fn parse_git_commit_records(bytes: &[u8]) -> Result<Vec<StrandedCommit>> {
+    let fields = split_nul_terminated_bytes(bytes, "git log")?;
+    let (pairs, rem) = fields.as_chunks::<2>();
+    if !rem.is_empty() {
+        bail!("unexpected git log field count: {}", fields.len());
     }
-    Ok(paths)
+    let mut commits = Vec::with_capacity(pairs.len());
+    for pair in pairs {
+        let id = std::str::from_utf8(pair[0]).map_err(|_| anyhow::anyhow!("non-utf-8 git commit id"))?.to_string();
+        validate_hex_id(&id, "git commit")?;
+        let desc = std::str::from_utf8(pair[1]).map_err(|_| anyhow::anyhow!("non-utf-8 git commit subject"))?;
+        let summary = if desc.trim().is_empty() { "(no description set)".to_string() } else { desc.to_string() };
+        commits.push(StrandedCommit { id, summary });
+    }
+    Ok(commits)
 }
 
 /// Parse `git log -1 -z --format=%h%x00%s` bytes.
 pub(crate) fn parse_git_stranded_record(bytes: &[u8]) -> Result<StrandedCommit> {
-    let fields = split_nul_terminated_bytes(bytes, "git log")?;
-    if fields.len() != 2 {
-        bail!("unexpected git stranded log field count: {}", fields.len());
+    let mut commits = parse_git_commit_records(bytes)?;
+    if commits.len() != 1 {
+        bail!("unexpected git stranded log commit count: {}", commits.len());
     }
-    let id = std::str::from_utf8(fields[0]).map_err(|_| anyhow::anyhow!("non-utf-8 git commit id"))?.to_string();
-    validate_hex_id(&id, "git commit")?;
-    let desc = std::str::from_utf8(fields[1]).map_err(|_| anyhow::anyhow!("non-utf-8 git commit subject"))?;
-    let summary = if desc.trim().is_empty() { "(no description set)".to_string() } else { desc.to_string() };
-    Ok(StrandedCommit { id, summary })
+    Ok(commits.remove(0))
 }
 
 #[cfg(test)]
@@ -298,29 +287,24 @@ mod tests {
     }
 
     #[test]
-    fn check_jj_status_rejects_untracked_refused_and_requires_question_line() {
-        assert!(
-            check_jj_status("The working copy has no changes.\nWorking copy  (@) : abcdef\n", "", |_| false).is_ok()
+    fn check_jj_status_collects_untracked_requires_question_line_and_rejects_refused() {
+        assert_eq!(
+            check_jj_status("The working copy has no changes.\nWorking copy  (@) : abcdef\n", "").unwrap(),
+            Vec::<String>::new()
         );
         // Empty `Untracked paths:` heading (e.g. from filename "foo\nUntracked paths:") does not trigger.
         let fake_heading = "Working copy changes:\nA foo\nUntracked paths:\nWorking copy  (@) : abcdef\n";
-        assert!(check_jj_status(fake_heading, "", |_| false).is_ok());
+        assert_eq!(check_jj_status(fake_heading, "").unwrap(), Vec::<String>::new());
         // Fake heading before a real Untracked paths section does not mask the real one.
         let fake_then_real = "Working copy changes:\nA foo\nUntracked paths:\nM bar\nUntracked paths:\n? real.txt\n";
-        let err = check_jj_status(fake_then_real, "", |_| false).unwrap_err().to_string();
-        assert!(err.contains("real.txt"), "{err}");
+        assert_eq!(check_jj_status(fake_then_real, "").unwrap(), vec!["real.txt"]);
 
         let untracked = "Working copy  (@) : abcdef\nUntracked paths:\n? new2.txt\n";
-        let err = check_jj_status(untracked, "", |_| false).unwrap_err().to_string();
-        assert!(err.contains("new2.txt"), "{err}");
+        assert_eq!(check_jj_status(untracked, "").unwrap(), vec!["new2.txt"]);
         let untracked_middle = "Untracked paths:\n? a.txt\n? b.txt\nWorking copy  (@) : abcdef\n";
-        let err = check_jj_status(untracked_middle, "", |_| false).unwrap_err().to_string();
-        assert!(err.contains("a.txt") && err.contains("b.txt"), "{err}");
-        // Unmodified generated file is ignored when predicate returns true.
-        assert!(check_jj_status("Untracked paths:\n? .workon.json\n", "", |p| p == ".workon.json").is_ok());
-        // Whitespace-only untracked path is still caught.
-        let ws_err = check_jj_status("Untracked paths:\n?  \n", "", |_| false).unwrap_err().to_string();
-        assert!(ws_err.contains("untracked files not snapshotted by jj:"), "{ws_err}");
+        assert_eq!(check_jj_status(untracked_middle, "").unwrap(), vec!["a.txt", "b.txt"]);
+        assert_eq!(check_jj_status("Untracked paths:\n?  \n", "").unwrap(), vec![" "]);
+        assert!(check_jj_status("", "Warning: Refused to snapshot some files:\n  big.bin: too big\n").is_err());
     }
 
     #[test]
@@ -387,42 +371,64 @@ mod tests {
                     raw.extend_from_slice(old.as_bytes());
                     raw.push(0);
                 }
-                expected.push(path.clone());
+                expected.push((path.clone(), code.starts_with('R').then(|| old.clone())));
             }
-            prop_assert_eq!(parse_git_status_z(&raw).unwrap(), expected);
+            let parsed: Vec<_> =
+                parse_git_status_entries_z(&raw).unwrap().into_iter().map(|e| (e.path, e.old_path)).collect();
+            prop_assert_eq!(parsed, expected);
         }
 
         #[test]
-        fn git_diff_name_status_z_round_trips_entries(
-            items in proptest::collection::vec(
-                (
-                    prop::sample::select(vec!["M", "A", "D", "R100", "C075"]),
-                    "[a-zA-Z0-9_./ -]{1,20}",
-                    "[a-zA-Z0-9_./ -]{1,20}",
-                ),
-                0..6,
-            )
+        fn git_commit_records_round_trip_and_reject_truncation(
+            items in proptest::collection::vec(("[0-9a-f]{7,12}", "[a-zA-Z0-9 ._-]{0,24}"), 0..6)
         ) {
             let mut raw = Vec::new();
-            let mut expected = Vec::new();
-            for (status, first, second) in &items {
-                raw.extend_from_slice(status.as_bytes());
+            for (id, subject) in &items {
+                raw.extend_from_slice(id.as_bytes());
                 raw.push(0);
-                raw.extend_from_slice(first.as_bytes());
+                raw.extend_from_slice(subject.as_bytes());
                 raw.push(0);
-                if status.starts_with('R') || status.starts_with('C') {
-                    raw.extend_from_slice(second.as_bytes());
-                    raw.push(0);
-                    expected.push(second.clone());
-                } else {
-                    expected.push(first.clone());
-                }
             }
-            prop_assert_eq!(parse_git_diff_name_status_z(&raw).unwrap(), expected);
+            let parsed = parse_git_commit_records(&raw).unwrap();
+            prop_assert_eq!(parsed.len(), items.len());
+            for (got, (id, subject)) in parsed.iter().zip(&items) {
+                prop_assert_eq!(&got.id, id);
+                let expected = if subject.trim().is_empty() { "(no description set)" } else { subject.as_str() };
+                prop_assert_eq!(&got.summary, expected);
+            }
+            if let Some(truncated) = raw.strip_suffix(b"\0")
+                && !truncated.is_empty()
+            {
+                prop_assert!(parse_git_commit_records(truncated).is_err());
+            }
         }
 
         #[test]
-        fn untracked_paths_reason_captures_every_untracked_file(
+        fn jj_stack_commits_mark_only_undescribed_single_parent_working_copy_as_leavable(
+            desc in "([a-z]{1,12})?",
+            single_parent_clean in any::<bool>(),
+            is_wc in any::<bool>(),
+        ) {
+            let wc_id = "0123456789abcdef";
+            let cid = if is_wc { wc_id } else { "fedcba9876543210" };
+            let raw = format!(
+                "{}\0{}\0{}\0{}\0",
+                serde_json::to_string(cid).unwrap(),
+                serde_json::to_string(&cid[..8]).unwrap(),
+                serde_json::to_string(&desc).unwrap(),
+                if single_parent_clean { "1" } else { "0" },
+            );
+            let parsed = parse_jj_stack_commits(&raw, wc_id).unwrap();
+            prop_assert_eq!(parsed.len(), 1);
+            prop_assert_eq!(parsed[0].is_jj_working_copy, is_wc);
+            prop_assert_eq!(
+                parsed[0].can_leave_out_if_generated_only,
+                is_wc && single_parent_clean && desc.is_empty()
+            );
+        }
+
+        #[test]
+        fn untracked_paths_captures_every_untracked_file(
             files in proptest::collection::vec("[a-z0-9_.-]{1,12}", 1..5),
         ) {
             let mut stdout = String::from("Working copy changes:\nM a.txt\nUntracked paths:\n");
@@ -432,23 +438,14 @@ mod tests {
                 stdout.push('\n');
             }
             stdout.push_str("Working copy  (@) : deadbeef\n");
-            let reason = untracked_paths_reason(&stdout, |_| false).expect("untracked detected");
-            for f in &files {
-                prop_assert!(reason.contains(f), "{reason} missing {f}");
-            }
+            prop_assert_eq!(untracked_paths(&stdout), files);
         }
 
         #[test]
-        fn untracked_paths_requires_question_line_and_honors_ignore_predicate(
-            prefix in "[a-zA-Z0-9 ._-]{0,20}",
-            ignored in "[a-z0-9._-]{1,12}",
-        ) {
-            let without_question = format!("Working copy changes:\nA {prefix}\nUntracked paths:\nWorking copy  (@) : deadbeef\n");
-            prop_assert_eq!(untracked_paths_reason(&without_question, |_| false), None);
-
-            let only_ignored = format!("Untracked paths:\n? {ignored}\n");
-            prop_assert_eq!(untracked_paths_reason(&only_ignored, |p| p == ignored), None);
-            prop_assert!(untracked_paths_reason(&only_ignored, |_| false).is_some());
+        fn untracked_paths_requires_question_line(prefix in "[a-zA-Z0-9 ._-]{0,20}") {
+            let without_question =
+                format!("Working copy changes:\nA {prefix}\nUntracked paths:\nWorking copy  (@) : deadbeef\n");
+            prop_assert!(untracked_paths(&without_question).is_empty());
         }
 
         #[test]

@@ -6,10 +6,10 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use super::{parse, record, StrandedCommit};
+use super::{parse, record, StackCommit, StrandedCommit};
 
-const DIFF_ENTRY_TEMPLATE: &str =
-    "self.status().escape_json() ++ \"\\0\" ++ stringify(self.path()).escape_json() ++ \"\\0\"";
+const DIFF_ENTRY_TEMPLATE: &str = r#"if(self.status() == "renamed", "\"removed\"\0" ++ stringify(self.source().path()).escape_json() ++ "\0", "") ++ self.status().escape_json() ++ "\0" ++ stringify(self.path()).escape_json() ++ "\0""#;
+const STACK_COMMIT_TEMPLATE: &str = r#"stringify(self.commit_id()).escape_json() ++ "\0" ++ stringify(self.commit_id().shortest(8)).escape_json() ++ "\0" ++ self.description().escape_json() ++ "\0" ++ if(self.parents().len() <= 1 && !self.conflict(), "1", "0") ++ "\0""#;
 const STRANDED_TEMPLATE: &str =
     "stringify(self.commit_id()).escape_json() ++ \"\\0\" ++ stringify(self.commit_id().shortest(8)).escape_json() ++ \"\\0\" ++ self.description().first_line().escape_json() ++ \"\\0\"";
 
@@ -23,32 +23,25 @@ pub(super) fn revset_commit_ids(project_dir: &Path, revset: &str) -> Result<Vec<
     parse::parse_hex_ids(&out, "jj commit")
 }
 
-/// Inspect unsaved non-empty commits on `ws_id`'s stack since `base`. Returns
-/// `(changed_paths, unbranched_commits_without_paths)`.
-pub(super) fn inspect_unsaved_stack(ws_id: &str, base: &str, project_dir: &Path) -> Result<(Vec<String>, Vec<String>)> {
+/// Unbookmarked commits on `ws_id`'s stack ahead of `base`. Read-only.
+pub(super) fn unbookmarked_commits(
+    ws_id: &str,
+    base: &str,
+    project_dir: &Path,
+    ws_head_id: &str,
+) -> Result<Vec<StackCommit>> {
     let ws_head = format!("{}@", crate::divergence::quote_symbol(ws_id));
-    let unsaved = format!("({base}..{ws_head}) & ~empty() & ~ancestors(bookmarks() | remote_bookmarks())");
-    let unsaved_commits = revset_commit_ids(project_dir, &unsaved)?;
-    if unsaved_commits.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    let stdout = record::run_jj_clean_utf8(
-        project_dir,
-        &["diff"],
-        &["--from", base, "--to", &ws_head, "-T", DIFF_ENTRY_TEMPLATE],
-    )?;
-    let mut paths = parse::parse_jj_diff_records(&stdout)?;
-    if paths.is_empty() {
-        for cid in &unsaved_commits {
-            let per = record::run_jj_clean_utf8(project_dir, &["diff"], &["-r", cid, "-T", DIFF_ENTRY_TEMPLATE])?;
-            paths.extend(parse::parse_jj_diff_records(&per)?);
-        }
-    }
-    if paths.is_empty() {
-        Ok((Vec::new(), unsaved_commits))
-    } else {
-        Ok((paths, Vec::new()))
-    }
+    let revset = format!("({base}..{ws_head}) & ~ancestors(bookmarks() | remote_bookmarks())");
+    let stdout =
+        record::run_jj_clean_utf8(project_dir, &["log"], &["--no-graph", "-r", &revset, "-T", STACK_COMMIT_TEMPLATE])?;
+    parse::parse_jj_stack_commits(&stdout, ws_head_id)
+}
+
+/// Changed paths in `ws_id`'s working copy commit relative to its parent(s). Read-only.
+pub(super) fn working_copy_changed_paths(ws_id: &str, project_dir: &Path) -> Result<Vec<String>> {
+    let ws_head = format!("{}@", crate::divergence::quote_symbol(ws_id));
+    let stdout = record::run_jj_clean_utf8(project_dir, &["diff"], &["-r", &ws_head, "-T", DIFF_ENTRY_TEMPLATE])?;
+    parse::parse_jj_diff_records(&stdout)
 }
 
 /// Fetch structured `(short_id, summary)` records for `ids` via jj's template output.

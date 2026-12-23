@@ -182,7 +182,7 @@ pub(crate) fn inspect_meta_entry(ws_dir: &Path) -> MetaPresence {
         return MetaPresence::Absent;
     };
     if !meta.file_type().is_file() {
-        return MetaPresence::Unreadable(format!("{WORKON_JSON} is not a regular file"));
+        return MetaPresence::Unreadable("is not a regular file".to_string());
     }
     let content = match std::fs::read_to_string(&path) {
         Ok(text) => text,

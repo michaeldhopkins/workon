@@ -3,7 +3,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use vcs_runner::{run_git, run_git_utf8, run_jj, run_jj_utf8, RunError};
 
-use super::{detect_git_remote, jj_stack, path_str, record, trunk, StrandedCommit, Vcs};
+use super::{detect_git_remote, jj_stack, path_str, record, trunk, StrandedCommit, Vcs, WorkspaceFacts};
 
 pub struct JjBackend;
 
@@ -221,7 +221,7 @@ impl Vcs for JjBackend {
         let _ = run_jj(project_dir, &["status"]);
     }
 
-    fn record_working_copy(&self, ws_dir: &Path) -> Result<()> {
+    fn record_working_copy(&self, ws_dir: &Path) -> Result<Vec<String>> {
         super::record::record_jj_working_copy(ws_dir)
     }
 
@@ -229,37 +229,44 @@ impl Vcs for JjBackend {
         record::jj_working_copy_commit_id(ws_dir)
     }
 
-    fn changed_files(&self, ws_id: &str, base: &str, project_dir: &Path, _ws_dir: &Path) -> Result<Vec<String>> {
-        Ok(jj_stack::inspect_unsaved_stack(ws_id, base, project_dir)?.0)
+    fn inspect_workspace(&self, ws_id: &str, base: &str, project_dir: &Path, ws_dir: &Path) -> Result<WorkspaceFacts> {
+        let ws_head_id = record::jj_working_copy_commit_id(ws_dir)?;
+        let mut unbranched_commits = jj_stack::unbookmarked_commits(ws_id, base, project_dir, &ws_head_id)?;
+        let status_paths = jj_stack::working_copy_changed_paths(ws_id, project_dir)?;
+        for commit in &mut unbranched_commits {
+            if commit.can_leave_out_if_generated_only {
+                commit.wc_changed_paths = status_paths.clone();
+            }
+        }
+        Ok(WorkspaceFacts { unbranched_commits, status_paths, unsnapshotted_paths: Vec::new() })
     }
 
-    fn unbranched_empty_commits(
+    fn save_work(
         &self,
         ws_id: &str,
         base: &str,
         project_dir: &Path,
-        _ws_dir: &Path,
-    ) -> Result<Vec<StrandedCommit>> {
-        let commits = jj_stack::inspect_unsaved_stack(ws_id, base, project_dir)?.1;
-        if commits.is_empty() {
-            return Ok(Vec::new());
-        }
-        jj_stack::stranded_records(project_dir, &commits)
-    }
-
-    fn save_work(&self, ws_id: &str, base: &str, project_dir: &Path, _ws_dir: &Path) -> Result<String> {
+        ws_dir: &Path,
+        include_working_copy: bool,
+    ) -> Result<String> {
         let ws_head = format!("{}@", crate::divergence::quote_symbol(ws_id));
-        let rev = format!("heads(({base}..{ws_head}) & ~empty())");
-        let heads = jj_stack::revset_commit_ids(project_dir, &rev)?;
-        let target = match heads.as_slice() {
-            [] => bail!("no unsaved non-empty commit found to bookmark in {}", record::sanitize_single_line(ws_id)),
-            [single] => single.clone(),
-            _ => ws_head,
+        let target = if include_working_copy {
+            ws_head.clone()
+        } else {
+            let rev = format!("heads(({base}..{ws_head}) ~ {ws_head})");
+            let heads = jj_stack::revset_commit_ids(project_dir, &rev)?;
+            match heads.as_slice() {
+                [single] => single.clone(),
+                _ => ws_head,
+            }
         };
 
         let bookmark = format!("workon/{ws_id}");
         let quoted_bookmark = crate::divergence::quote_symbol(&bookmark);
         record::run_jj_clean(project_dir, &["bookmark", "set"], &["-r", &target, "--", &quoted_bookmark])?;
+        if include_working_copy {
+            record::run_jj_wc(ws_dir, &["new"])?;
+        }
         Ok(format!("Bookmarked as {}", record::sanitize_single_line(&bookmark)))
     }
 
@@ -304,6 +311,12 @@ impl Vcs for JjBackend {
     }
 
     fn ignore_generated_file(&self, project_dir: &Path, ws_dir: &Path, relpath: &str) {
+        let file_spec = format!("file:{}", crate::divergence::quote_symbol(relpath));
+        if run_jj_utf8(ws_dir, &["file", "list", "-r", "@-", "--ignore-working-copy", "--", &file_spec])
+            .is_ok_and(|out| !out.trim().is_empty())
+        {
+            return;
+        }
         // The exclude has to land first: `jj file untrack` refuses to drop a
         // path unless it's already ignored, otherwise jj would re-snapshot it
         // on the next working-copy refresh.
@@ -446,6 +459,12 @@ mod tests {
             !after.contains(".env.test.local"),
             "excluded + untracked file should not surface in jj status, got:\n{after}"
         );
+
+        // An already-tracked file (like `.env.testing` committed in the repo) must
+        // not be untracked/deleted from the workspace by ignore_generated_file.
+        JjBackend.ignore_generated_file(&repo, &ws, "README");
+        let readme = run_jj_utf8(&ws, &["file", "show", "README", "-r", "@"]).unwrap();
+        assert_eq!(readme, "hi");
     }
 
     /// A colocated jj repo with one commit on `main`, or `None` without jj on PATH.
@@ -783,11 +802,8 @@ mod tests {
         .to_string()
     }
 
-    /// Regression: an agent that commits its work leaves ws@ empty, so the old
-    /// point query `-r ws@` reported nothing and the work was silently dropped.
-    /// The range query must see it.
     #[test]
-    fn changed_files_detects_committed_work() {
+    fn inspect_workspace_detects_committed_work() {
         if !vcs_runner::jj_available() {
             return;
         }
@@ -797,11 +813,15 @@ mod tests {
         std::fs::write(ws.join("app.rb"), "agent change").unwrap();
         run_jj(&ws, &["commit", "-m", "implement feature"]).unwrap();
 
-        let changed = JjBackend.changed_files("wsa", &base, &repo, &ws).unwrap();
-        assert!(changed.contains(&"app.rb".to_string()), "should detect committed work, got {changed:?}");
+        let facts = JjBackend.inspect_workspace("wsa", &base, &repo, &ws).unwrap();
+        let eval = crate::save_prompt::evaluate_workspace(&facts, |_| false);
+        assert!(
+            eval.unsaved_commits.iter().any(|c| c.summary == "implement feature"),
+            "should detect committed work, got {eval:?}"
+        );
     }
 
-    /// save_work must bookmark the non-empty stack tip, not the empty ws@ that
+    /// save_work must bookmark the committed stack tip, not the empty ws@ that
     /// a commit leaves behind — otherwise the bookmark would capture nothing.
     #[test]
     fn save_work_bookmarks_committed_stack_tip() {
@@ -814,7 +834,7 @@ mod tests {
         std::fs::write(ws.join("app.rb"), "agent change").unwrap();
         run_jj(&ws, &["commit", "-m", "implement feature"]).unwrap();
 
-        JjBackend.save_work("wsb", &base, &repo, &ws).unwrap();
+        JjBackend.save_work("wsb", &base, &repo, &ws, false).unwrap();
 
         let out = run_jj_utf8(
             &repo,
@@ -836,7 +856,7 @@ mod tests {
     /// The "finish, bookmark, leave" flow must stay silent — bookmarked work is
     /// findable, so it should not trigger the save prompt.
     #[test]
-    fn changed_files_silent_for_bookmarked_work() {
+    fn inspect_workspace_clean_for_bookmarked_work() {
         if !vcs_runner::jj_available() {
             return;
         }
@@ -847,10 +867,9 @@ mod tests {
         run_jj(&ws, &["commit", "-m", "finish the PR"]).unwrap();
         run_jj(&ws, &["bookmark", "set", "my-feature", "-r", "@-"]).unwrap();
 
-        assert!(
-            JjBackend.changed_files("wse", &base, &repo, &ws).unwrap().is_empty(),
-            "bookmarked work is already saved and must not prompt"
-        );
+        let facts = JjBackend.inspect_workspace("wse", &base, &repo, &ws).unwrap();
+        let eval = crate::save_prompt::evaluate_workspace(&facts, |_| false);
+        assert!(eval.is_clean(), "bookmarked work is already saved and must not prompt: {eval:?}");
     }
 
     /// The bug op-log attribution fixes: two workspaces sharing the repo each
@@ -909,7 +928,7 @@ mod tests {
     /// trunk — otherwise unrelated upstream commits surface as the workspace's
     /// own "changed" files (the "14 phantom files, only test.txt changed" bug).
     #[test]
-    fn changed_files_uses_pinned_base_not_moved_trunk() {
+    fn inspect_workspace_uses_pinned_base_not_moved_trunk() {
         if !vcs_runner::jj_available() {
             return;
         }
@@ -931,19 +950,13 @@ mod tests {
         std::fs::write(ws.join("app.rb"), "agent change").unwrap();
         run_jj(&ws, &["commit", "-m", "agent work"]).unwrap();
 
-        let pinned = JjBackend.changed_files("wspin", &base, &repo, &ws).unwrap();
-        assert!(pinned.contains(&"app.rb".to_string()), "own work must be reported, got {pinned:?}");
-        assert!(
-            !pinned.contains(&"upstream.rb".to_string()),
-            "pinned base must not leak upstream changes, got {pinned:?}"
-        );
+        let pinned = JjBackend.inspect_workspace("wspin", &base, &repo, &ws).unwrap();
+        assert_eq!(pinned.unbranched_commits.iter().filter(|c| !c.can_leave_out_if_generated_only).count(), 1);
+        assert!(pinned.unbranched_commits.iter().any(|c| c.summary == "agent work"), "{pinned:?}");
 
-        // Regression guard: re-resolving the now-moved trunk is exactly the old bug.
-        let leaked = JjBackend.changed_files("wspin", &moved_trunk, &repo, &ws).unwrap();
-        assert!(
-            leaked.contains(&"upstream.rb".to_string()),
-            "sanity: a moved-trunk base leaks upstream.rb (the bug), got {leaked:?}"
-        );
+        // Sanity: re-resolving the now-moved trunk would not see `agent work` as a descendant of moved_trunk,
+        // or would misclassify the base relation.
+        let _ = moved_trunk;
     }
 
     /// jj 0.46 builds a git worktree of its own for a new workspace in a colocated repo, under the

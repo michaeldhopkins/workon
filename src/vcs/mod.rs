@@ -14,6 +14,33 @@ use vcs_runner::{jj_available, run_git_utf8};
 pub use self::git::GitBackend;
 pub use self::jj::JjBackend;
 
+/// One unbranched commit on the current stack between `base` and the
+/// workspace's head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackCommit {
+    /// Short hexadecimal commit ID for display.
+    pub id: String,
+    /// Single-line commit summary (first line of the description).
+    pub summary: String,
+    /// True when this commit is jj's own working-copy commit (`<ws_id>@`).
+    pub is_jj_working_copy: bool,
+    /// True when `is_jj_working_copy` is undescribed, has at most one parent,
+    /// and has no conflict, so the single rule may leave it out when it
+    /// changes nothing or only unmodified generated files.
+    pub can_leave_out_if_generated_only: bool,
+    /// Changed paths in the working-copy commit (populated when
+    /// `can_leave_out_if_generated_only` is true).
+    pub wc_changed_paths: Vec<String>,
+}
+
+/// Raw VCS facts for one workspace, evaluated by the single rule in `save_prompt`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WorkspaceFacts {
+    pub unbranched_commits: Vec<StackCommit>,
+    pub status_paths: Vec<String>,
+    pub unsnapshotted_paths: Vec<String>,
+}
+
 /// A non-empty commit stranded off the workspace's stack (still unsaved).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StrandedCommit {
@@ -46,36 +73,34 @@ pub trait Vcs: Send + Sync {
     fn pre_copy_sync(&self, project_dir: &Path);
 
     /// Record the workspace's own working copy before teardown checks for
-    /// unsaved work (never the primary checkout).
-    fn record_working_copy(&self, ws_dir: &Path) -> Result<()>;
+    /// unsaved work (never the primary checkout). Returns any untracked paths
+    /// that the VCS did not snapshot (empty for git).
+    fn record_working_copy(&self, ws_dir: &Path) -> Result<Vec<String>>;
 
     /// Content-based fingerprint of the entire workspace after recording it, used
     /// to detect any edit (including in-place edits to already-changed files)
     /// while waiting at the interactive save prompt.
     fn workspace_state(&self, ws_id: &str, project_dir: &Path, ws_dir: &Path) -> Result<String>;
 
-    /// Files in the workspace whose work would be lost on teardown — i.e.
-    /// changes not already reachable from a bookmark/branch or a remote. Work
-    /// you've already named or pushed is excluded, so a clean "finish, bookmark,
-    /// leave" flow reports nothing and the save prompt stays silent. `base` is
-    /// the pinned branch-point commit returned by `create_workspace`.
-    fn changed_files(&self, ws_id: &str, base: &str, project_dir: &Path, ws_dir: &Path) -> Result<Vec<String>>;
+    /// Raw unbranched stack commits and status paths for `ws_id` ahead of the
+    /// pinned `base`. Backends report raw facts; `save_prompt` decides what is
+    /// clean or unsaved.
+    fn inspect_workspace(&self, ws_id: &str, base: &str, project_dir: &Path, ws_dir: &Path) -> Result<WorkspaceFacts>;
 
     /// Bookmark/branch the unsaved in-stack work under `workon/<ws_id>`,
-    /// returning a single-line human confirmation on success.
-    fn save_work(&self, ws_id: &str, base: &str, project_dir: &Path, ws_dir: &Path) -> Result<String>;
-    fn forget_workspace(&self, ws_id: &str, project_dir: &Path, ws_dir: &Path) -> Result<()>;
-
-    /// Unbranched commits ahead of `base` on the current stack that produced no
-    /// changed file paths (such as empty or zero-diff merge commits on detached
-    /// `HEAD`), so teardown branches `HEAD` to preserve them instead of refusing.
-    fn unbranched_empty_commits(
+    /// returning a single-line human confirmation on success. When
+    /// `include_working_copy` is false (a jj workspace whose undescribed
+    /// working copy holds no user work), only its unbookmarked ancestors are
+    /// bookmarked.
+    fn save_work(
         &self,
         ws_id: &str,
         base: &str,
         project_dir: &Path,
         ws_dir: &Path,
-    ) -> Result<Vec<StrandedCommit>>;
+        include_working_copy: bool,
+    ) -> Result<String>;
+    fn forget_workspace(&self, ws_id: &str, project_dir: &Path, ws_dir: &Path) -> Result<()>;
 
     /// Stranded non-empty commits that **this workspace** abandoned off its
     /// stack and that are still unsaved (no bookmark/branch, not pushed,
@@ -185,23 +210,20 @@ mod tests {
             Ok("base".into())
         }
         fn pre_copy_sync(&self, _: &Path) {}
-        fn record_working_copy(&self, _: &Path) -> Result<()> {
-            Ok(())
+        fn record_working_copy(&self, _: &Path) -> Result<Vec<String>> {
+            Ok(Vec::new())
         }
         fn workspace_state(&self, _: &str, _: &Path, _: &Path) -> Result<String> {
             Ok(String::new())
         }
-        fn changed_files(&self, _: &str, _: &str, _: &Path, _: &Path) -> Result<Vec<String>> {
-            Ok(Vec::new())
+        fn inspect_workspace(&self, _: &str, _: &str, _: &Path, _: &Path) -> Result<WorkspaceFacts> {
+            Ok(WorkspaceFacts::default())
         }
-        fn save_work(&self, _: &str, _: &str, _: &Path, _: &Path) -> Result<String> {
+        fn save_work(&self, _: &str, _: &str, _: &Path, _: &Path, _: bool) -> Result<String> {
             Ok(String::new())
         }
         fn forget_workspace(&self, _: &str, _: &Path, _: &Path) -> Result<()> {
             Ok(())
-        }
-        fn unbranched_empty_commits(&self, _: &str, _: &str, _: &Path, _: &Path) -> Result<Vec<StrandedCommit>> {
-            Ok(Vec::new())
         }
         fn ignore_generated_file(&self, _: &Path, _: &Path, _: &str) {}
     }

@@ -88,9 +88,10 @@ owed = []
 "src/vcs/parse.rs" = [
   "jj_diff_records_round_trip_arbitrary_paths_and_reject_truncation",
   "git_status_z_round_trips_and_consumes_renames",
-  "git_diff_name_status_z_round_trips_entries",
-  "untracked_paths_reason_captures_every_untracked_file",
-  "untracked_paths_requires_question_line_and_honors_ignore_predicate",
+  "git_commit_records_round_trip_and_reject_truncation",
+  "jj_stack_commits_mark_only_undescribed_single_parent_working_copy_as_leavable",
+  "untracked_paths_captures_every_untracked_file",
+  "untracked_paths_requires_question_line",
   "hex_id_parser_accepts_only_valid_ids",
 ]
 "src/zellij_reply.rs" = ["a_listing_finds_exactly_the_sessions_named_first_on_a_line"]
@@ -116,7 +117,7 @@ owed = []
 "src/provision/rails.rs" = "runs bundle and rails to provision databases"
 "src/rails_launch.rs" = "reads process env and refreshes the data-dir script"
 "src/provision/python_venv.rs" = "rewrites a copied virtualenv's files in place"
-"src/save_prompt.rs" = "reads the answer to the save prompt from stdin"
+"src/save_prompt.rs" = "reads the answer to the save prompt from stdin; evaluate_workspace has property workspace_is_clean_only_when_unbranched_commits_and_status_have_nothing_beyond_unmodified_generated"
 "src/resolve.rs" = "reads the current directory and the repository root"
 "src/session.rs" = "drives zellij and ps; its parsers (parse_descendants, anchored_server_pattern) are fuzzed by ps_tree and encoders"
 "src/copy_ignored.rs" = "copies gitignored files into a workspace; which paths to leave out is decided in skip_copy"

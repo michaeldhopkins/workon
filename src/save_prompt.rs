@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::vcs::record::sanitize_single_line;
-use crate::vcs::{StrandedCommit, Vcs};
+use crate::vcs::{StrandedCommit, Vcs, WorkspaceFacts};
 
 /// How teardown decides whether to rescue unsaved work. `Prompt` is the
 /// interactive `[Y/n]` (ephemeral quit); `Save`/`NoSave` are the non-interactive
@@ -50,74 +50,150 @@ impl Default for SaveVerdict {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EvaluatedWorkspace {
+    pub unsaved_commits: Vec<StrandedCommit>,
+    pub changed_paths: Vec<String>,
+    pub unsnapshotted_paths: Vec<String>,
+    pub include_working_copy: bool,
+}
+
+#[cfg(test)]
+impl EvaluatedWorkspace {
+    pub(crate) fn is_clean(&self) -> bool {
+        self.unsaved_commits.is_empty() && self.changed_paths.is_empty() && self.unsnapshotted_paths.is_empty()
+    }
+}
+
+/// The single clean-vs-unsaved rule called by every workspace-removal path:
+/// a workspace is clean only when BOTH hold:
+/// 1. There is no commit between base and head that no branch or bookmark names,
+///    leaving out only jj's own undescribed single-parent non-conflicted
+///    working-copy commit when it changes nothing or only unmodified generated
+///    files (`is_unmodified`).
+/// 2. Git's or jj's own status lists no changed or untracked path, leaving out
+///    only unmodified generated files (`is_unmodified`).
+pub(crate) fn evaluate_workspace<G>(facts: &WorkspaceFacts, is_unmodified: G) -> EvaluatedWorkspace
+where
+    G: Fn(&str) -> bool,
+{
+    let unsnapshotted_paths: Vec<String> =
+        facts.unsnapshotted_paths.iter().filter(|p| !is_unmodified(p)).cloned().collect();
+    let changed_paths: Vec<String> = facts.status_paths.iter().filter(|p| !is_unmodified(p)).cloned().collect();
+    let mut unsaved_commits = Vec::new();
+    let mut keep_jj_wc = false;
+    for commit in &facts.unbranched_commits {
+        let leave_out =
+            commit.can_leave_out_if_generated_only && commit.wc_changed_paths.iter().all(|p| is_unmodified(p));
+        if !leave_out {
+            if commit.is_jj_working_copy {
+                keep_jj_wc = true;
+            }
+            unsaved_commits.push(StrandedCommit { id: commit.id.clone(), summary: commit.summary.clone() });
+        }
+    }
+    let include_working_copy = !changed_paths.is_empty() || keep_jj_wc;
+    EvaluatedWorkspace { unsaved_commits, changed_paths, unsnapshotted_paths, include_working_copy }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct UnsavedWork {
-    meaningful: Vec<String>,
-    unbranched: Vec<StrandedCommit>,
+    changed_paths: Vec<String>,
+    commits: Vec<StrandedCommit>,
     stranded: Vec<StrandedCommit>,
+    include_working_copy: bool,
     state: Option<String>,
 }
 
-fn keep_workspace_err(ws_display: &str, action: &str, err: &anyhow::Error) -> anyhow::Error {
-    anyhow::anyhow!("{action} {ws_display}: {} (the workspace was kept)", sanitize_single_line(&err.to_string()))
+impl UnsavedWork {
+    fn has_unsaved(&self) -> bool {
+        !self.changed_paths.is_empty() || !self.commits.is_empty() || !self.stranded.is_empty()
+    }
 }
 
-fn unknown_err(ws_display: &str, action: &str, err: &anyhow::Error) -> SaveVerdict {
-    SaveVerdict::Unknown(keep_workspace_err(ws_display, action, err).to_string())
+fn unknown_err(ws_display: &str, action: &str, reason: impl std::fmt::Display) -> SaveVerdict {
+    SaveVerdict::Unknown(format!(
+        "{action} {ws_display}: {} (the workspace was kept)",
+        sanitize_single_line(&reason.to_string())
+    ))
+}
+
+fn check_or_default<T: Default>(
+    res: Result<T>,
+    fail_closed: bool,
+    ws_display: &str,
+    action: &str,
+) -> std::result::Result<T, SaveVerdict> {
+    match res {
+        Ok(v) => Ok(v),
+        Err(err) if fail_closed => Err(unknown_err(ws_display, action, err)),
+        Err(_) => Ok(T::default()),
+    }
 }
 
 fn inspect_unsaved<G>(
     target: &TeardownTarget<'_>,
     base: &str,
     vcs: &dyn Vcs,
-    is_ignored_generated: &G,
+    is_unmodified: &G,
     fail_closed: bool,
 ) -> std::result::Result<UnsavedWork, SaveVerdict>
 where
     G: Fn(&str) -> bool,
 {
     let ws_display = sanitize_single_line(&target.ws_dir.display().to_string());
-    if fail_closed && let Err(err) = vcs.record_working_copy(target.ws_dir) {
-        return Err(unknown_err(&ws_display, "cannot record workspace", &err));
-    }
-    let state = if fail_closed {
-        match vcs.workspace_state(target.ws_id, target.project_dir, target.ws_dir) {
-            Ok(state) => Some(state),
-            Err(err) => return Err(unknown_err(&ws_display, "cannot check unsaved work in workspace", &err)),
-        }
+    let (unsnapshotted, state) = if fail_closed {
+        let unsnapshotted = vcs
+            .record_working_copy(target.ws_dir)
+            .map_err(|e| unknown_err(&ws_display, "cannot record workspace", e))?;
+        let state = vcs
+            .workspace_state(target.ws_id, target.project_dir, target.ws_dir)
+            .map_err(|e| unknown_err(&ws_display, "cannot check unsaved work in workspace", e))?;
+        (unsnapshotted, Some(state))
     } else {
-        None
+        (Vec::new(), None)
     };
-    let changed = match vcs.changed_files(target.ws_id, base, target.project_dir, target.ws_dir) {
-        Ok(files) => files,
-        Err(err) if fail_closed => {
-            return Err(unknown_err(&ws_display, "cannot check unsaved work in workspace", &err))
-        }
-        Err(_) => Vec::new(),
-    };
-    let meaningful = changed.into_iter().filter(|f| !is_ignored_generated(f)).collect();
-    let unbranched = match vcs.unbranched_empty_commits(target.ws_id, base, target.project_dir, target.ws_dir) {
-        Ok(commits) => commits,
-        Err(err) if fail_closed => {
-            return Err(unknown_err(&ws_display, "cannot check unsaved work in workspace", &err))
-        }
-        Err(_) => Vec::new(),
-    };
-    let stranded = match vcs.stranded_work(target.ws_id, base, target.project_dir, target.ws_dir) {
-        Ok(commits) => commits,
-        Err(err) if fail_closed => {
-            return Err(unknown_err(&ws_display, "cannot check unsaved work in workspace", &err))
-        }
-        Err(_) => Vec::new(),
-    };
-    Ok(UnsavedWork { meaningful, unbranched, stranded, state })
+    let mut facts = check_or_default(
+        vcs.inspect_workspace(target.ws_id, base, target.project_dir, target.ws_dir),
+        fail_closed,
+        &ws_display,
+        "cannot check unsaved work in workspace",
+    )?;
+    facts.unsnapshotted_paths.extend(unsnapshotted);
+    let eval = evaluate_workspace(&facts, is_unmodified);
+    if fail_closed && !eval.unsnapshotted_paths.is_empty() {
+        let joined: Vec<String> = eval
+            .unsnapshotted_paths
+            .iter()
+            .map(|p| sanitize_single_line(p))
+            .map(|p| if p.is_empty() { "(whitespace path)".to_string() } else { p })
+            .collect();
+        return Err(unknown_err(
+            &ws_display,
+            "cannot record workspace",
+            format!("untracked files not snapshotted by jj: {}", joined.join(", ")),
+        ));
+    }
+    let stranded = check_or_default(
+        vcs.stranded_work(target.ws_id, base, target.project_dir, target.ws_dir),
+        fail_closed,
+        &ws_display,
+        "cannot check unsaved work in workspace",
+    )?;
+    Ok(UnsavedWork {
+        changed_paths: eval.changed_paths,
+        commits: eval.unsaved_commits,
+        stranded,
+        include_working_copy: eval.include_working_copy,
+        state,
+    })
 }
 
 fn print_unsaved_banner(work: &UnsavedWork) {
     eprintln!("Workspace has unsaved work that won't survive teardown:");
-    for f in &work.meaningful {
+    for f in &work.changed_paths {
         eprintln!("    changed:  {}", sanitize_single_line(f));
     }
-    for c in &work.unbranched {
+    for c in &work.commits {
         eprintln!("    commit:   {}", c.display_line());
     }
     for s in &work.stranded {
@@ -134,28 +210,20 @@ fn save_all(
 ) -> std::result::Result<(Vec<String>, Vec<String>), SaveVerdict> {
     let mut saved = Vec::new();
     let mut notices = Vec::new();
-    let save_stack = !work.meaningful.is_empty() || !work.unbranched.is_empty();
+    let save_stack = !work.changed_paths.is_empty() || !work.commits.is_empty();
     if save_stack {
         let notice = vcs
-            .save_work(target.ws_id, base, target.project_dir, target.ws_dir)
-            .map_err(|err| unknown_err(ws_display, "cannot save workspace", &err))?;
+            .save_work(target.ws_id, base, target.project_dir, target.ws_dir, work.include_working_copy)
+            .map_err(|err| unknown_err(ws_display, "cannot save workspace", err))?;
         saved.push(format!("workon/{}", target.ws_id));
         notices.push(notice);
     }
     for commit in &work.stranded {
         let notice = vcs
             .save_stranded(target.project_dir, target.ws_id, &commit.id)
-            .map_err(|err| unknown_err(ws_display, "cannot save workspace", &err))?;
+            .map_err(|err| unknown_err(ws_display, "cannot save workspace", err))?;
         saved.push(format!("workon/{}-{}", target.ws_id, commit.id));
         notices.push(notice);
-    }
-    let expected = usize::from(save_stack) + work.stranded.len();
-    if saved.len() != expected {
-        return Err(unknown_err(
-            ws_display,
-            "cannot save workspace",
-            &anyhow::anyhow!("saved target count mismatch ({} != {expected})", saved.len()),
-        ));
     }
     Ok((saved, notices))
 }
@@ -202,7 +270,7 @@ fn resolve_target_base<'a>(
         return Err(unknown_err(
             ws_display,
             "cannot check unsaved work in workspace",
-            &anyhow::anyhow!("{}: {reason}", crate::generated::WORKON_JSON),
+            format!("{}: {reason}", crate::generated::WORKON_JSON),
         ));
     }
     Ok(None)
@@ -220,77 +288,65 @@ where
     G: Fn(&str) -> bool,
     F: FnOnce(&str) -> Result<bool>,
 {
+    match resolve_inner(target, save, vcs, is_ignored_generated, ask_save) {
+        Ok(verdict) | Err(verdict) => verdict,
+    }
+}
+
+fn resolve_inner<G, F>(
+    target: &TeardownTarget<'_>,
+    save: &SaveMode,
+    vcs: &dyn Vcs,
+    is_ignored_generated: G,
+    ask_save: F,
+) -> std::result::Result<SaveVerdict, SaveVerdict>
+where
+    G: Fn(&str) -> bool,
+    F: FnOnce(&str) -> Result<bool>,
+{
     let ws_display = sanitize_single_line(&target.ws_dir.display().to_string());
     let mut recovered_base = None;
-    let base = match resolve_target_base(target, save, vcs, &ws_display, &mut recovered_base) {
-        Ok(Some(base)) => base,
-        Ok(None) => {
-            eprintln!("Warning: no recorded base commit; skipping unsaved-work detection.");
-            return SaveVerdict::NothingToSave;
-        }
-        Err(verdict) => return verdict,
+    let Some(base) = resolve_target_base(target, save, vcs, &ws_display, &mut recovered_base)? else {
+        eprintln!("Warning: no recorded base commit; skipping unsaved-work detection.");
+        return Ok(SaveVerdict::NothingToSave);
     };
 
     if !save.preserves_work() {
         if let Ok(work) = inspect_unsaved(target, base, vcs, &is_ignored_generated, false)
-            && (!work.meaningful.is_empty() || !work.unbranched.is_empty() || !work.stranded.is_empty())
+            && work.has_unsaved()
         {
             print_unsaved_banner(&work);
             eprintln!("Not saved. Recover later with: jj log");
         }
-        return SaveVerdict::NothingToSave;
+        return Ok(SaveVerdict::NothingToSave);
     }
 
-    let work = match inspect_unsaved(target, base, vcs, &is_ignored_generated, true) {
-        Ok(work) => work,
-        Err(verdict_err) => return verdict_err,
-    };
-
+    let work = inspect_unsaved(target, base, vcs, &is_ignored_generated, true)?;
     let is_prompt = matches!(save, SaveMode::Prompt);
-    let has_unsaved = !work.meaningful.is_empty() || !work.unbranched.is_empty() || !work.stranded.is_empty();
+    let has_unsaved = work.has_unsaved();
 
     if is_prompt && has_unsaved {
         print_unsaved_banner(&work);
-        let save_it = match ask_save(target.ws_id) {
-            Ok(yes) => yes,
-            Err(err) => return unknown_err(&ws_display, "cannot save workspace", &err),
-        };
-        let rechecked = match inspect_unsaved(target, base, vcs, &is_ignored_generated, true) {
-            Ok(rechecked) => rechecked,
-            Err(verdict_err) => return verdict_err,
-        };
+        let save_it = ask_save(target.ws_id).map_err(|err| unknown_err(&ws_display, "cannot save workspace", err))?;
+        let rechecked = inspect_unsaved(target, base, vcs, &is_ignored_generated, true)?;
         if rechecked != work {
-            return unknown_err(
+            return Err(unknown_err(
                 &ws_display,
                 "cannot save workspace",
-                &anyhow::anyhow!("workspace changed while waiting for confirmation"),
-            );
+                "workspace changed while waiting for confirmation",
+            ));
         }
         if !save_it {
             eprintln!("Not saved. Recover later with: jj log");
-            return SaveVerdict::NothingToSave;
+            return Ok(SaveVerdict::NothingToSave);
         }
     }
 
-    let (saved, notices) = if has_unsaved {
-        match save_all(&work, target, base, vcs, &ws_display) {
-            Ok(res) => res,
-            Err(verdict_err) => return verdict_err,
-        }
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    let (saved, notices) =
+        if has_unsaved { save_all(&work, target, base, vcs, &ws_display)? } else { (Vec::new(), Vec::new()) };
 
-    let final_check = match inspect_unsaved(target, base, vcs, &is_ignored_generated, true) {
-        Ok(final_check) => final_check,
-        Err(verdict_err) => return verdict_err,
-    };
-    if !final_check.meaningful.is_empty() || !final_check.unbranched.is_empty() || !final_check.stranded.is_empty() {
-        return unknown_err(
-            &ws_display,
-            "cannot save workspace",
-            &anyhow::anyhow!("unsaved work still remains in workspace"),
-        );
+    if inspect_unsaved(target, base, vcs, &is_ignored_generated, true)?.has_unsaved() {
+        return Err(unknown_err(&ws_display, "cannot save workspace", "unsaved work still remains in workspace"));
     }
 
     if !is_prompt && has_unsaved {
@@ -302,11 +358,7 @@ where
             eprintln!("{clean}");
         }
     }
-    if saved.is_empty() {
-        SaveVerdict::NothingToSave
-    } else {
-        SaveVerdict::Saved(saved)
-    }
+    Ok(if saved.is_empty() { SaveVerdict::NothingToSave } else { SaveVerdict::Saved(saved) })
 }
 
 /// Default-yes answer: empty input (bare Enter, or EOF from a closed
@@ -340,7 +392,10 @@ pub(crate) fn should_save(save: &SaveMode, ws_id: &str) -> Result<bool> {
 mod tests {
     use std::sync::Mutex;
 
+    use proptest::prelude::*;
+
     use super::*;
+    use crate::vcs::StackCommit;
 
     #[test]
     fn is_affirmative_defaults_to_yes() {
@@ -375,11 +430,10 @@ mod tests {
     }
 
     struct StubVcs {
-        record_err: Option<&'static str>,
+        record_res: Mutex<Vec<Result<Vec<String>>>>,
         save_err: Option<&'static str>,
         state_seq: Mutex<Vec<Result<String>>>,
-        changed_seq: Mutex<Vec<Result<Vec<String>>>>,
-        unbranched_seq: Mutex<Vec<Result<Vec<StrandedCommit>>>>,
+        facts_seq: Mutex<Vec<Result<WorkspaceFacts>>>,
         stranded_seq: Mutex<Vec<Result<Vec<StrandedCommit>>>>,
     }
 
@@ -387,15 +441,18 @@ mod tests {
         fn new(
             record_err: Option<&'static str>,
             save_err: Option<&'static str>,
-            changed_seq: Vec<Result<Vec<String>>>,
+            facts_seq: Vec<Result<WorkspaceFacts>>,
             stranded_seq: Vec<Result<Vec<StrandedCommit>>>,
         ) -> Self {
+            let rec = match record_err {
+                Some(msg) => vec![Err(anyhow::anyhow!("{msg}"))],
+                None => vec![Ok(Vec::new())],
+            };
             Self {
-                record_err,
+                record_res: Mutex::new(rec),
                 save_err,
                 state_seq: Mutex::new(vec![Ok("state-1".into())]),
-                changed_seq: Mutex::new(changed_seq),
-                unbranched_seq: Mutex::new(vec![Ok(vec![])]),
+                facts_seq: Mutex::new(facts_seq),
                 stranded_seq: Mutex::new(stranded_seq),
             }
         }
@@ -404,10 +461,22 @@ mod tests {
             self.state_seq = Mutex::new(states);
             self
         }
+    }
 
-        fn with_unbranched(mut self, seq: Vec<Result<Vec<StrandedCommit>>>) -> Self {
-            self.unbranched_seq = Mutex::new(seq);
-            self
+    fn status_facts(paths: &[&str]) -> WorkspaceFacts {
+        WorkspaceFacts { status_paths: paths.iter().map(|s| (*s).to_string()).collect(), ..Default::default() }
+    }
+
+    fn commit_facts(summary: &str) -> WorkspaceFacts {
+        WorkspaceFacts {
+            unbranched_commits: vec![StackCommit {
+                id: "abc12345".into(),
+                summary: summary.into(),
+                is_jj_working_copy: false,
+                can_leave_out_if_generated_only: false,
+                wc_changed_paths: Vec::new(),
+            }],
+            ..Default::default()
         }
     }
 
@@ -432,29 +501,20 @@ mod tests {
             Ok("base".into())
         }
         fn pre_copy_sync(&self, _: &Path) {}
-        fn record_working_copy(&self, _: &Path) -> Result<()> {
-            match self.record_err {
-                Some(msg) => anyhow::bail!("{msg}"),
-                None => Ok(()),
-            }
+        fn record_working_copy(&self, _: &Path) -> Result<Vec<String>> {
+            next_seq(&self.record_res)
         }
         fn workspace_state(&self, _: &str, _: &Path, _: &Path) -> Result<String> {
             next_seq(&self.state_seq)
         }
-        fn changed_files(&self, _: &str, _: &str, _: &Path, _: &Path) -> Result<Vec<String>> {
-            next_seq(&self.changed_seq)
-        }
-        fn unbranched_empty_commits(&self, _: &str, _: &str, _: &Path, _: &Path) -> Result<Vec<StrandedCommit>> {
-            next_seq(&self.unbranched_seq)
+        fn inspect_workspace(&self, _: &str, _: &str, _: &Path, _: &Path) -> Result<WorkspaceFacts> {
+            next_seq(&self.facts_seq)
         }
         fn stranded_work(&self, _: &str, _: &str, _: &Path, _: &Path) -> Result<Vec<StrandedCommit>> {
             next_seq(&self.stranded_seq)
         }
-        fn save_work(&self, _: &str, _: &str, _: &Path, _: &Path) -> Result<String> {
-            match self.save_err {
-                Some(msg) => anyhow::bail!("{msg}"),
-                None => Ok("Bookmarked as workon/ws-1".into()),
-            }
+        fn save_work(&self, _: &str, _: &str, _: &Path, _: &Path, _: bool) -> Result<String> {
+            self.save_err.map_or_else(|| Ok("Bookmarked as workon/ws-1".into()), |msg| anyhow::bail!("{msg}"))
         }
         fn forget_workspace(&self, _: &str, _: &Path, _: &Path) -> Result<()> {
             Ok(())
@@ -466,11 +526,11 @@ mod tests {
     fn resolve_unsaved_work_fails_closed_and_verifies_post_save() {
         let dir = Path::new("ws-test");
         let no_base = TeardownTarget { ws_id: "ws-1", base: None, project_dir: dir, ws_dir: dir };
-        let vcs_err = StubVcs::new(Some("boom"), None, vec![Ok(vec![])], vec![Ok(vec![])]);
+        let vcs_err = StubVcs::new(Some("boom"), None, vec![Ok(WorkspaceFacts::default())], vec![Ok(vec![])]);
         assert_eq!(resolve_unsaved_work(&no_base, &SaveMode::Save, &vcs_err), SaveVerdict::NothingToSave);
 
         let with_base = TeardownTarget { ws_id: "ws-1", base: Some("abc"), project_dir: dir, ws_dir: dir };
-        let rec_vcs = StubVcs::new(Some("line1\nline2"), None, vec![Ok(vec![])], vec![Ok(vec![])]);
+        let rec_vcs = StubVcs::new(Some("line1\nline2"), None, vec![Ok(WorkspaceFacts::default())], vec![Ok(vec![])]);
         assert_eq!(
             resolve_unsaved_work(&with_base, &SaveMode::Save, &rec_vcs),
             SaveVerdict::Unknown("cannot record workspace ws-test: line1 line2 (the workspace was kept)".into())
@@ -479,7 +539,7 @@ mod tests {
         // State computation failure -> fails closed and keeps workspace.
         assert_eq!(resolve_unsaved_work(&with_base, &SaveMode::NoSave, &rec_vcs), SaveVerdict::NothingToSave);
 
-        let save_fail = StubVcs::new(None, Some("disk full"), vec![Ok(vec!["file.txt".into()])], vec![Ok(vec![])]);
+        let save_fail = StubVcs::new(None, Some("disk full"), vec![Ok(status_facts(&["file.txt"]))], vec![Ok(vec![])]);
         assert_eq!(
             resolve_unsaved_work(&with_base, &SaveMode::Save, &save_fail),
             SaveVerdict::Unknown("cannot save workspace ws-test: disk full (the workspace was kept)".into())
@@ -489,7 +549,7 @@ mod tests {
         let left_dirty = StubVcs::new(
             None,
             None,
-            vec![Ok(vec!["file.txt".into()]), Ok(vec!["late.txt".into()])],
+            vec![Ok(status_facts(&["file.txt"])), Ok(status_facts(&["late.txt"]))],
             vec![Ok(vec![]), Ok(vec![])],
         );
         assert_eq!(
@@ -504,7 +564,7 @@ mod tests {
         let prompt_race = StubVcs::new(
             None,
             None,
-            vec![Ok(vec!["first.txt".into()]), Ok(vec!["first.txt".into(), "late.txt".into()])],
+            vec![Ok(status_facts(&["first.txt"])), Ok(status_facts(&["first.txt", "late.txt"]))],
             vec![Ok(vec![]), Ok(vec![])],
         );
         assert_eq!(
@@ -516,7 +576,8 @@ mod tests {
         );
 
         // Stranded check error -> fails closed.
-        let stranded_fail = StubVcs::new(None, None, vec![Ok(vec![])], vec![Err(anyhow::anyhow!("corrupt op log"))]);
+        let stranded_fail =
+            StubVcs::new(None, None, vec![Ok(WorkspaceFacts::default())], vec![Err(anyhow::anyhow!("corrupt op log"))]);
         assert_eq!(
             resolve_unsaved_work(&with_base, &SaveMode::Save, &stranded_fail),
             SaveVerdict::Unknown(
@@ -525,8 +586,12 @@ mod tests {
         );
 
         // Clean save + clean post-save verification -> Saved.
-        let ok_save =
-            StubVcs::new(None, None, vec![Ok(vec!["file.txt".into()]), Ok(vec![])], vec![Ok(vec![]), Ok(vec![])]);
+        let ok_save = StubVcs::new(
+            None,
+            None,
+            vec![Ok(status_facts(&["file.txt"])), Ok(WorkspaceFacts::default())],
+            vec![Ok(vec![]), Ok(vec![])],
+        );
         assert_eq!(
             resolve_unsaved_work(&with_base, &SaveMode::Save, &ok_save),
             SaveVerdict::Saved(vec!["workon/ws-1".into()])
@@ -536,7 +601,7 @@ mod tests {
         let clean_prompt = StubVcs::new(
             None,
             None,
-            vec![Ok(vec!["a.txt".into()]), Ok(vec!["a.txt".into()])],
+            vec![Ok(status_facts(&["a.txt"])), Ok(status_facts(&["a.txt"]))],
             vec![Ok(vec![]), Ok(vec![])],
         );
         assert_eq!(
@@ -546,7 +611,7 @@ mod tests {
         let prompt_race_decline = StubVcs::new(
             None,
             None,
-            vec![Ok(vec!["first.txt".into()]), Ok(vec!["first.txt".into(), "late.txt".into()])],
+            vec![Ok(status_facts(&["first.txt"])), Ok(status_facts(&["first.txt", "late.txt"]))],
             vec![Ok(vec![]), Ok(vec![])],
         );
         assert_eq!(
@@ -570,7 +635,7 @@ mod tests {
     fn resolve_unsaved_work_rejects_state_mismatch_and_state_error() {
         let dir = Path::new("ws-test");
         let with_base = TeardownTarget { ws_id: "ws-1", base: Some("abc"), project_dir: dir, ws_dir: dir };
-        let state_err = StubVcs::new(None, None, vec![Ok(vec![])], vec![Ok(vec![])])
+        let state_err = StubVcs::new(None, None, vec![Ok(WorkspaceFacts::default())], vec![Ok(vec![])])
             .with_states(vec![Err(anyhow::anyhow!("unreadable file"))]);
         assert_eq!(
             resolve_unsaved_work(&with_base, &SaveMode::Save, &state_err),
@@ -583,7 +648,7 @@ mod tests {
             let content_edit = StubVcs::new(
                 None,
                 None,
-                vec![Ok(vec!["notes.txt".into()]), Ok(vec!["notes.txt".into()])],
+                vec![Ok(status_facts(&["notes.txt"])), Ok(status_facts(&["notes.txt"]))],
                 vec![Ok(vec![]), Ok(vec![])],
             )
             .with_states(vec![Ok("draft-1".into()), Ok("final-version".into())]);
@@ -604,15 +669,17 @@ mod tests {
     }
 
     #[test]
-    fn resolve_unsaved_work_saves_unbranched_empty_commit() {
+    fn resolve_unsaved_work_saves_unbranched_commit() {
         let dir = Path::new("ws-test");
         let with_base = TeardownTarget { ws_id: "ws-1", base: Some("abc"), project_dir: dir, ws_dir: dir };
-        let empty_commit = StubVcs::new(None, None, vec![Ok(vec![])], vec![Ok(vec![])]).with_unbranched(vec![
-            Ok(vec![StrandedCommit { id: "abc12345".into(), summary: "wip note".into() }]),
-            Ok(vec![]),
-        ]);
+        let commit_only = StubVcs::new(
+            None,
+            None,
+            vec![Ok(commit_facts("wip note")), Ok(WorkspaceFacts::default())],
+            vec![Ok(vec![]), Ok(vec![])],
+        );
         assert_eq!(
-            resolve_unsaved_work(&with_base, &SaveMode::Save, &empty_commit),
+            resolve_unsaved_work(&with_base, &SaveMode::Save, &commit_only),
             SaveVerdict::Saved(vec!["workon/ws-1".into()])
         );
     }
@@ -625,12 +692,51 @@ mod tests {
         let dirty_meta = StubVcs::new(
             None,
             None,
-            vec![Ok(vec![crate::generated::WORKON_JSON.into()]), Ok(vec![])],
+            vec![Ok(status_facts(&[crate::generated::WORKON_JSON])), Ok(WorkspaceFacts::default())],
             vec![Ok(vec![]), Ok(vec![])],
         );
         assert_eq!(
             resolve_unsaved_work(&target, &SaveMode::Save, &dirty_meta),
             SaveVerdict::Saved(vec!["workon/ws-1".into()])
         );
+    }
+
+    proptest! {
+        #[test]
+        fn workspace_is_clean_only_when_unbranched_commits_and_status_have_nothing_beyond_unmodified_generated(
+            has_parent in any::<bool>(),
+            wc_present in any::<bool>(),
+            wc_leavable in any::<bool>(),
+            wc_user in any::<bool>(),
+            status_user in any::<bool>(),
+            unsnap_user in any::<bool>(),
+            with_gen in any::<bool>(),
+        ) {
+            let gen_name = ".workon.json";
+            let mut facts = WorkspaceFacts::default();
+            let mk = |id: &str, summary: &str, is_wc, leavable, wc_changed_paths| StackCommit {
+                id: id.into(), summary: summary.into(), is_jj_working_copy: is_wc,
+                can_leave_out_if_generated_only: leavable, wc_changed_paths,
+            };
+            if has_parent {
+                facts.unbranched_commits.push(mk("11111111", "step 1", false, false, Vec::new()));
+            }
+            if wc_present {
+                let paths = with_gen.then(|| gen_name.into()).into_iter().chain(wc_user.then(|| "foo.txt".into())).collect();
+                facts.unbranched_commits.push(mk("22222222", "(no description set)", true, wc_leavable, paths));
+            }
+            if with_gen {
+                facts.status_paths.push(gen_name.into());
+                facts.unsnapshotted_paths.push(gen_name.into());
+            }
+            if status_user { facts.status_paths.push("bar.txt".into()); }
+            if unsnap_user { facts.unsnapshotted_paths.push("untracked.txt".into()); }
+
+            let eval = evaluate_workspace(&facts, |p| p == gen_name);
+            let wc_unsaved = wc_present && (!wc_leavable || wc_user);
+            let clean = !has_parent && !wc_unsaved && !status_user && !unsnap_user;
+            prop_assert_eq!(eval.is_clean(), clean);
+            prop_assert_eq!(eval.include_working_copy, wc_unsaved || status_user);
+        }
     }
 }

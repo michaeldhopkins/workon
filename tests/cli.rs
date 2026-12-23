@@ -3010,20 +3010,35 @@ fn destroy_respects_git_core_excludes_file_when_clean_and_dirty() {
 }
 
 fn non_colocated_jj_world(bin: &Path) -> (World, PathBuf) {
+    non_colocated_jj_world_with(bin, &[("README.md", "hi\n")], false)
+}
+
+fn non_colocated_jj_world_with(bin: &Path, seed_files: &[(&str, &str)], with_side: bool) -> (World, PathBuf) {
     let world = World::new();
     world.stubs.set("jj", &format!("exec '{}' \"$@\"", bin.display()));
     let bare = world.path().join("origin.git");
     let seed = world.path().join("seed");
     world.git(&world.path(), &["init", "-q", "--bare", "--initial-branch=main", bare.to_str().unwrap()]);
     world.git(&world.path(), &["clone", "-q", bare.to_str().unwrap(), seed.to_str().unwrap()]);
-    std::fs::write(seed.join("README.md"), "hi\n").unwrap();
-    world.git(&seed, &["add", "README.md"]);
+    for (rel, body) in seed_files {
+        std::fs::write(seed.join(rel), body).unwrap();
+    }
+    world.git(&seed, &["add", "-A"]);
     world.git(&seed, &["commit", "-q", "-m", "init"]);
     world.git(&seed, &["push", "-q", "origin", "main"]);
-
+    if with_side {
+        world.git(&seed, &["checkout", "-q", "-b", "side"]);
+        std::fs::write(seed.join("side.txt"), "from side\n").unwrap();
+        world.git(&seed, &["add", "side.txt"]);
+        world.git(&seed, &["commit", "-q", "-m", "side"]);
+        world.git(&seed, &["push", "-q", "origin", "side"]);
+    }
     let proj = world.path().join("proj");
     jj_in(&world, &world.path(), &["git", "clone", "--no-colocate", bare.to_str().unwrap(), proj.to_str().unwrap()]);
     jj_in(&world, &proj, &["bookmark", "track", "main@origin"]);
+    if with_side {
+        jj_in(&world, &proj, &["bookmark", "track", "side@origin"]);
+    }
     assert!(!proj.join(".git").exists(), "expected non-colocated jj repo");
     (world, proj)
 }
@@ -3429,4 +3444,358 @@ fn destroy_keeps_workspace_when_state_cannot_be_computed() {
         assert!(res.stdout.is_empty());
         assert!(ws_dir.join("notes.txt").is_file());
     }
+}
+
+fn destroy_json(world: &World, proj: &Path, ws_dir: &Path, ctx: &str) -> serde_json::Value {
+    let out = world.workon(proj).args(["destroy", ws_dir.to_str().unwrap(), "--json"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{ctx}: destroy failed stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_removed_soon(ws_dir);
+    serde_json::from_slice(&out.stdout).expect("destroy --json")
+}
+
+/// Round 3 Finding 1 (jj): in a non-colocated jj workspace with `auto-track = "all()"`,
+/// `.workon.json` in `base..@` must not mask `@-` when `@` reverts a file added in `@-`.
+#[test]
+fn finding_1_jj_unmodified_workon_json_does_not_mask_reverted_commit() {
+    let Some(bin) = jj_bin() else { return };
+    let (world, proj) = non_colocated_jj_world(&bin);
+    let info = create_json(&world, &proj, "f1-jj");
+    let (ws_id, ws_dir) = (info["ws_id"].as_str().unwrap(), PathBuf::from(info["path"].as_str().unwrap()));
+
+    std::fs::write(ws_dir.join("foo.txt"), "step 1 work\n").unwrap();
+    jj_in(&world, &ws_dir, &["commit", "-m", "step 1"]);
+    std::fs::remove_file(ws_dir.join("foo.txt")).unwrap();
+    jj_in(&world, &ws_dir, &["status"]);
+
+    let bookmark = format!("workon/{ws_id}");
+    let report = destroy_json(&world, &proj, &ws_dir, "finding 1 jj");
+    assert_eq!(report["saved"], serde_json::json!([bookmark]), "{report}");
+    let log = jj_in(
+        &world,
+        &proj,
+        &[
+            "--ignore-working-copy",
+            "--no-pager",
+            "log",
+            "--no-graph",
+            "-r",
+            &format!("ancestors({bookmark})"),
+            "-T",
+            "description.first_line() ++ \"\\n\"",
+        ],
+    );
+    assert!(log.lines().any(|l| l == "step 1"), "lost step 1 commit: {log}");
+    assert_eq!(
+        jj_in(
+            &world,
+            &proj,
+            &["--ignore-working-copy", "--no-pager", "file", "show", "foo.txt", "-r", &format!("{bookmark}-")]
+        ),
+        "step 1 work\n"
+    );
+}
+
+/// Round 3 Finding 1 (git): committing unmodified generated `.env.testing` must not
+/// mask a subsequent empty commit on detached HEAD.
+#[test]
+fn finding_1_git_unmodified_env_testing_does_not_mask_empty_commit() {
+    let world = World::new();
+    let proj = world.project(&[
+        ("artisan", "#!/usr/bin/env php\n"),
+        ("phpunit.xml", "<env name=\"DB_CONNECTION\" value=\"pgsql\"/>\n"),
+        (".env.testing", "APP_ENV=testing\n"),
+    ]);
+    let info = create_json(&world, &proj, "f1-git");
+    let (ws_id, ws_dir) = (info["ws_id"].as_str().unwrap(), PathBuf::from(info["path"].as_str().unwrap()));
+
+    world.git(&ws_dir, &["commit", "-q", "-a", "-m", "temp"]);
+    world.git(&ws_dir, &["commit", "-q", "--allow-empty", "-m", "wip note"]);
+
+    let branch = format!("workon/{ws_id}");
+    let report = destroy_json(&world, &proj, &ws_dir, "finding 1 git");
+    assert_eq!(report["saved"], serde_json::json!([branch]), "{report}");
+    assert_eq!(world.git(&proj, &["log", "-1", "--format=%s", &branch]).trim(), "wip note");
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TableBackend {
+    Git,
+    JjColocated,
+    JjNotColocated,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TableCase {
+    EmptyCommit,
+    RevertedCommit,
+    Merge,
+    GeneratedFileCommitted,
+    GeneratedFileEdited,
+    UntrackedFile,
+}
+
+fn setup_table_repo(backend: TableBackend, case: TableCase) -> Option<(World, PathBuf, String, PathBuf)> {
+    let needs_laravel = matches!(case, TableCase::GeneratedFileCommitted | TableCase::GeneratedFileEdited);
+    let needs_side = matches!(case, TableCase::Merge);
+    let mut seed = vec![("README.md", "base\n"), (".gitignore", "*.ignored\n")];
+    if needs_laravel {
+        seed.extend([
+            ("artisan", "#!/usr/bin/env php\n"),
+            ("phpunit.xml", "<env name=\"DB_CONNECTION\" value=\"pgsql\"/>\n"),
+            (".env.testing", "APP_ENV=testing\n"),
+        ]);
+    }
+    let (world, proj) = if backend == TableBackend::JjNotColocated {
+        non_colocated_jj_world_with(&jj_bin()?, &seed, needs_side)
+    } else {
+        let world = World::new();
+        let proj = world.project(&seed);
+        if needs_side {
+            world.git(&proj, &["checkout", "-q", "-b", "side"]);
+            std::fs::write(proj.join("side.txt"), "from side\n").unwrap();
+            world.git(&proj, &["add", "side.txt"]);
+            world.git(&proj, &["commit", "-q", "-m", "side"]);
+            world.git(&proj, &["checkout", "-q", "main"]);
+            world.git(&proj, &["push", "-q", "origin", "side"]);
+        }
+        if backend == TableBackend::JjColocated {
+            let bin = jj_bin()?;
+            world.stubs.set("jj", &format!("exec '{}' \"$@\"", bin.display()));
+            jj_in(&world, &proj, &["git", "init", "--colocate"]);
+            jj_in(&world, &proj, &["bookmark", "track", "main@origin"]);
+            if needs_side {
+                jj_in(&world, &proj, &["bookmark", "track", "side@origin"]);
+            }
+        }
+        (world, proj)
+    };
+    let info = create_json(&world, &proj, "tbl");
+    Some((world, proj, info["ws_id"].as_str().unwrap().into(), PathBuf::from(info["path"].as_str().unwrap())))
+}
+
+fn apply_table_case(world: &World, ws_dir: &Path, backend: TableBackend, clean: bool, case: TableCase) {
+    let is_jj = backend != TableBackend::Git;
+    if backend == TableBackend::JjNotColocated
+        && matches!(case, TableCase::EmptyCommit | TableCase::RevertedCommit | TableCase::Merge)
+    {
+        jj_in(world, ws_dir, &["commit", "-m", "setup-meta"]);
+        jj_in(world, ws_dir, &["bookmark", "set", "setup-meta", "-r", "@-"]);
+    }
+    match (is_jj, case) {
+        (false, TableCase::EmptyCommit) => {
+            if clean {
+                world.git(ws_dir, &["checkout", "-q", "-b", "saved-empty"]);
+            }
+            world.git(ws_dir, &["commit", "-q", "--allow-empty", "-m", "empty wip"]);
+        }
+        (true, TableCase::EmptyCommit) => {
+            jj_in(world, ws_dir, &["commit", "-m", "empty wip"]);
+            if clean {
+                jj_in(world, ws_dir, &["bookmark", "set", "saved-empty", "-r", "@-"]);
+            }
+        }
+        (false, TableCase::RevertedCommit) => {
+            if clean {
+                world.git(ws_dir, &["checkout", "-q", "-b", "saved-rev"]);
+            }
+            std::fs::write(ws_dir.join("rev.txt"), "v1\n").unwrap();
+            world.git(ws_dir, &["add", "rev.txt"]);
+            world.git(ws_dir, &["commit", "-q", "-m", "add rev"]);
+            world.git(ws_dir, &["rm", "-q", "rev.txt"]);
+            world.git(ws_dir, &["commit", "-q", "-m", "revert rev"]);
+        }
+        (true, TableCase::RevertedCommit) => {
+            std::fs::write(ws_dir.join("rev.txt"), "v1\n").unwrap();
+            jj_in(world, ws_dir, &["commit", "-m", "add rev"]);
+            std::fs::remove_file(ws_dir.join("rev.txt")).unwrap();
+            jj_in(world, ws_dir, &["commit", "-m", "revert rev"]);
+            if clean {
+                jj_in(world, ws_dir, &["bookmark", "set", "saved-rev", "-r", "@-"]);
+            }
+        }
+        (false, TableCase::Merge) => {
+            if clean {
+                world.git(ws_dir, &["checkout", "-q", "-b", "saved-merge"]);
+            }
+            world.git(ws_dir, &["merge", "-q", "-s", "ours", "--no-ff", "side", "-m", "merge side"]);
+        }
+        (true, TableCase::Merge) => {
+            jj_in(world, ws_dir, &["new", "@", "side", "-m", "merge side"]);
+            jj_in(world, ws_dir, &["new"]);
+            if clean {
+                jj_in(world, ws_dir, &["bookmark", "set", "saved-merge", "-r", "@-"]);
+            }
+        }
+        (false, TableCase::GeneratedFileCommitted) => {
+            if clean {
+                world.git(ws_dir, &["checkout", "-q", "-b", "saved-gen"]);
+            }
+            world.git(ws_dir, &["commit", "-q", "-a", "-m", "commit gen"]);
+        }
+        (true, TableCase::GeneratedFileCommitted) => {
+            jj_in(world, ws_dir, &["commit", "-m", "commit gen"]);
+            if clean {
+                jj_in(world, ws_dir, &["bookmark", "set", "saved-gen", "-r", "@-"]);
+            }
+        }
+        (_, TableCase::GeneratedFileEdited) if !clean => {
+            let p = ws_dir.join(".env.testing");
+            std::fs::write(&p, format!("{}USER_EDIT=1\n", std::fs::read_to_string(&p).unwrap())).unwrap();
+        }
+        (_, TableCase::GeneratedFileEdited) => {}
+        (_, TableCase::UntrackedFile) => {
+            let name = if clean { "scratch.ignored" } else { "untracked.txt" };
+            std::fs::write(ws_dir.join(name), "payload\n").unwrap();
+        }
+    }
+}
+
+fn verify_table_saved(world: &World, proj: &Path, backend: TableBackend, saved: &str, case: TableCase, ctx: &str) {
+    let is_jj = backend != TableBackend::Git;
+    let summary = if is_jj {
+        jj_in(
+            world,
+            proj,
+            &[
+                "--ignore-working-copy",
+                "--no-pager",
+                "log",
+                "--no-graph",
+                "-r",
+                saved,
+                "-T",
+                "description.first_line()",
+            ],
+        )
+    } else {
+        world.git(proj, &["log", "-1", "--format=%s", saved])
+    };
+    let show = |rel: &str, rev: &str| {
+        if is_jj {
+            jj_in(world, proj, &["--ignore-working-copy", "--no-pager", "file", "show", rel, "-r", rev])
+        } else {
+            world.git(proj, &["show", &format!("{rev}:{rel}")])
+        }
+    };
+    match case {
+        TableCase::EmptyCommit => assert_eq!(summary.trim(), "empty wip", "{ctx}"),
+        TableCase::RevertedCommit => {
+            assert_eq!(summary.trim(), "revert rev", "{ctx}");
+            let parent = if is_jj { format!("{saved}-") } else { format!("{saved}~1") };
+            assert_eq!(show("rev.txt", &parent), "v1\n", "{ctx}");
+        }
+        TableCase::Merge => assert_eq!(summary.trim(), "merge side", "{ctx}"),
+        TableCase::GeneratedFileCommitted => assert_eq!(summary.trim(), "commit gen", "{ctx}"),
+        TableCase::GeneratedFileEdited => assert!(show(".env.testing", saved).contains("USER_EDIT=1"), "{ctx}"),
+        TableCase::UntrackedFile => assert_eq!(show("untracked.txt", saved), "payload\n", "{ctx}"),
+    }
+}
+
+/// Clean or unsaved x (git, jj colocated, jj not colocated) x (empty commit,
+/// reverted commit, merge, generated file committed, generated file edited, untracked file).
+#[test]
+fn destroy_table_clean_and_unsaved_across_backends_and_work_kinds() {
+    let backends = [TableBackend::Git, TableBackend::JjColocated, TableBackend::JjNotColocated];
+    let cases = [
+        TableCase::EmptyCommit,
+        TableCase::RevertedCommit,
+        TableCase::Merge,
+        TableCase::GeneratedFileCommitted,
+        TableCase::GeneratedFileEdited,
+        TableCase::UntrackedFile,
+    ];
+    for backend in backends {
+        for clean in [true, false] {
+            for case in cases {
+                let ctx = format!("{}/{backend:?}/{case:?}", if clean { "Clean" } else { "Unsaved" });
+                let Some((world, proj, ws_id, ws_dir)) = setup_table_repo(backend, case) else { continue };
+                apply_table_case(&world, &ws_dir, backend, clean, case);
+                let report = destroy_json(&world, &proj, &ws_dir, &ctx);
+                if clean {
+                    assert_eq!(report["saved"], serde_json::json!([]), "{ctx}: {report}");
+                } else {
+                    let expected = format!("workon/{ws_id}");
+                    assert_eq!(report["saved"], serde_json::json!([expected]), "{ctx}: {report}");
+                    verify_table_saved(&world, &proj, backend, &expected, case, &ctx);
+                }
+            }
+        }
+    }
+}
+
+/// Described empty `@` and undescribed merge `@` in jj must both be treated as unsaved.
+#[test]
+fn destroy_saves_jj_described_empty_wc_and_undescribed_merge_wc() {
+    let Some(repo) = JjRepo::new() else { return };
+    let side_dir = repo.world.worktrees().join("side-prep");
+    repo.add(&side_dir, "side-prep");
+    std::fs::write(side_dir.join("side.txt"), "side\n").unwrap();
+    jj_in(&repo.world, &side_dir, &["commit", "-m", "side"]);
+    jj_in(&repo.world, &repo.proj, &["bookmark", "set", "side", "-r", "\"side-prep\"@-"]);
+
+    let (ws_id1, ws_dir1) = jj_create_named(&repo, "desc-empty", Some("main"));
+    jj_in(&repo.world, &ws_dir1, &["describe", "-m", "wip note"]);
+    let bm1 = format!("workon/{ws_id1}");
+    assert_eq!(destroy_json(&repo.world, &repo.proj, &ws_dir1, "desc empty")["saved"], serde_json::json!([bm1]));
+    let desc = jj_in(
+        &repo.world,
+        &repo.proj,
+        &["--ignore-working-copy", "--no-pager", "log", "--no-graph", "-r", &bm1, "-T", "description.first_line()"],
+    );
+    assert_eq!(desc.trim(), "wip note");
+
+    let (ws_id2, ws_dir2) = jj_create_named(&repo, "undesc-merge", Some("main"));
+    jj_in(&repo.world, &ws_dir2, &["new", "@", "side"]);
+    let bm2 = format!("workon/{ws_id2}");
+    assert_eq!(destroy_json(&repo.world, &repo.proj, &ws_dir2, "undesc merge")["saved"], serde_json::json!([bm2]));
+    assert_eq!(
+        jj_in(
+            &repo.world,
+            &repo.proj,
+            &["--ignore-working-copy", "--no-pager", "file", "show", "side.txt", "-r", &bm2]
+        ),
+        "side\n"
+    );
+}
+
+/// Round 3 Finding 2: git teardown handles a tracked file replaced by a directory
+/// and an unmerged `DU` conflict without failing in `workspace_state`.
+#[test]
+fn destroy_handles_git_file_replaced_by_dir_and_du_conflict() {
+    let world = World::new();
+    let proj = world.project(&[("README.md", "base\n")]);
+    world.git(&proj, &["checkout", "-q", "-b", "side"]);
+    std::fs::write(proj.join("README.md"), "side edit\n").unwrap();
+    world.git(&proj, &["commit", "-q", "-am", "side"]);
+    world.git(&proj, &["checkout", "-q", "main"]);
+
+    let c1 = create_json(&world, &proj, "dir-replace");
+    let ws1 = PathBuf::from(c1["path"].as_str().unwrap());
+    std::fs::remove_file(ws1.join("README.md")).unwrap();
+    std::fs::create_dir(ws1.join("README.md")).unwrap();
+    std::fs::write(ws1.join("README.md/a"), "inside\n").unwrap();
+    let br1 = format!("workon/{}", c1["ws_id"].as_str().unwrap());
+    assert_eq!(destroy_json(&world, &proj, &ws1, "dir replace")["saved"], serde_json::json!([br1]));
+    assert_eq!(world.git(&proj, &["show", &format!("{br1}:README.md/a")]), "inside\n");
+
+    let c2 = create_json(&world, &proj, "du-conflict");
+    let ws2 = PathBuf::from(c2["path"].as_str().unwrap());
+    world.git(&ws2, &["rm", "-q", "README.md"]);
+    world.git(&ws2, &["commit", "-q", "-m", "delete readme"]);
+    let merge = Command::new("/usr/bin/git")
+        .args(["merge", "side"])
+        .current_dir(&ws2)
+        .env("HOME", world.home())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(!merge.status.success(), "expected merge conflict");
+    assert!(world.git(&ws2, &["status", "--porcelain=v1"]).contains("DU README.md"));
+    let br2 = format!("workon/{}", c2["ws_id"].as_str().unwrap());
+    assert_eq!(destroy_json(&world, &proj, &ws2, "du conflict")["saved"], serde_json::json!([br2]));
 }

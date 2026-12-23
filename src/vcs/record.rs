@@ -47,44 +47,50 @@ const GIT_CLEAN_FLAGS: &[&str] = &[
     "log.showSignature=false",
 ];
 
+fn require_jj_dir(ws_dir: &Path) -> Result<()> {
+    if !ws_dir.join(".jj").exists() {
+        bail!("missing .jj directory in {}", sanitize_single_line(&ws_dir.display().to_string()));
+    }
+    Ok(())
+}
+
+fn jj_cmd(dir: &Path, subcmd: &[&str], args: &[&str], timeout: Option<Duration>) -> Result<RunOutput> {
+    let mut cmd = Cmd::new("jj").in_dir(dir).env_remove("JJ_PAGER").args(subcmd).args(JJ_CLEAN_FLAGS).args(args);
+    if let Some(limit) = timeout {
+        cmd = cmd.timeout(limit);
+    }
+    cmd.run().map_err(|err| anyhow::anyhow!("{}", one_line_run_error(&err)))
+}
+
 /// Record `ws_dir`'s own jj working copy (never the primary checkout) so
 /// `--ignore-working-copy` checks see every unignored edit and new file.
-pub(crate) fn record_jj_working_copy(ws_dir: &Path) -> Result<()> {
+/// Returns any untracked paths jj left unsnapshotted.
+pub(crate) fn record_jj_working_copy(ws_dir: &Path) -> Result<Vec<String>> {
     record_jj_working_copy_with_timeout(ws_dir, JJ_RECORD_TIMEOUT)
 }
 
 /// [`record_jj_working_copy`] with an explicit timeout, for lock/hang tests.
-pub(crate) fn record_jj_working_copy_with_timeout(ws_dir: &Path, timeout: Duration) -> Result<()> {
+pub(crate) fn record_jj_working_copy_with_timeout(ws_dir: &Path, timeout: Duration) -> Result<Vec<String>> {
     // Refuse before invoking `jj`: without `.jj` here, `jj` walks parent
     // directories and could snapshot an enclosing repo.
-    if !ws_dir.join(".jj").exists() {
-        bail!("missing .jj directory in {}", sanitize_single_line(&ws_dir.display().to_string()));
-    }
-    let sparse_out = Cmd::new("jj")
-        .in_dir(ws_dir)
-        .env_remove("JJ_PAGER")
-        .args(["sparse", "list", "--ignore-working-copy"])
-        .args(JJ_CLEAN_FLAGS)
-        .timeout(timeout)
-        .run()
-        .map_err(|err| anyhow::anyhow!("{}", one_line_run_error(&err)))?;
+    require_jj_dir(ws_dir)?;
+    let sparse_out = jj_cmd(ws_dir, &["sparse", "list"], &["--ignore-working-copy"], Some(timeout))?;
     let sparse_stdout =
         String::from_utf8(sparse_out.stdout).map_err(|_| anyhow::anyhow!("`jj sparse list` output was not utf-8"))?;
     parse::check_full_sparse_tree(&sparse_stdout)?;
 
-    let output = Cmd::new("jj")
-        .in_dir(ws_dir)
-        .env_remove("JJ_PAGER")
-        .args(["status"])
-        .args(JJ_CLEAN_FLAGS)
-        .arg(r#"--config=templates.commit_summary="self.commit_id()""#)
-        .timeout(timeout)
-        .run()
-        .map_err(|err| anyhow::anyhow!("{}", one_line_run_error(&err)))?;
+    let output =
+        jj_cmd(ws_dir, &["status"], &[r#"--config=templates.commit_summary="self.commit_id()""#], Some(timeout))?;
     let stdout = String::from_utf8(output.stdout).map_err(|_| anyhow::anyhow!("`jj status` output was not utf-8"))?;
-    parse::check_jj_status(&stdout, &output.stderr, |rel| crate::generated::is_unmodified(ws_dir, rel))?;
+    let untracked = parse::check_jj_status(&stdout, &output.stderr)?;
     let _ = jj_working_copy_commit_id_with_timeout(ws_dir, timeout)?;
-    Ok(())
+    Ok(untracked)
+}
+
+/// Run `jj` inside `ws_dir`'s own working copy (without `--ignore-working-copy`).
+pub(crate) fn run_jj_wc(ws_dir: &Path, args: &[&str]) -> Result<()> {
+    require_jj_dir(ws_dir)?;
+    jj_cmd(ws_dir, args, &[], Some(JJ_RECORD_TIMEOUT)).map(|_| ())
 }
 
 /// Read `ws_dir`'s own working-copy commit id via jj's machine output (`-T`).
@@ -93,38 +99,27 @@ pub(crate) fn jj_working_copy_commit_id(ws_dir: &Path) -> Result<String> {
 }
 
 fn jj_working_copy_commit_id_with_timeout(ws_dir: &Path, timeout: Duration) -> Result<String> {
-    if !ws_dir.join(".jj").exists() {
-        bail!("missing .jj directory in {}", sanitize_single_line(&ws_dir.display().to_string()));
-    }
-    let out = Cmd::new("jj")
-        .in_dir(ws_dir)
-        .env_remove("JJ_PAGER")
-        .args(["log", "--ignore-working-copy"])
-        .args(JJ_CLEAN_FLAGS)
-        .args(["--no-graph", "-r", "@", "-T", r#"self.commit_id() ++ "\n""#])
-        .timeout(timeout)
-        .run()
-        .map_err(|err| anyhow::anyhow!("{}", one_line_run_error(&err)))?;
+    require_jj_dir(ws_dir)?;
+    let out = jj_cmd(
+        ws_dir,
+        &["log", "--ignore-working-copy"],
+        &["--no-graph", "-r", "@", "-T", r#"self.commit_id() ++ "\n""#],
+        Some(timeout),
+    )?;
     let text = String::from_utf8(out.stdout).map_err(|_| anyhow::anyhow!("jj log output was not utf-8"))?;
     let mut ids = parse::parse_hex_ids(&text, "jj working copy")?;
     match ids.len() {
         1 => Ok(ids.remove(0)),
-        0 => bail!("jj working copy resolved to no commit"),
-        n => bail!("unexpected jj working copy commit count: {n}"),
+        _ => bail!("could not read the state of the workspace's files"),
     }
 }
 
 /// Run `jj` with `--ignore-working-copy` and output-isolation flags, returning raw output.
 pub(crate) fn run_jj_clean_raw(dir: &Path, subcmd: &[&str], args: &[&str]) -> Result<RunOutput> {
-    Cmd::new("jj")
-        .in_dir(dir)
-        .env_remove("JJ_PAGER")
-        .args(subcmd)
-        .arg("--ignore-working-copy")
-        .args(JJ_CLEAN_FLAGS)
-        .args(args)
-        .run()
-        .map_err(|err| anyhow::anyhow!("{}", one_line_run_error(&err)))
+    let mut rest = Vec::with_capacity(1 + args.len());
+    rest.push("--ignore-working-copy");
+    rest.extend_from_slice(args);
+    jj_cmd(dir, subcmd, &rest, None)
 }
 
 /// Run `jj` cleanly (`--ignore-working-copy`, no color, no pager, clean UI config),
@@ -142,13 +137,7 @@ pub(crate) fn run_jj_clean_utf8(dir: &Path, subcmd: &[&str], args: &[&str]) -> R
 /// Run `jj` cleanly, prefixing any failure with sanitized `label`.
 pub(crate) fn run_jj_raw_utf8_one_line(dir: &Path, args: &[&str], label: &str) -> Result<String> {
     let clean_label = sanitize_single_line(label);
-    let output = Cmd::new("jj")
-        .in_dir(dir)
-        .env_remove("JJ_PAGER")
-        .args(args)
-        .args(JJ_CLEAN_FLAGS)
-        .run()
-        .map_err(|err| anyhow::anyhow!("{clean_label}: {}", one_line_run_error(&err)))?;
+    let output = jj_cmd(dir, args, &[], None).map_err(|err| anyhow::anyhow!("{clean_label}: {err}"))?;
     String::from_utf8(output.stdout).map_err(|_| anyhow::anyhow!("{clean_label} was not utf-8"))
 }
 
@@ -164,14 +153,12 @@ pub(crate) fn jj_revset_history_clean(project_dir: &Path, revset: &str) -> Resul
     let mut seen = HashSet::new();
     let mut history = Vec::new();
     for op_id in &op_ids {
-        let out = Cmd::new("jj")
-            .in_dir(project_dir)
-            .env_remove("JJ_PAGER")
-            .args(["--at-operation", op_id, "log", "--ignore-working-copy"])
-            .args(JJ_CLEAN_FLAGS)
-            .args(["-r", &wrapped, "--no-graph", "-T", r#"self.commit_id() ++ "\n""#])
-            .run()
-            .map_err(|err| anyhow::anyhow!("{}", one_line_run_error(&err)))?;
+        let out = jj_cmd(
+            project_dir,
+            &["--at-operation", op_id, "log", "--ignore-working-copy"],
+            &["-r", &wrapped, "--no-graph", "-T", r#"self.commit_id() ++ "\n""#],
+            None,
+        )?;
         let text = String::from_utf8(out.stdout).map_err(|_| anyhow::anyhow!("jj log output was not utf-8"))?;
         let cids = parse::parse_hex_ids(&text, "jj commit")?;
         if cids.is_empty() {

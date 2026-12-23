@@ -5,66 +5,11 @@ use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 use vcs_runner::{run_git, run_git_utf8};
 
-use super::{detect_git_remote, parse, path_str, record, StrandedCommit, Vcs};
+use super::{detect_git_remote, parse, path_str, record, StackCommit, StrandedCommit, Vcs, WorkspaceFacts};
 
 const HASH_OBJECT_BATCH: usize = 256;
 
 pub struct GitBackend;
-
-impl GitBackend {
-    /// Returns unnamed commits ahead of `base` (`HEAD` not on any branch/remote),
-    /// or `Ok(Vec::new())` when `HEAD` has none.
-    fn unnamed_commits(&self, base: &str, ws_dir: &Path) -> Result<Vec<String>> {
-        let ahead_raw = record::run_git_clean_utf8(ws_dir, &["rev-list", &format!("{base}..HEAD")])?;
-        let ahead = parse::parse_hex_ids(&ahead_raw, "git rev-list")?;
-        if ahead.is_empty() {
-            return Ok(Vec::new());
-        }
-        // If any local branch or remote ref already contains HEAD, the work is
-        // saved (named or pushed) and shouldn't prompt.
-        let contained = record::run_git_clean_utf8(
-            ws_dir,
-            &["for-each-ref", "--contains", "HEAD", "--format=%(refname)", "refs/heads", "refs/remotes"],
-        )?;
-        Ok(if contained.trim().is_empty() { ahead } else { Vec::new() })
-    }
-
-    fn inspect_unnamed(&self, base: &str, ws_dir: &Path) -> Result<(Vec<String>, Vec<StrandedCommit>)> {
-        let unnamed = self.unnamed_commits(base, ws_dir)?;
-        if unnamed.is_empty() {
-            return Ok((Vec::new(), Vec::new()));
-        }
-        let diff_out = record::run_git_clean_raw(
-            ws_dir,
-            &["diff", "--no-ext-diff", "--color=never", "--name-status", "-z", &format!("{base}...HEAD")],
-        )?;
-        let mut diff_files = parse::parse_git_diff_name_status_z(&diff_out.stdout)?;
-        if diff_files.is_empty() {
-            for sha in &unnamed {
-                let per = record::run_git_clean_raw(
-                    ws_dir,
-                    &["diff-tree", "-m", "--no-commit-id", "--name-status", "-r", "-z", sha],
-                )?;
-                diff_files.extend(parse::parse_git_diff_name_status_z(&per.stdout)?);
-            }
-        }
-        if !diff_files.is_empty() {
-            return Ok((diff_files, Vec::new()));
-        }
-        let mut commits = Vec::new();
-        for sha in &unnamed {
-            let contained = record::run_git_clean_utf8(
-                ws_dir,
-                &["for-each-ref", "--contains", sha, "--format=%(refname)", "refs/heads", "refs/remotes"],
-            )?;
-            if contained.trim().is_empty() {
-                let log_out = record::run_git_clean_raw(ws_dir, &["log", "-1", "-z", "--format=%h%x00%s", sha])?;
-                commits.push(parse::parse_git_stranded_record(&log_out.stdout)?);
-            }
-        }
-        Ok((Vec::new(), commits))
-    }
-}
 
 fn feed_field(hasher: &mut Sha256, tag: &[u8], data: &[u8]) {
     hasher.update(tag);
@@ -79,7 +24,7 @@ fn hash_regular_paths(ws_dir: &Path, paths: &[&str], hasher: &mut Sha256) -> Res
         let out = record::run_git_clean_utf8(ws_dir, &args)?;
         let oids: Vec<&str> = out.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
         if oids.len() != chunk.len() {
-            bail!("git hash-object returned {} hashes for {} files", oids.len(), chunk.len());
+            bail!("could not read the state of the workspace's files");
         }
         for (path, oid) in chunk.iter().zip(oids) {
             parse::validate_hex_id(oid, "git hash-object")?;
@@ -117,10 +62,10 @@ impl Vcs for GitBackend {
         // git worktrees have their own index; no sync needed.
     }
 
-    fn record_working_copy(&self, ws_dir: &Path) -> Result<()> {
+    fn record_working_copy(&self, ws_dir: &Path) -> Result<Vec<String>> {
         let out = record::run_git_clean_raw(ws_dir, &["status", "--porcelain=v1", "-uall", "-z"])?;
-        let _ = parse::parse_git_status_z(&out.stdout)?;
-        Ok(())
+        let _ = parse::parse_git_status_entries_z(&out.stdout)?;
+        Ok(Vec::new())
     }
 
     fn workspace_state(&self, _ws_id: &str, _project_dir: &Path, ws_dir: &Path) -> Result<String> {
@@ -143,15 +88,16 @@ impl Vcs for GitBackend {
         let mut regular_paths: Vec<&str> = Vec::new();
         for entry in &entries {
             let full = ws_dir.join(&entry.path);
+            let is_deleted = entry.y == b'D' || entry.x == b'D';
             match std::fs::symlink_metadata(&full) {
-                Err(err)
-                    if err.kind() == ErrorKind::NotFound
-                        && (entry.y == b'D' || (entry.x == b'D' && entry.y == b' ')) =>
-                {
+                Err(err) if err.kind() == ErrorKind::NotFound && is_deleted => {
                     feed_field(&mut hasher, b"deleted", entry.path.as_bytes());
                 }
                 Err(err) => {
                     bail!("cannot read {}: {err}", record::sanitize_single_line(&entry.path));
+                }
+                Ok(meta) if meta.file_type().is_dir() && is_deleted => {
+                    feed_field(&mut hasher, b"deleted-dir", entry.path.as_bytes());
                 }
                 Ok(meta) if meta.file_type().is_symlink() => {
                     let target = std::fs::read_link(&full)?;
@@ -166,38 +112,69 @@ impl Vcs for GitBackend {
                     feed_field(&mut hasher, b"oid", oid.as_bytes());
                 }
                 Ok(meta) if meta.file_type().is_file() => regular_paths.push(&entry.path),
-                Ok(_) => bail!("cannot hash non-file path: {}", record::sanitize_single_line(&entry.path)),
+                Ok(meta) if meta.file_type().is_dir() => {
+                    bail!("{} is a directory", record::sanitize_single_line(&entry.path));
+                }
+                Ok(_) => bail!("{} is a special file", record::sanitize_single_line(&entry.path)),
             }
         }
         hash_regular_paths(ws_dir, &regular_paths, &mut hasher)?;
         Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
     }
 
-    fn changed_files(&self, _ws_id: &str, base: &str, _project_dir: &Path, ws_dir: &Path) -> Result<Vec<String>> {
-        let status_out = record::run_git_clean_raw(ws_dir, &["status", "--porcelain=v1", "-uall", "-z"])?;
-        let mut files = parse::parse_git_status_z(&status_out.stdout)?;
-        files.extend(self.inspect_unnamed(base, ws_dir)?.0);
-        files.sort();
-        files.dedup();
-        Ok(files)
-    }
-
-    fn unbranched_empty_commits(
+    fn inspect_workspace(
         &self,
         _ws_id: &str,
         base: &str,
         _project_dir: &Path,
         ws_dir: &Path,
-    ) -> Result<Vec<StrandedCommit>> {
-        Ok(self.inspect_unnamed(base, ws_dir)?.1)
+    ) -> Result<WorkspaceFacts> {
+        let status_out = record::run_git_clean_raw(ws_dir, &["status", "--porcelain=v1", "-uall", "-z"])?;
+        let entries = parse::parse_git_status_entries_z(&status_out.stdout)?;
+        let mut status_paths = Vec::with_capacity(entries.len());
+        for entry in entries {
+            status_paths.push(entry.path);
+            if entry.x == b'R'
+                && let Some(old_path) = entry.old_path
+            {
+                status_paths.push(old_path);
+            }
+        }
+        status_paths.sort();
+        status_paths.dedup();
+
+        let log_out = record::run_git_clean_raw(
+            ws_dir,
+            &["log", "-z", "--format=%h%x00%s", &format!("{base}..HEAD"), "--not", "--branches", "--remotes"],
+        )?;
+        let unbranched_commits = parse::parse_git_commit_records(&log_out.stdout)?
+            .into_iter()
+            .map(|c| StackCommit {
+                id: c.id,
+                summary: c.summary,
+                is_jj_working_copy: false,
+                can_leave_out_if_generated_only: false,
+                wc_changed_paths: Vec::new(),
+            })
+            .collect();
+
+        Ok(WorkspaceFacts { unbranched_commits, status_paths, unsnapshotted_paths: Vec::new() })
     }
 
-    fn save_work(&self, ws_id: &str, _base: &str, project_dir: &Path, ws_dir: &Path) -> Result<String> {
-        let status = record::run_git_clean_raw(ws_dir, &["status", "--porcelain=v1", "-uall", "-z"])?;
-        let dirty = parse::parse_git_status_z(&status.stdout)?;
-        if !dirty.is_empty() {
-            record::run_git_one_line(ws_dir, &["add", "-A"])?;
-            record::run_git_one_line(ws_dir, &["commit", "-m", &format!("wip: workon/{ws_id}")])?;
+    fn save_work(
+        &self,
+        ws_id: &str,
+        _base: &str,
+        project_dir: &Path,
+        ws_dir: &Path,
+        include_working_copy: bool,
+    ) -> Result<String> {
+        if include_working_copy {
+            let status = record::run_git_clean_raw(ws_dir, &["status", "--porcelain=v1", "-uall", "-z"])?;
+            if !parse::parse_git_status_entries_z(&status.stdout)?.is_empty() {
+                record::run_git_one_line(ws_dir, &["add", "-A"])?;
+                record::run_git_one_line(ws_dir, &["commit", "-m", &format!("wip: workon/{ws_id}")])?;
+            }
         }
 
         let hash_raw = record::run_git_clean_utf8(ws_dir, &["rev-parse", "HEAD"])?;
@@ -480,17 +457,18 @@ mod tests {
     }
 
     #[test]
-    fn changed_files_clean_repo() {
+    fn inspect_workspace_clean_repo() {
         let tmp = tempfile::tempdir().unwrap();
         let (_origin, repo) = init_repo_with_remote(tmp.path());
 
         let backend = GitBackend;
         let base = base_of(&repo, "origin/main");
-        assert!(backend.changed_files("ws-test", &base, &repo, &repo).unwrap().is_empty());
+        let facts = backend.inspect_workspace("ws-test", &base, &repo, &repo).unwrap();
+        assert!(facts.status_paths.is_empty() && facts.unbranched_commits.is_empty());
     }
 
     #[test]
-    fn changed_files_dirty_repo() {
+    fn inspect_workspace_dirty_repo() {
         let tmp = tempfile::tempdir().unwrap();
         let (_origin, repo) = init_repo_with_remote(tmp.path());
 
@@ -498,15 +476,15 @@ mod tests {
 
         let backend = GitBackend;
         let base = base_of(&repo, "origin/main");
-        let files = backend.changed_files("ws-test", &base, &repo, &repo).unwrap();
-        assert_eq!(files, vec!["new_file.txt"]);
+        let facts = backend.inspect_workspace("ws-test", &base, &repo, &repo).unwrap();
+        assert_eq!(facts.status_paths, vec!["new_file.txt"]);
     }
 
     /// Regression: `git status --porcelain` emits " M path" (leading space) for
     /// modified-unstaged files. Earlier versions trimmed the whole stdout, eating
     /// the leading space and corrupting line.get(3..).
     #[test]
-    fn changed_files_modified_unstaged_preserves_leading_space() {
+    fn inspect_workspace_modified_unstaged_preserves_leading_space() {
         let tmp = tempfile::tempdir().unwrap();
         let (_origin, repo) = init_repo_with_remote(tmp.path());
 
@@ -515,8 +493,8 @@ mod tests {
 
         let backend = GitBackend;
         let base = base_of(&repo, "origin/main");
-        let files = backend.changed_files("ws-test", &base, &repo, &repo).unwrap();
-        assert_eq!(files, vec!["README.md"]);
+        let facts = backend.inspect_workspace("ws-test", &base, &repo, &repo).unwrap();
+        assert_eq!(facts.status_paths, vec!["README.md"]);
     }
 
     #[test]
@@ -543,14 +521,15 @@ mod tests {
         // Before excluding, the generated file shows up as a change.
         let backend = GitBackend;
         let base = base_of(&repo, "origin/main");
-        assert_eq!(backend.changed_files("ws-test", &base, &repo, &repo).unwrap(), vec![".env.test.local"]);
+        assert_eq!(
+            backend.inspect_workspace("ws-test", &base, &repo, &repo).unwrap().status_paths,
+            vec![".env.test.local"]
+        );
 
         backend.ignore_generated_file(&repo, &repo, ".env.test.local");
 
-        assert!(
-            backend.changed_files("ws-test", &base, &repo, &repo).unwrap().is_empty(),
-            "excluded file should not surface in git status"
-        );
+        let after = backend.inspect_workspace("ws-test", &base, &repo, &repo).unwrap();
+        assert!(after.status_paths.is_empty(), "excluded file should not surface in git status");
     }
 
     #[test]
@@ -596,7 +575,7 @@ mod tests {
         std::fs::write(ws_dir.join("work.txt"), "important work").unwrap();
 
         let base = base_of(&repo, "origin/main");
-        backend.save_work("ws-abc123", &base, &repo, &ws_dir).unwrap();
+        backend.save_work("ws-abc123", &base, &repo, &ws_dir, true).unwrap();
 
         let output = Command::new("git")
             .args(["-C", &path_str(&repo), "branch", "--list", "workon/ws-abc123"])
@@ -621,7 +600,7 @@ mod tests {
     /// worktree leaves a clean tree, so the old `git status` check saw nothing
     /// and `git worktree remove --force` would orphan the commit.
     #[test]
-    fn changed_files_detects_unnamed_committed_work() {
+    fn inspect_workspace_detects_unnamed_committed_work() {
         let tmp = tempfile::tempdir().unwrap();
         let (_origin, repo) = init_repo_with_remote(tmp.path());
         let ws = tmp.path().join("wt");
@@ -629,14 +608,16 @@ mod tests {
         backend.create_workspace(&repo, &ws, "ws-x", "main").unwrap();
 
         let base = base_of(&repo, "origin/main");
+        git_c(&ws, &["commit", "--allow-empty", "-m", "empty note"]);
         std::fs::write(ws.join("feature.txt"), "work").unwrap();
         git_c(&ws, &["add", "."]);
         git_c(&ws, &["commit", "-m", "feature work"]);
 
-        let changed = backend.changed_files("ws-x", &base, &repo, &ws).unwrap();
+        let facts = backend.inspect_workspace("ws-x", &base, &repo, &ws).unwrap();
+        assert!(facts.unbranched_commits.iter().any(|c| c.summary == "empty note"), "{facts:?}");
         assert!(
-            changed.contains(&"feature.txt".to_string()),
-            "unnamed committed work should be detected, got {changed:?}"
+            facts.unbranched_commits.iter().any(|c| c.summary == "feature work"),
+            "unnamed committed work should be detected, got {facts:?}"
         );
 
         backend.forget_workspace("ws-x", &repo, &ws).unwrap();
@@ -645,7 +626,7 @@ mod tests {
     /// Branch-aware: committed work that's been put on a branch is saved, so it
     /// must not prompt — the git analog of jj's bookmark-aware silence.
     #[test]
-    fn changed_files_silent_for_branched_work() {
+    fn inspect_workspace_silent_for_branched_work() {
         let tmp = tempfile::tempdir().unwrap();
         let (_origin, repo) = init_repo_with_remote(tmp.path());
         let ws = tmp.path().join("wt");
@@ -658,7 +639,8 @@ mod tests {
         git_c(&ws, &["commit", "-m", "feature work"]);
         git_c(&ws, &["checkout", "-b", "feature"]);
 
-        assert!(backend.changed_files("ws-x", &base, &repo, &ws).unwrap().is_empty(), "work on a branch is saved");
+        let facts = backend.inspect_workspace("ws-x", &base, &repo, &ws).unwrap();
+        assert!(facts.unbranched_commits.is_empty() && facts.status_paths.is_empty(), "work on a branch is saved");
 
         backend.forget_workspace("ws-x", &repo, &ws).unwrap();
     }
@@ -679,7 +661,7 @@ mod tests {
         let head = run_git_utf8(&ws, &["rev-parse", "HEAD"]).unwrap();
 
         let base = base_of(&repo, "origin/main");
-        backend.save_work("ws-y", &base, &repo, &ws).unwrap();
+        backend.save_work("ws-y", &base, &repo, &ws, false).unwrap();
 
         let branch_sha = run_git_utf8(&repo, &["rev-parse", "workon/ws-y"]).unwrap();
         assert_eq!(branch_sha.trim(), head.trim(), "branch should point at the committed work");
@@ -739,8 +721,8 @@ mod tests {
         git_c(&ws, &["commit", "-m", "in-progress work"]);
 
         assert!(
-            !backend.changed_files("ws-c", &base, &repo, &ws).unwrap().is_empty(),
-            "current-stack work is handled by changed_files"
+            !backend.inspect_workspace("ws-c", &base, &repo, &ws).unwrap().unbranched_commits.is_empty(),
+            "current-stack work is handled by inspect_workspace"
         );
         assert!(
             backend.stranded_work("ws-c", &base, &repo, &ws).unwrap().is_empty(),
@@ -818,36 +800,37 @@ mod tests {
         backend.forget_workspace("ws-state", &repo, &ws).unwrap();
     }
 
+    /// Finding 2: workspace_state handles a tracked file replaced by a directory
+    /// (empty or containing files) and an unmerged `DU` conflict.
     #[test]
-    fn unbranched_empty_commits_reports_empty_and_merge_commits() {
+    fn workspace_state_handles_file_replaced_by_dir_and_du_conflict() {
         let tmp = tempfile::tempdir().unwrap();
         let (_origin, repo) = init_repo_with_remote(tmp.path());
-        git_c(&repo, &["branch", "side"]);
-        git_c(&repo, &["checkout", "side"]);
-        std::fs::write(repo.join("side.txt"), "side\n").unwrap();
-        git_c(&repo, &["add", "side.txt"]);
-        git_c(&repo, &["commit", "-m", "side"]);
+        git_c(&repo, &["checkout", "-b", "side"]);
+        std::fs::write(repo.join("README.md"), "side change\n").unwrap();
+        git_c(&repo, &["commit", "-am", "side"]);
         git_c(&repo, &["checkout", "main"]);
 
-        let ws = tmp.path().join("wt");
         let backend = GitBackend;
-        let base = backend.create_workspace(&repo, &ws, "ws-empty", "main").unwrap();
+        let ws = tmp.path().join("wt-dir");
+        backend.create_workspace(&repo, &ws, "ws-dir", "main").unwrap();
+        std::fs::remove_file(ws.join("README.md")).unwrap();
+        std::fs::create_dir(ws.join("README.md")).unwrap();
+        let s_empty = backend.workspace_state("ws-dir", &repo, &ws).unwrap();
+        std::fs::write(ws.join("README.md/a"), "inside\n").unwrap();
+        assert_ne!(s_empty, backend.workspace_state("ws-dir", &repo, &ws).unwrap());
 
-        git_c(&ws, &["commit", "--allow-empty", "-m", "empty note"]);
-        assert!(backend.changed_files("ws-empty", &base, &repo, &ws).unwrap().is_empty());
-        let commits = backend.unbranched_empty_commits("ws-empty", &base, &repo, &ws).unwrap();
-        assert_eq!(commits.len(), 1);
-        assert_eq!(commits[0].summary, "empty note");
+        let ws2 = tmp.path().join("wt-du");
+        backend.create_workspace(&repo, &ws2, "ws-du", "main").unwrap();
+        git_c(&ws2, &["rm", "README.md"]);
+        git_c(&ws2, &["commit", "-m", "delete readme"]);
+        let _ = Command::new("git").args(["-C", &path_str(&ws2), "merge", "side"]).output().unwrap();
+        assert!(run_git_utf8(&ws2, &["status", "--porcelain=v1"]).unwrap().contains("DU README.md"));
+        let s_du = backend.workspace_state("ws-du", &repo, &ws2).unwrap();
+        std::fs::write(ws2.join("extra.txt"), "edited\n").unwrap();
+        assert_ne!(s_du, backend.workspace_state("ws-du", &repo, &ws2).unwrap());
 
-        // Zero-net-diff -s ours merge sees side.txt via `diff-tree -m`.
-        let ws2 = tmp.path().join("wt2");
-        let base2 = backend.create_workspace(&repo, &ws2, "ws-merge", "main").unwrap();
-        git_c(&ws2, &["merge", "-s", "ours", "--no-ff", "side", "-m", "merge ours"]);
-        let changed = backend.changed_files("ws-merge", &base2, &repo, &ws2).unwrap();
-        assert!(changed.contains(&"side.txt".to_string()), "{changed:?}");
-        assert!(backend.unbranched_empty_commits("ws-merge", &base2, &repo, &ws2).unwrap().is_empty());
-
-        backend.forget_workspace("ws-empty", &repo, &ws).unwrap();
-        backend.forget_workspace("ws-merge", &repo, &ws2).unwrap();
+        backend.forget_workspace("ws-dir", &repo, &ws).unwrap();
+        backend.forget_workspace("ws-du", &repo, &ws2).unwrap();
     }
 }
