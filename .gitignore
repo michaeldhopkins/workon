@@ -17,3 +17,6 @@
 /fuzz/new/
 mutants.out/
 mutants.out.old/
+
+# Python writes the path of its source into bytecode; the fixtures are run in place.
+__pycache__/
