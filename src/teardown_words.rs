@@ -28,6 +28,10 @@ pub(crate) fn print_too_large(work: &UnsavedWork) {
     }
 }
 
+pub(crate) fn print_asking_again() {
+    eprintln!("The files changed while the question was open. Asking again.");
+}
+
 /// Default-yes answer: empty input (bare Enter, or EOF from a closed
 /// session) and any `y`/`yes` mean yes; only an explicit `n`/`no`/other
 /// declines.

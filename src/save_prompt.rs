@@ -7,7 +7,9 @@ use anyhow::Result;
 pub(crate) use crate::evaluate::evaluate_workspace;
 use crate::kept::Moved;
 use crate::predestroy::Gate;
-use crate::teardown_words::{print_kept_large_files, print_too_large, print_unsaved_banner, should_save};
+use crate::teardown_words::{
+    print_asking_again, print_kept_large_files, print_too_large, print_unsaved_banner, should_save,
+};
 use crate::vcs::record::sanitize_single_line;
 use crate::vcs::{Recording, StrandedCommit, Vcs};
 
@@ -228,7 +230,7 @@ pub(crate) fn resolve_unsaved_work_with<G, F>(
 ) -> SaveVerdict
 where
     G: Fn(&str) -> bool,
-    F: FnOnce(&str) -> Result<bool>,
+    F: FnMut(&str) -> Result<bool>,
 {
     match resolve_inner(target, save, vcs, gate, is_ignored_generated, ask_save) {
         Ok(verdict) | Err(verdict) => verdict,
@@ -239,30 +241,39 @@ fn run_gate(gate: &Gate, target: &TeardownTarget<'_>) -> std::result::Result<(),
     gate.check(target.project_dir, target.ws_dir).map_err(|err| SaveVerdict::Unknown(err.to_string()))
 }
 
+/// How often the question is asked while the files keep changing under it.
+const MAX_ASKS: usize = 3;
+
+/// Ask until the answer is about the files that are still there, and return it with them.
 fn confirm_unchanged_prompt<G, F>(
-    work: &UnsavedWork,
+    mut work: UnsavedWork,
     target: &TeardownTarget<'_>,
     vcs: &dyn Vcs,
     is_ignored_generated: &G,
-    ask_save: F,
+    mut ask_save: F,
     ws_display: &str,
-) -> std::result::Result<bool, SaveVerdict>
+) -> std::result::Result<(bool, UnsavedWork), SaveVerdict>
 where
     G: Fn(&str) -> bool,
-    F: FnOnce(&str) -> Result<bool>,
+    F: FnMut(&str) -> Result<bool>,
 {
-    print_unsaved_banner(work);
-    print_too_large(work);
-    let save_it = ask_save(target.ws_id).map_err(|err| unknown_err(ws_display, "cannot save workspace", err))?;
-    let rechecked = inspect_unsaved(target, vcs, is_ignored_generated, true)?;
-    if rechecked != *work {
-        return Err(unknown_err(
-            ws_display,
-            "cannot save workspace",
-            "workspace changed while waiting for confirmation",
-        ));
+    for ask in 1..=MAX_ASKS {
+        print_unsaved_banner(&work);
+        print_too_large(&work);
+        let save_it = ask_save(target.ws_id).map_err(|err| unknown_err(ws_display, "cannot save workspace", err))?;
+        let rechecked = inspect_unsaved(target, vcs, is_ignored_generated, true)?;
+        if rechecked == work {
+            return Ok((save_it, work));
+        }
+        work = rechecked;
+        if ask < MAX_ASKS {
+            if !work.has_unsaved() {
+                return Ok((true, work));
+            }
+            print_asking_again();
+        }
     }
-    Ok(save_it)
+    Err(unknown_err(ws_display, "cannot save workspace", "workspace changed while waiting for confirmation"))
 }
 
 fn resolve_inner<G, F>(
@@ -275,7 +286,7 @@ fn resolve_inner<G, F>(
 ) -> std::result::Result<SaveVerdict, SaveVerdict>
 where
     G: Fn(&str) -> bool,
-    F: FnOnce(&str) -> Result<bool>,
+    F: FnMut(&str) -> Result<bool>,
 {
     let ws_display = sanitize_single_line(&target.ws_dir.display().to_string());
     if !save.preserves_work() {
@@ -297,13 +308,14 @@ where
     }
 
     let is_prompt = matches!(save, SaveMode::Prompt);
-    let has_unsaved = work.has_unsaved();
-    if is_prompt
-        && has_unsaved
-        && !confirm_unchanged_prompt(&work, target, vcs, &is_ignored_generated, ask_save, &ws_display)?
-    {
-        eprintln!("Not saved. Recover later with: jj log");
-        return Ok(SaveVerdict::NothingToLose);
+    if is_prompt && work.has_unsaved() {
+        let (save_it, asked) =
+            confirm_unchanged_prompt(work, target, vcs, &is_ignored_generated, ask_save, &ws_display)?;
+        if !save_it {
+            eprintln!("Not saved. Recover later with: jj log");
+            return Ok(SaveVerdict::NothingToLose);
+        }
+        work = asked;
     }
 
     let mut moved = Moved::default();
@@ -438,6 +450,11 @@ mod tests {
         WorkspaceFacts { status_paths: paths.iter().map(|s| (*s).to_string()).collect(), ..Default::default() }
     }
 
+    /// Different files at the first look and after each of the three questions.
+    fn ever_changing() -> Vec<Result<WorkspaceFacts>> {
+        ["a.txt", "b.txt", "c.txt", "d.txt"].iter().map(|f| Ok(status_facts(&[f]))).collect()
+    }
+
     fn commit_facts(summary: &str) -> WorkspaceFacts {
         WorkspaceFacts {
             unbranched_commits: vec![StackCommit {
@@ -544,13 +561,8 @@ mod tests {
             )
         );
 
-        // Prompt pauses while late.txt appears -> refuses deletion.
-        let prompt_race = StubVcs::new(
-            None,
-            None,
-            vec![Ok(status_facts(&["first.txt"])), Ok(status_facts(&["first.txt", "late.txt"]))],
-            vec![Ok(vec![]), Ok(vec![])],
-        );
+        // Files keep changing under every question -> refuses deletion.
+        let prompt_race = StubVcs::new(None, None, ever_changing(), vec![Ok(vec![])]);
         assert_eq!(
             resolve_unsaved_work_with(&with_base, &SaveMode::Prompt, &prompt_race, &Gate::Open, |_| false, |_| Ok(true)),
             SaveVerdict::Unknown(
@@ -605,12 +617,7 @@ mod tests {
             ),
             SaveVerdict::NothingToLose
         );
-        let prompt_race_decline = StubVcs::new(
-            None,
-            None,
-            vec![Ok(status_facts(&["first.txt"])), Ok(status_facts(&["first.txt", "late.txt"]))],
-            vec![Ok(vec![]), Ok(vec![])],
-        );
+        let prompt_race_decline = StubVcs::new(None, None, ever_changing(), vec![Ok(vec![])]);
         assert_eq!(
             resolve_unsaved_work_with(
                 &with_base,
@@ -665,7 +672,7 @@ mod tests {
                 vec![Ok(status_facts(&["notes.txt"])), Ok(status_facts(&["notes.txt"]))],
                 vec![Ok(vec![]), Ok(vec![])],
             )
-            .with_states(vec![Ok("draft-1".into()), Ok("final-version".into())]);
+            .with_states(["draft-1", "draft-2", "draft-3", "final-version"].map(|s| Ok(s.into())).into());
             assert_eq!(
                 resolve_unsaved_work_with(
                     &with_base,
@@ -681,6 +688,32 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn a_change_while_asking_asks_again_and_saves_what_is_there_then() {
+        let dir = Path::new("ws-test");
+        let with_base = TeardownTarget { ws_id: "ws-1", base: Some("abc"), project_dir: dir, ws_dir: dir };
+        let late = || Ok(status_facts(&["first.txt", "late.txt"]));
+        let one_change = StubVcs::new(
+            None,
+            None,
+            vec![Ok(status_facts(&["first.txt"])), late(), late(), Ok(WorkspaceFacts::default())],
+            vec![Ok(vec![])],
+        );
+        let mut asked = 0;
+        let verdict = resolve_unsaved_work_with(
+            &with_base,
+            &SaveMode::Prompt,
+            &one_change,
+            &Gate::Open,
+            |_| false,
+            |_| {
+                asked += 1;
+                Ok(true)
+            },
+        );
+        assert_eq!((asked, verdict), (2, SaveVerdict::Saved(vec!["workon/ws-1".into()])));
     }
 
     #[test]
