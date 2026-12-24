@@ -159,6 +159,9 @@ impl Server {
         let socket = dir.join("s").display().to_string();
         let config = world.home().join("rex.lua");
         std::fs::write(&config, "").expect("an empty config");
+        // Rex runs the account's login shell. A zsh with no startup file opens its
+        // setup wizard, which swallows what is typed.
+        std::fs::write(world.home().join(".zshrc"), "").expect("a zshrc");
         let child = Command::new(bin)
             .args(["server", "run", "--restore=false", "--listen", &socket, "--state-dir"])
             .arg(dir.join("state"))
@@ -224,7 +227,9 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.rex(&["server", "stop"]);
+        // `rex server stop` needs the state directory to match, and waiting on a
+        // server that stayed up would hang the run.
+        let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
