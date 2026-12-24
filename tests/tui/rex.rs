@@ -28,39 +28,48 @@ fn connect_app(world: &World) {
     std::fs::write(world.path().join("rex-app"), "").expect("a connected app");
 }
 
-/// A `rex` with one session named `demo`, which exists while its file does. The
-/// first terminal listing after `do` still has the terminal and the next is empty.
+/// A `rex` with one session, which exists while its file does and takes its label from its
+/// content (`demo` when it existed at the start). The first waiting listing after `do`
+/// still has the terminal and the next is empty. A `rex-listing` stub replaces the
+/// waiting listing, and a `rex-anywhere` stub answers the listing of every session.
 fn stateful_rex(world: &World, session_exists: bool, show: &str) {
     let state = world.path().join("rex-session");
     let shown = world.path().join("rex-shown");
     let app = world.path().join("rex-app");
     if session_exists {
-        std::fs::write(&state, "").expect("an existing session");
+        std::fs::write(&state, "demo").expect("an existing session");
     }
     let body = format!(
         r#"state='{state}'
 shown='{shown}'
 app='{app}'
-full='{{"blocks":[{{}}]}}'
+full='{{"blocks":[{{"block_id":"block:1"}}]}}'
+made='{{"session_id":"session:1","initial_windows":[{{"block_ids":["block:1"]}}]}}'
 if [ "$1" = -C ]; then shift 2; fi
 case "$1 $2" in
   "client ls")
     if [ -e "$app" ]; then echo '{{"clients":[{PHONE},{UNNAMED},{LOCAL}]}}'
     else echo '{{"clients":[{PHONE},{UNNAMED}]}}'; fi ;;
   "ls --json")
-    if [ -e "$state" ]; then echo '{{"sessions":[{{"session_id":"session:1","label":"demo"}}]}}'
+    if [ -e "$state" ]; then printf '{{"sessions":[{{"session_id":"session:1","label":"%s"}}]}}' "$(cat "$state")"
     else echo '{{"sessions":[]}}'; fi ;;
   "block ls")
     case "$*" in
+      *" -A "*) if command -v rex-anywhere >/dev/null; then rex-anywhere block; fi ;;
       *--autostart=false*)
+        if command -v rex-listing >/dev/null; then exec rex-listing; fi
         if [ -e "$shown" ]; then /bin/rm -f "$shown"; echo "$full"; else echo '{{"blocks":[]}}'; fi ;;
       *) echo "$full" ;;
     esac ;;
-  "new demo")
+  "new --json")
     : > "$state"
-    echo '{{"initial_windows":[{{"block_ids":["block:1"]}}]}}' ;;
+    echo "$made" ;;
+  "new "*)
+    printf %s "$2" > "$state"
+    echo "$made" ;;
   "do session.select") {show} ;;
   "session kill") /bin/rm -f "$state" ;;
+  "session rename") ;;
   "send -s"|"send-key -s") ;;
   *) echo "Error: unknown command \"$1\" for \"rex\"" >&2; exit 1 ;;
 esac"#,
@@ -129,8 +138,9 @@ fn rex_opens_the_app_on_the_session_and_waits_for_it_to_end() {
     assert_eq!(opened[0].args, ["-b", "com.superlogical.rex"]);
     let verbs = verbs(&world);
     let select = verbs.iter().position(|verb| verb.starts_with("-C ")).expect("selected");
-    // Two listings while waiting (one terminal, then none), then the empty session goes.
-    assert_eq!(verbs[select + 1..], ["block ls", "block ls", "session kill"], "{verbs:?}");
+    // Two listings while waiting (one terminal, then none), a look for that terminal in
+    // other sessions, then the empty session goes.
+    assert_eq!(verbs[select + 1..], ["block ls", "block ls", "block ls", "session kill"], "{verbs:?}");
 }
 
 #[test]
@@ -165,7 +175,8 @@ fn rex_says_how_to_allow_the_app_when_it_refuses() {
         .failure()
         .stderr(predicate::str::contains("Rex did not show session 'demo', which is still running."))
         .stderr(predicate::str::contains("Turn on Remote Control under General in the Rex app's settings"))
-        .stderr(predicate::str::contains(REFUSAL));
+        .stderr(predicate::str::contains(REFUSAL))
+        .stderr(predicate::str::contains("  Destroy: rex session kill session:1"));
 
     assert!(calls_starting(&world, "rex", "session").is_empty());
 }
@@ -369,4 +380,174 @@ fn rex_returns_from_attach_when_the_session_ends() {
     send(&world, &proj, &name, "exit");
     assert!(open.wait_for_exit(), "{}", open.screen());
     assert!(server.sessions().is_empty(), "the ended session is removed");
+}
+
+#[test]
+fn rex_does_not_read_an_answer_without_a_list_as_no_sessions() {
+    let world = World::new();
+    let proj = project(&world);
+    world.stubs.set("rex", "echo '{}'");
+
+    world
+        .workon(&proj)
+        .args(["--mux", "rex", "history", "--name", "demo"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("rex ls did not print a list of sessions"));
+}
+
+#[test]
+fn rex_does_not_read_an_answer_without_a_list_as_the_session_ending() {
+    let world = World::new();
+    let proj = project(&world);
+    bless_empty(&world);
+    stateful_rex(&world, true, &shows(&world));
+    connect_app(&world);
+    world.stubs.set("rex-listing", "echo '{}'");
+
+    world
+        .workon(&proj)
+        .args(["--mux", "rex", "--config", "empty", "--name", "demo"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("rex block ls did not print a list of terminals"));
+
+    assert!(calls_starting(&world, "rex", "session").is_empty());
+}
+
+#[test]
+fn rex_waits_for_a_terminal_that_moved_to_another_session() {
+    let world = World::new();
+    let proj = project(&world);
+    bless_empty(&world);
+    stateful_rex(&world, true, &shows(&world));
+    connect_app(&world);
+    // Elsewhere for the first look, gone by the second.
+    let elsewhere = world.path().join("rex-elsewhere");
+    std::fs::write(&elsewhere, "").expect("a moved terminal");
+    world
+        .stubs
+        .set("rex-anywhere", &format!("if [ -e '{0}' ]; then /bin/rm -f '{0}'; echo block:1; fi", elsewhere.display()));
+
+    world.workon(&proj).args(["--mux", "rex", "--config", "empty", "--name", "demo"]).assert().success();
+
+    let looks = calls_starting(&world, "rex-anywhere", "block").len();
+    assert_eq!(looks, 2, "the session is kept while its terminal is elsewhere");
+}
+
+#[test]
+fn w_keeps_the_workspace_and_says_how_to_reach_it_when_rex_does_not_show_it() {
+    let world = World::new();
+    let proj = world.project(&[("README.md", "hello\n")]);
+    bless_empty(&world);
+    stateful_rex(&world, false, &format!("echo 'Error: {REFUSAL}' >&2; exit 1"));
+    connect_app(&world);
+
+    let out = world.workon(&proj).args(["--mux", "rex", "-w", "--config", "empty"]).assert().failure();
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+
+    let kept: Vec<_> = std::fs::read_dir(world.worktrees()).expect("worktrees").flatten().collect();
+    assert_eq!(kept.len(), 1, "the workspace stays");
+    let ws_id = kept[0].file_name().to_string_lossy().trim_start_matches("proj-").to_string();
+    for line in [
+        format!("Created workspace {ws_id}"),
+        format!("  Attach:  workon attach {ws_id} --mux rex"),
+        format!("  Destroy: workon destroy {ws_id}"),
+        "  Destroy: rex session kill session:1".to_string(),
+    ] {
+        assert!(stderr.contains(&line), "missing {line:?}:\n{stderr}");
+    }
+    assert!(calls_starting(&world, "rex", "session").is_empty());
+}
+
+#[test]
+fn rex_attach_does_not_need_zellij() {
+    let world = World::new();
+    let proj = world.project(&[("README.md", "hello\n")]);
+    bless_empty(&world);
+    stateful_rex(&world, false, &shows(&world));
+    connect_app(&world);
+    let created = world.workon(&proj).args(["create", "--config", "empty"]).assert().success();
+    let path = String::from_utf8_lossy(&created.get_output().stdout).trim().to_string();
+    world.stubs.remove("zellij");
+
+    world.workon(Path::new(&path)).args(["--mux", "rex", "attach"]).assert().success();
+}
+
+#[test]
+fn rex_names_a_session_that_starts_with_a_dash_after_creating_it() {
+    let world = World::new();
+    let proj = project(&world);
+    bless_empty(&world);
+    stateful_rex(&world, false, ":");
+
+    world.workon(&proj).args(["--mux", "rex", "run", "--name=-demo", "--config", "empty"]).assert().success();
+
+    let created = calls_starting(&world, "rex", "new");
+    assert_eq!(&created[0].args[..3], ["new", "--json", "--cwd"]);
+    let renamed = calls_starting(&world, "rex", "session");
+    assert_eq!(renamed[0].args, ["session", "rename", "session:1", "--", "-demo"]);
+}
+
+#[test]
+fn rex_removes_a_session_it_could_not_finish_creating() {
+    let world = World::new();
+    let proj = project(&world);
+    bless(&world, "two", "layout {\n    pane\n    pane\n}\n");
+    stateful_rex(&world, false, ":");
+
+    world.workon(&proj).args(["--mux", "rex", "run", "--name", "demo", "--config", "two"]).assert().failure();
+
+    let removed = calls_starting(&world, "rex", "session");
+    assert_eq!(removed.len(), 1, "{removed:?}");
+    assert_eq!(removed[0].args, ["session", "kill", "session:1"]);
+}
+
+#[test]
+fn rex_run_takes_a_name_that_starts_with_a_dash() {
+    let Some(bin) = real_rex() else { return };
+    let world = World::new();
+    let proj = project(&world);
+    bless_empty(&world);
+    let server = Server::start(&world, &bin);
+
+    world.workon(&proj).args(["--mux", "rex", "run", "--name=-dash", "--config", "empty"]).assert().success();
+
+    let labels: Vec<String> = server.sessions().into_iter().map(|session| session.1).collect();
+    assert_eq!(labels, ["-dash"]);
+}
+
+#[test]
+fn rex_attach_follows_a_terminal_moved_to_another_session() {
+    let Some(bin) = real_rex() else { return };
+    let world = World::new();
+    let proj = project(&world);
+    bless_empty(&world);
+    let server = Server::start(&world, &bin);
+    let name = session_name(&world);
+
+    let mut open =
+        world.tui_with(&proj, &["--mux", "rex", "--config", "empty", "--name", &name], &[("SHELL", "/bin/sh")]);
+    until("no session", || !server.sessions().is_empty());
+    until("workon did not reach the wait", || open.screen().contains("returns when the session ends"));
+
+    let from = server.sessions()[0].0.clone();
+    let block = server.json(&["block", "ls", "-s", &from, "--json"])["blocks"][0].clone();
+    let to = server.json(&["new", "elsewhere", "--json"])["session_id"].as_str().expect("id").to_string();
+    let request = serde_json::json!({"session_id": from, "window_id": block["window_id"], "to_session_id": to});
+    server.json(&["api", "call", "session.transfer_window", &request.to_string()]);
+    assert_eq!(server.terminals(&from), 0);
+
+    // Watched for longer than two polls of the wait.
+    let watched = Instant::now();
+    until("the watch did not finish", || {
+        assert!(server.sessions().iter().any(|session| session.0 == from), "returned while its terminal runs");
+        watched.elapsed() > Duration::from_secs(3)
+    });
+
+    let block_id = block["block_id"].as_str().expect("id");
+    assert!(server.rex(&["send", "-b", block_id, "--", "exit"]).status.success());
+    assert!(server.rex(&["send-key", "-b", block_id, "enter"]).status.success());
+    assert!(open.wait_for_exit(), "{}", open.screen());
+    assert!(server.sessions().iter().all(|session| session.0 != from), "the ended session is removed");
 }

@@ -8,10 +8,10 @@ use clap_complete::engine::CompletionCandidate;
 use rand::Rng;
 
 use crate::claude_trust;
-use crate::deps;
 use crate::discover::{self, WsRef};
 use crate::generated::{read_meta, write_meta, WorkspaceMeta, ENV_TEST_LOCAL, WORKON_JSON};
 use crate::layout::{self, Config, ResolvedLayout};
+use crate::mux::{self, MuxKind};
 use crate::not_ready;
 use crate::predestroy::Gate;
 use crate::provision::{self, Provisioner, Resource};
@@ -87,7 +87,9 @@ pub fn run_workspace(
         teardown(&ws, None, SaveMode::NoSave, vcs, &Gate::load()?)?;
         return Ok(false);
     }
-    let session_id = attach(&ws, cfg, resume)?;
+    // The session may hold work, so a failure here removes nothing.
+    let kept = || not_ready::kept_lines(&ws.ws_id, mux::current()).iter().for_each(|line| eprintln!("{line}"));
+    let session_id = attach(&ws, cfg, resume).inspect_err(|_| kept())?;
     teardown(&ws, session_id.as_deref(), SaveMode::Prompt, vcs, &Gate::load()?)?;
     Ok(true)
 }
@@ -465,9 +467,7 @@ pub fn cmd_create(project_dir: &Path, project_name: &str, args: CreateArgs<'_>, 
         println!("{obj}");
     } else {
         println!("{}", path_str(&ws.ws_dir));
-        eprintln!("Created workspace {}", ws.ws_id);
-        eprintln!("  Attach:  workon attach {}", ws.ws_id);
-        eprintln!("  Destroy: workon destroy {}", ws.ws_id);
+        not_ready::kept_lines(&ws.ws_id, MuxKind::Zellij).iter().for_each(|line| eprintln!("{line}"));
     }
     let not_ready = not_ready::create_lines(&ws.ws_id, &ws.failed_steps);
     not_ready.iter().for_each(|line| eprintln!("{line}"));
@@ -485,7 +485,7 @@ pub fn cmd_attach(reference: Option<&str>, config_override: Option<&str>) -> Res
     // hand control to zellij.
     let cfg = layout::read_config(config)?;
     layout::validate_layout(&cfg.layout)?;
-    deps::check_all(&cfg.layout)?;
+    mux::require(&cfg.layout)?;
     cfg.ensure_single_agent_pane()?;
 
     attach(&ws, &cfg, None)?;

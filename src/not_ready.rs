@@ -10,6 +10,8 @@
 
 use std::io::{BufRead, Write};
 
+use crate::mux::MuxKind;
+
 /// Exit status when a setup step failed and the workspace was not opened: `create` kept it, or
 /// `-w` was told not to open it and removed it. Distinct from 1, an error, and 2, clap's usage
 /// error.
@@ -26,6 +28,17 @@ pub fn note(failed_steps: &[String]) -> Option<String> {
 /// opens the workspace without running setup again. Empty when nothing failed.
 pub fn create_lines(ws_id: &str, failed_steps: &[String]) -> Vec<String> {
     note(failed_steps).map(|n| vec![n, format!("Open it anyway with: workon attach {ws_id}")]).unwrap_or_default()
+}
+
+/// Names a workspace that is staying, and the commands that open and remove it.
+/// `mux` adds the `--mux` a session outside zellij is attached with.
+pub fn kept_lines(ws_id: &str, mux: MuxKind) -> [String; 3] {
+    let flag = if mux == MuxKind::Zellij { String::new() } else { format!(" --mux {}", mux.as_str()) };
+    [
+        format!("Created workspace {ws_id}"),
+        format!("  Attach:  workon attach {ws_id}{flag}"),
+        format!("  Destroy: workon destroy {ws_id}"),
+    ]
 }
 
 /// The `-w` pause: when a step failed, print the warning and ask whether to open the session

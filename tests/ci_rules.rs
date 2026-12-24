@@ -246,7 +246,7 @@ fn ci_builds_docs_checks_unused_dependencies_and_the_msrv() {
 /// are run in place, so a tracked one publishes the path of whoever ran the tests.
 #[test]
 fn python_bytecode_is_ignored() {
-    let ignore = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(".gitignore"))
-        .expect("reading .gitignore");
+    let ignore =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(".gitignore")).expect("reading .gitignore");
     assert!(ignore.lines().any(|line| line == "__pycache__/"), "add __pycache__/ to .gitignore");
 }

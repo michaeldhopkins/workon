@@ -7,7 +7,7 @@
 //! passes session ids. A session whose terminals have all exited stays listed with
 //! nothing in it, and counts as not running.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -37,15 +37,34 @@ impl Rex {
 
     /// Ids of every session labelled exactly `name`.
     fn named(&self, name: &str) -> Result<Vec<String>> {
-        Ok(sessions(&self.json(&["ls", "--json"])?)
+        Ok(sessions(&self.json(&["ls", "--json"])?)?
             .into_iter()
             .filter(|(_, label)| label == name)
             .map(|(id, _)| id)
             .collect())
     }
 
+    fn terminals_of(&self, id: &str) -> Result<Vec<String>> {
+        terminals(&self.json(&["block", "ls", "-s", id, "--json"])?)
+    }
+
     fn has_terminal(&self, id: &str) -> Result<bool> {
-        Ok(has_blocks(&self.json(&["block", "ls", "-s", id, "--json"])?))
+        Ok(!self.terminals_of(id)?.is_empty())
+    }
+
+    /// Whether any of `ids` is still in some session. A terminal keeps its id when
+    /// it is moved to another one, and `--json` lists only one session at a time.
+    fn any_running(&self, ids: &HashSet<String>) -> Result<bool> {
+        let out = run(self.cmd().args(["block", "ls", "-A", "-q", "--short=false", "--autostart=false"]))?;
+        let listing = out.stdout_lossy();
+        let mut found = false;
+        for line in listing.lines().map(str::trim).filter(|line| !line.is_empty()) {
+            if !line.starts_with("block:") {
+                bail!("rex block ls did not print a list of terminals");
+            }
+            found |= ids.contains(line);
+        }
+        Ok(found)
     }
 
     fn live(&self, name: &str) -> Result<Option<String>> {
@@ -93,30 +112,57 @@ impl Rex {
             if let Some(err) = failure {
                 return Err(err.context(format!(
                     "Rex did not show session '{name}', which is still running. \
-                     Turn on Remote Control under General in the Rex app's settings and try again."
+                     Turn on Remote Control under General in the Rex app's settings and try again.\n  \
+                     Destroy: rex session kill {id}"
                 )));
             }
             std::thread::sleep(Duration::from_millis(500));
         }
     }
 
-    /// Block while the session has a terminal. A server that cannot be asked is an
-    /// error: it is no proof that the session ended.
-    fn wait_for_end(&self, id: &str) -> Result<()> {
+    /// Block while the session has a terminal, or one it had is running in another
+    /// session. A server that cannot be asked is an error: it is no proof that the
+    /// session ended.
+    fn wait_for_end(&self, id: &str, mut followed: HashSet<String>) -> Result<()> {
         loop {
             let listing = self.cmd().args(["block", "ls", "-s", id, "--json", "--autostart=false"]).run();
             match listing {
                 Ok(out) => {
                     let value: Value = serde_json::from_str(&out.stdout_lossy()).context("rex block ls")?;
-                    if !has_blocks(&value) {
+                    let here = terminals(&value)?;
+                    if here.is_empty() && !self.any_running(&followed)? {
                         return self.remove(id);
                     }
+                    followed.extend(here);
                 }
-                Err(err) if err.stderr().is_some_and(|text| text.contains("not found")) => return Ok(()),
+                Err(err) if err.stderr().is_some_and(|text| text.contains("not found")) => {
+                    if !self.any_running(&followed)? {
+                        return Ok(());
+                    }
+                }
                 Err(err) => return Err(err.into()),
             }
             std::thread::sleep(Duration::from_secs(1));
         }
+    }
+
+    /// The steps after `rex new`, for a session that needs more than it.
+    fn finish(&self, open: &Open<'_>, session: &str, created: &Value, leaves: &[panes::Leaf]) -> Result<()> {
+        // `rex new` reads a label that starts with "-" as an option, and one after
+        // "--" as the command.
+        if open.name.starts_with('-') {
+            run(self.cmd().args(["session", "rename", session, "--", open.name]))?;
+        }
+        if leaves.len() < 2 {
+            return Ok(());
+        }
+        let first_block = block_of_new(created)?;
+        let focused = panes::focused_index(leaves);
+        let env = env_args(open.extra_env, open.clear);
+        for (index, leaf) in leaves.iter().enumerate().skip(1) {
+            run(self.cmd().args(split_args(&first_block, open.dir, &env, leaf, index == focused)))?;
+        }
+        Ok(())
     }
 }
 
@@ -127,7 +173,7 @@ impl super::Multiplexer for Rex {
 
     fn list(&self) -> Result<Vec<String>> {
         let mut names = Vec::new();
-        for (id, label) in sessions(&self.json(&["ls", "--json"])?) {
+        for (id, label) in sessions(&self.json(&["ls", "--json"])?)? {
             if self.has_terminal(&id)? {
                 names.push(label);
             }
@@ -146,20 +192,19 @@ impl super::Multiplexer for Rex {
         if leaves.is_empty() {
             leaves.push(panes::Leaf::shell());
         }
-        let focused = panes::focused_index(&leaves);
         let env = env_args(open.extra_env, open.clear);
-        let mut first_block = String::new();
-        for (index, leaf) in leaves.iter().enumerate() {
-            if index == 0 {
-                let out = run(self.cmd().args(new_args(open.name, open.dir, &env, leaf)))?;
-                if leaves.len() > 1 {
-                    first_block = block_of_new(&out.stdout_lossy())?;
-                }
-            } else {
-                run(self.cmd().args(split_args(&first_block, open.dir, &env, leaf, index == focused)))?;
-            }
+        let out = run(self.cmd().args(new_args(open.name, open.dir, &env, &leaves[0])))?;
+        if leaves.len() < 2 && !open.name.starts_with('-') {
+            return Ok(());
         }
-        Ok(())
+        let created: Value = serde_json::from_str(&out.stdout_lossy()).context("rex new did not print JSON")?;
+        let Some(session) = created["session_id"].as_str() else {
+            bail!("rex new did not name the session it created")
+        };
+        // Half a layout would be taken for the whole one by the next run.
+        self.finish(open, session, &created, &leaves).inspect_err(|_| {
+            let _ = self.remove(session);
+        })
     }
 
     fn send_once(&self, name: &str, text: &str) -> Result<()> {
@@ -187,21 +232,25 @@ impl super::Multiplexer for Rex {
 
     fn attach(&self, name: &str, _dir: &Path) -> Result<()> {
         let id = self.require_live(name)?;
+        // Read before the app shows them, where one can be moved.
+        let terminals = self.terminals_of(&id)?.into_iter().collect();
         self.show(name, &id)?;
         eprintln!("Session '{name}' is open in Rex. workon returns when the session ends.");
-        self.wait_for_end(&id)
+        self.wait_for_end(&id, terminals)
     }
 }
 
-/// `(id, label)` of each session in `rex ls --json`.
-fn sessions(listing: &Value) -> Vec<(String, String)> {
-    let Some(all) = listing["sessions"].as_array() else { return Vec::new() };
-    all.iter()
+/// `(id, label)` of each session in `rex ls --json`. Only a list that is there and
+/// empty means there are no sessions.
+fn sessions(listing: &Value) -> Result<Vec<(String, String)>> {
+    let Some(all) = listing["sessions"].as_array() else { bail!("rex ls did not print a list of sessions") };
+    Ok(all
+        .iter()
         .filter_map(|session| {
             let id = session["session_id"].as_str()?;
             Some((id.to_string(), session["label"].as_str().unwrap_or_default().to_string()))
         })
-        .collect()
+        .collect())
 }
 
 /// The id of the Rex app running on this machine, from `rex client ls --json`. Apps
@@ -215,13 +264,17 @@ fn local_app(listing: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-fn has_blocks(listing: &Value) -> bool {
-    listing["blocks"].as_array().is_some_and(|blocks| !blocks.is_empty())
+/// The block ids in `rex block ls --json`. As with sessions, only a list that is
+/// there and empty means there are none.
+fn terminals(listing: &Value) -> Result<Vec<String>> {
+    listing["blocks"]
+        .as_array()
+        .and_then(|blocks| blocks.iter().map(|block| block["block_id"].as_str().map(str::to_string)).collect())
+        .context("rex block ls did not print a list of terminals")
 }
 
-fn block_of_new(stdout: &str) -> Result<String> {
-    let value: Value = serde_json::from_str(stdout).context("rex new did not print JSON")?;
-    match value["initial_windows"][0]["block_ids"][0].as_str() {
+fn block_of_new(created: &Value) -> Result<String> {
+    match created["initial_windows"][0]["block_ids"][0].as_str() {
         Some(id) => Ok(id.to_string()),
         None => bail!("rex new did not name the terminal it created"),
     }
@@ -245,7 +298,11 @@ fn command_args(leaf: &panes::Leaf) -> Vec<String> {
 }
 
 fn new_args(name: &str, dir: &Path, env: &[String], leaf: &panes::Leaf) -> Vec<String> {
-    let mut args = vec!["new".to_string(), name.to_string(), "--json".to_string()];
+    let mut args = vec!["new".to_string()];
+    if !name.starts_with('-') {
+        args.push(name.to_string());
+    }
+    args.push("--json".to_string());
     args.push("--cwd".to_string());
     args.push(dir.display().to_string());
     args.extend_from_slice(env);
@@ -301,10 +358,14 @@ mod tests {
     fn listings_read_ids_labels_and_blocks() {
         let listing: Value =
             serde_json::from_str(r#"{"sessions":[{"session_id":"session:1","label":"demo"},{"label":"x"}]}"#).unwrap();
-        assert_eq!(sessions(&listing), [("session:1".to_string(), "demo".to_string())]);
-        assert!(!has_blocks(&serde_json::json!({"blocks": []})));
-        assert!(has_blocks(&serde_json::json!({"blocks": [{}]})));
-        assert_eq!(block_of_new(r#"{"initial_windows":[{"block_ids":["block:1"]}]}"#).unwrap(), "block:1");
-        assert!(block_of_new("{}").is_err());
+        assert_eq!(sessions(&listing).unwrap(), [("session:1".to_string(), "demo".to_string())]);
+        assert!(sessions(&serde_json::json!({"sessions": null})).is_err());
+        assert!(terminals(&serde_json::json!({"blocks": []})).unwrap().is_empty());
+        assert_eq!(terminals(&serde_json::json!({"blocks": [{"block_id": "block:1"}]})).unwrap(), ["block:1"]);
+        assert!(terminals(&serde_json::json!({})).is_err());
+        assert!(terminals(&serde_json::json!({"blocks": [{}]})).is_err());
+        let created = serde_json::json!({"initial_windows": [{"block_ids": ["block:1"]}]});
+        assert_eq!(block_of_new(&created).unwrap(), "block:1");
+        assert!(block_of_new(&serde_json::json!({})).is_err());
     }
 }
