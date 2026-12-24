@@ -568,3 +568,17 @@ fn w_prompt_edit_in_place_keeps_workspace_git() {
         );
     }
 }
+
+#[test]
+fn w_jj_declining_when_only_large_files_are_unsaved_names_them() {
+    let Some((world, proj)) = jj_world() else { return };
+    world.stubs.set("zellij", &zellij_that("head -c 2097152 /dev/zero > big.bin", NO_SESSIONS));
+
+    let mut tui = world.tui(&proj, &["-w"]);
+    tui.wait_for_text("large:    big.bin");
+    tui.wait_for_text("? [Y/n]");
+    tui.press("n\r");
+
+    assert!(tui.wait_for_exit(), "{}", tui.screen());
+    tui.wait_for_text("Not saved. These files were never recorded by jj and can't be recovered: big.bin");
+}

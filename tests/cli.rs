@@ -4532,3 +4532,35 @@ fn destroy_lists_unsaved_work_and_says_nothing_about_it_when_there_is_none() {
     assert!(stderr.contains(banner), "{stderr}");
     assert!(stderr.contains(&format!("    commit:   {}  kept note", short.trim())), "{stderr}");
 }
+
+#[test]
+fn destroy_no_save_names_the_files_jj_never_recorded() {
+    let Some(repo) = JjRepo::new() else { return };
+    let (_ws_id, ws_dir) = jj_create_named(&repo, "gone", Some("main"));
+    std::fs::write(ws_dir.join("one.txt"), "1\n").unwrap();
+    std::fs::write(ws_dir.join("two.txt"), "2\n").unwrap();
+
+    let out = repo.world.workon(&repo.proj).args(["destroy", "--no-save", ws_dir.to_str().unwrap()]).assert().success();
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+    let line = "Not saved. These files were never recorded by jj and can't be recovered: one.txt, two.txt\n";
+    assert!(stderr.contains(line), "{stderr}");
+    assert!(!stderr.contains("Recover later"), "{stderr}");
+    let log = jj_in(&repo.world, &repo.proj, &["log", "--ignore-working-copy", "-r", "all()", "--summary"]);
+    assert!(!log.contains("one.txt"), "listing them must not record them: {log}");
+}
+
+#[test]
+fn destroy_no_save_in_a_git_worktree_does_not_point_at_jj() {
+    let world = World::new();
+    let proj = world.project(&[]);
+    let report = create_json(&world, &proj, "gone");
+    let ws_dir = PathBuf::from(report["path"].as_str().unwrap());
+    std::fs::write(ws_dir.join("one.txt"), "1\n").unwrap();
+
+    let out = world.workon(&proj).args(["destroy", "--no-save", ws_dir.to_str().unwrap()]).assert().success();
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+    let line =
+        "Not saved. Uncommitted and untracked files can't be recovered. Unbranched commits: git fsck --lost-found\n";
+    assert!(stderr.contains(line), "{stderr}");
+    assert!(!stderr.contains("jj log"), "{stderr}");
+}

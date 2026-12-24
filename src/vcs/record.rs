@@ -86,6 +86,23 @@ pub(crate) fn record_jj_working_copy_with_timeout(ws_dir: &Path, timeout: Durati
     Ok(recording)
 }
 
+/// Listing is only for a message about a workspace that is being deleted anyway, so it
+/// must not hold the deletion up.
+const JJ_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The files jj has never recorded. `auto-track=none()` keeps this from recording them.
+pub(crate) fn never_recorded_jj(ws_dir: &Path) -> Result<Vec<String>> {
+    require_jj_dir(ws_dir)?;
+    let output = jj_cmd(
+        ws_dir,
+        &["status"],
+        &[r#"--config=snapshot.auto-track="none()""#, r#"--config=templates.commit_summary="self.commit_id()""#],
+        Some(JJ_LIST_TIMEOUT),
+    )?;
+    let stdout = String::from_utf8(output.stdout).map_err(|_| anyhow::anyhow!("`jj status` output was not utf-8"))?;
+    Ok(parse::check_jj_status(&stdout, &output.stderr)?.untracked)
+}
+
 /// Run `jj` inside `ws_dir`'s own working copy (without `--ignore-working-copy`).
 pub(crate) fn run_jj_wc(ws_dir: &Path, args: &[&str]) -> Result<()> {
     require_jj_dir(ws_dir)?;

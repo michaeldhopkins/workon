@@ -221,6 +221,10 @@ impl Vcs for JjBackend {
         let _ = run_jj(project_dir, &["status"]);
     }
 
+    fn never_recorded(&self, ws_dir: &Path) -> Option<Vec<String>> {
+        Some(record::never_recorded_jj(ws_dir).unwrap_or_default())
+    }
+
     fn record_working_copy(&self, ws_dir: &Path) -> Result<Recording> {
         super::record::record_jj_working_copy(ws_dir)
     }

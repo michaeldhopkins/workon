@@ -60,6 +60,26 @@ fn shell_word(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
+/// What is gone for good after deleting without saving. `never_recorded` is `None`
+/// where the backend keeps no record of uncommitted files.
+pub(crate) fn not_saved_line(never_recorded: Option<&[String]>, had_unsaved: bool) -> Option<String> {
+    match never_recorded {
+        Some(files) if !files.is_empty() => {
+            let names: Vec<String> = files.iter().map(|f| sanitize_single_line(f)).collect();
+            Some(format!(
+                "Not saved. These files were never recorded by jj and can't be recovered: {}",
+                names.join(", ")
+            ))
+        }
+        Some(_) => had_unsaved.then(|| "Not saved. Recover later with: jj log".to_string()),
+        None => had_unsaved.then(|| {
+            "Not saved. Uncommitted and untracked files can't be recovered. Unbranched commits: \
+             git fsck --lost-found"
+                .to_string()
+        }),
+    }
+}
+
 /// Default-yes answer: empty input (bare Enter, or EOF from a closed
 /// session) and any `y`/`yes` mean yes; only an explicit `n`/`no`/other
 /// declines.

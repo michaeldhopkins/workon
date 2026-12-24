@@ -71,6 +71,10 @@ impl Vcs for GitBackend {
         // git worktrees have their own index; no sync needed.
     }
 
+    fn never_recorded(&self, _ws_dir: &Path) -> Option<Vec<String>> {
+        None
+    }
+
     fn record_working_copy(&self, ws_dir: &Path) -> Result<Recording> {
         let out = record::run_git_clean_raw(ws_dir, &["status", "--porcelain=v1", "-uall", "-z"])?;
         let oversized = parse::parse_git_status_entries_z(&out.stdout)?

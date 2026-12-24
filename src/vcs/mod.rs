@@ -85,6 +85,13 @@ pub trait Vcs: Send + Sync {
     /// unsaved work (never the primary checkout).
     fn record_working_copy(&self, ws_dir: &Path) -> Result<Recording>;
 
+    /// Files in the workspace that were never recorded, so deleting it loses them for
+    /// good, or `None` where nothing uncommitted can be recovered at all. Listing them
+    /// records none of them.
+    fn never_recorded(&self, _ws_dir: &Path) -> Option<Vec<String>> {
+        Some(Vec::new())
+    }
+
     /// Content-based fingerprint of the entire workspace after recording it, used
     /// to detect any edit (including in-place edits to already-changed files)
     /// while waiting at the interactive save prompt.

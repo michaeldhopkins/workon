@@ -8,8 +8,8 @@ pub(crate) use crate::evaluate::evaluate_workspace;
 use crate::kept::Moved;
 use crate::predestroy::Gate;
 use crate::teardown_words::{
-    file_lines, kept_footer, print_asking_again, print_kept_large_files, print_too_large, print_unsaved_banner,
-    should_save,
+    file_lines, kept_footer, not_saved_line, print_asking_again, print_kept_large_files, print_too_large,
+    print_unsaved_banner, should_save,
 };
 use crate::vcs::record::sanitize_single_line;
 use crate::vcs::{Recording, StrandedCommit, Vcs};
@@ -234,6 +234,16 @@ where
     }
 }
 
+/// [`Vcs::never_recorded`] without the files workon generated and nobody edited.
+fn never_recorded<G>(target: &TeardownTarget<'_>, vcs: &dyn Vcs, is_unmodified: &G) -> Option<Vec<String>>
+where
+    G: Fn(&str) -> bool,
+{
+    let mut files = vcs.never_recorded(target.ws_dir)?;
+    files.retain(|f| !is_unmodified(f));
+    Some(files)
+}
+
 fn run_gate(gate: &Gate, target: &TeardownTarget<'_>) -> std::result::Result<(), SaveVerdict> {
     gate.check(target.project_dir, target.ws_dir).map_err(|err| SaveVerdict::Refused(err.to_string()))
 }
@@ -288,11 +298,14 @@ where
     let ws_display = sanitize_single_line(&target.ws_dir.display().to_string());
     if !save.preserves_work() {
         run_gate(gate, target)?;
-        if let Ok(work) = inspect_unsaved(target, vcs, &is_ignored_generated, false)
-            && work.has_unsaved()
-        {
-            print_unsaved_banner(&work);
-            eprintln!("Not saved. Recover later with: jj log");
+        // Listed first: it records edits to tracked files, which the check below then shows.
+        let never_recorded = never_recorded(target, vcs, &is_ignored_generated);
+        let work = inspect_unsaved(target, vcs, &is_ignored_generated, false).ok().filter(UnsavedWork::has_unsaved);
+        if let Some(work) = &work {
+            print_unsaved_banner(work);
+        }
+        if let Some(line) = not_saved_line(never_recorded.as_deref(), work.is_some()) {
+            eprintln!("{line}");
         }
         return Ok(SaveVerdict::NothingToLose);
     }
@@ -309,7 +322,10 @@ where
         let (save_it, asked) =
             confirm_unchanged_prompt(work, target, vcs, &is_ignored_generated, ask_save, &ws_display)?;
         if !save_it {
-            eprintln!("Not saved. Recover later with: jj log");
+            let never_recorded = never_recorded(target, vcs, &is_ignored_generated);
+            if let Some(line) = not_saved_line(never_recorded.as_deref(), true) {
+                eprintln!("{line}");
+            }
             return Ok(SaveVerdict::NothingToLose);
         }
         work = asked;

@@ -101,6 +101,9 @@ impl Vcs for PinnedBase {
     fn record_working_copy(&self, ws_dir: &Path) -> Result<super::Recording> {
         self.inner.record_working_copy(ws_dir)
     }
+    fn never_recorded(&self, ws_dir: &Path) -> Option<Vec<String>> {
+        self.inner.never_recorded(ws_dir)
+    }
     fn workspace_state(&self, ws_id: &str, project_dir: &Path, ws_dir: &Path) -> Result<String> {
         self.inner.workspace_state(ws_id, project_dir, ws_dir)
     }
