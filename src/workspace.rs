@@ -11,7 +11,7 @@ use crate::claude_trust;
 use crate::discover::{self, WsRef};
 use crate::generated::{read_meta, write_meta, WorkspaceMeta, ENV_TEST_LOCAL, WORKON_JSON};
 use crate::layout::{self, Config, ResolvedLayout};
-use crate::mux::{self, MuxKind};
+use crate::mux;
 use crate::not_ready;
 use crate::predestroy::Gate;
 use crate::provision::{self, Provisioner, Resource};
@@ -348,7 +348,7 @@ fn teardown(
     eprintln!("Cleaning up workspace {}...", crate::vcs::record::sanitize_single_line(&ws.ws_id));
     if let Some(sid) = session_id {
         eprintln!("Agent session: {sid}");
-        eprintln!("  Resume with: workon -w --resume {sid}");
+        eprintln!("  Resume with: {}", mux::current().command(&format!("workon -w --resume {sid}")));
     }
 
     let meta_resources = read_meta(&ws_dir).resources_or_legacy();
@@ -467,9 +467,9 @@ pub fn cmd_create(project_dir: &Path, project_name: &str, args: CreateArgs<'_>, 
         println!("{obj}");
     } else {
         println!("{}", path_str(&ws.ws_dir));
-        not_ready::kept_lines(&ws.ws_id, MuxKind::Zellij).iter().for_each(|line| eprintln!("{line}"));
+        not_ready::kept_lines(&ws.ws_id, mux::current()).iter().for_each(|line| eprintln!("{line}"));
     }
-    let not_ready = not_ready::create_lines(&ws.ws_id, &ws.failed_steps);
+    let not_ready = not_ready::create_lines(&ws.ws_id, &ws.failed_steps, mux::current());
     not_ready.iter().for_each(|line| eprintln!("{line}"));
     Ok(not_ready.is_empty())
 }

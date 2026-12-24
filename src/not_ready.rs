@@ -26,17 +26,17 @@ pub fn note(failed_steps: &[String]) -> Option<String> {
 
 /// The lines `workon create` ends with when a step failed: the warning, then the command that
 /// opens the workspace without running setup again. Empty when nothing failed.
-pub fn create_lines(ws_id: &str, failed_steps: &[String]) -> Vec<String> {
-    note(failed_steps).map(|n| vec![n, format!("Open it anyway with: workon attach {ws_id}")]).unwrap_or_default()
+pub fn create_lines(ws_id: &str, failed_steps: &[String], mux: MuxKind) -> Vec<String> {
+    let open = format!("Open it anyway with: {}", mux.command(&format!("workon attach {ws_id}")));
+    note(failed_steps).map(|n| vec![n, open]).unwrap_or_default()
 }
 
 /// Names a workspace that is staying, and the commands that open and remove it.
-/// `mux` adds the `--mux` a session outside zellij is attached with.
+/// `mux` is the one the session opens in; see [`MuxKind::command`].
 pub fn kept_lines(ws_id: &str, mux: MuxKind) -> [String; 3] {
-    let flag = if mux == MuxKind::Zellij { String::new() } else { format!(" --mux {}", mux.as_str()) };
     [
         format!("Created workspace {ws_id}"),
-        format!("  Attach:  workon attach {ws_id}{flag}"),
+        format!("  Attach:  {}", mux.command(&format!("workon attach {ws_id}"))),
         format!("  Destroy: workon destroy {ws_id}"),
     ]
 }
@@ -81,9 +81,9 @@ mod tests {
 
     #[test]
     fn create_ends_with_the_warning_then_the_command_that_opens_it() {
-        assert!(create_lines("ws-abc123", &[]).is_empty());
+        assert!(create_lines("ws-abc123", &[], MuxKind::Zellij).is_empty());
         assert_eq!(
-            create_lines("ws-abc123", &steps(&["rails db:schema:load"])),
+            create_lines("ws-abc123", &steps(&["rails db:schema:load"]), MuxKind::Zellij),
             [
                 "Warning: the workspace is not ready; failed (output above): rails db:schema:load",
                 "Open it anyway with: workon attach ws-abc123",

@@ -19,6 +19,15 @@ impl MuxKind {
         }
     }
 
+    /// A `workon …` command to print for the user to run: it names this multiplexer
+    /// unless it is the default. Every printed command that opens a session is built here.
+    pub fn command(self, command: &str) -> String {
+        match self {
+            Self::Zellij => command.to_string(),
+            _ => format!("{command} --mux {}", self.as_str()),
+        }
+    }
+
     /// `zellij`, `tmux`, `zmx`, or `rex`. Anything else is an error the CLI can show.
     pub fn from_name(name: &str) -> Result<Self, String> {
         match name {
@@ -44,6 +53,18 @@ mod tests {
     fn each_known_name_reads_back() {
         for kind in [MuxKind::Zellij, MuxKind::Tmux, MuxKind::Zmx, MuxKind::Rex] {
             assert_eq!(MuxKind::from_name(kind.as_str()).unwrap(), kind);
+        }
+    }
+
+    #[test]
+    fn a_printed_command_names_every_multiplexer_but_the_default() {
+        for (kind, printed) in [
+            (MuxKind::Zellij, "workon attach x"),
+            (MuxKind::Tmux, "workon attach x --mux tmux"),
+            (MuxKind::Zmx, "workon attach x --mux zmx"),
+            (MuxKind::Rex, "workon attach x --mux rex"),
+        ] {
+            assert_eq!(kind.command("workon attach x"), printed);
         }
     }
 

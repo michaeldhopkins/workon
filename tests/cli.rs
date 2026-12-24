@@ -690,6 +690,17 @@ fn create_without_json_ends_with_the_same_lines() {
     );
 }
 
+/// The command that opens a not-ready workspace names the multiplexer in use.
+#[test]
+fn create_opens_a_not_ready_workspace_with_the_same_multiplexer() {
+    for mux in ["tmux", "zmx", "rex"] {
+        let failing = [("bundle", "exit 1")];
+        let (_world, stdout, stderr) = create_not_ready(&rails(&[]), &failing, &["--mux", mux]);
+        let ws_id = stdout.trim().rsplit_once("proj-").map(|(_, id)| id).unwrap();
+        assert_eq!(last_lines(&stderr, 1), [format!("Open it anyway with: workon attach {ws_id} --mux {mux}")]);
+    }
+}
+
 /// A Rails listing that cannot run (the server is down, the task fails) is a failed step,
 /// and prepare does not run against the primary checkout's databases.
 #[test]

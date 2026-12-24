@@ -442,3 +442,58 @@ fn workon_mux_selects_the_multiplexer_unless_empty() {
     assert_eq!(empty.stubs.call("zellij", "--new-session-with-layout").args[2..], ["--session", "proj"]);
     assert!(empty.stubs.calls("tmux").is_empty());
 }
+
+#[test]
+fn send_takes_mux_on_either_side_of_text_that_starts_with_a_dash() {
+    for argv in [
+        ["send", "--mux", "tmux", "--name", "demo", "--", "-n"],
+        ["--mux", "tmux", "send", "--name", "demo", "--", "-n"],
+    ] {
+        let world = World::new();
+        let proj = project(&world);
+        world.workon(&proj).args(argv).assert().success();
+        let typed = calls_starting(&world, "tmux", "send-keys");
+        assert_eq!(typed[0].args, ["send-keys", "-t", "=demo:", "-l", "--", "-n"], "{argv:?}");
+    }
+}
+
+#[test]
+fn exec_keeps_mux_out_of_the_command_it_runs() {
+    let world = World::new();
+    let proj = world.project(&[("README.md", "hello\n")]);
+    let ws = world.workon(&proj).arg("create").assert().success();
+    let path = String::from_utf8_lossy(&ws.get_output().stdout).trim().to_string();
+
+    let out = world
+        .workon(&proj)
+        .args(["exec", "--mux", "tmux", path.as_str(), "--", "/bin/echo", "only"])
+        .assert()
+        .success();
+    assert_eq!(String::from_utf8_lossy(&out.get_output().stdout), "only\n");
+}
+
+/// The commands `create` prints name the multiplexer the next one has to name too.
+#[test]
+fn create_prints_commands_that_name_the_multiplexer_unless_it_is_zellij() {
+    for (mux, flag) in [("zellij", ""), ("tmux", " --mux tmux"), ("zmx", " --mux zmx"), ("rex", " --mux rex")] {
+        let world = World::new();
+        let proj = world.project(&[("README.md", "hello\n")]);
+        let out = world.workon(&proj).args(["--mux", mux, "create"]).assert().success().get_output().clone();
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let ws_id = path.rsplit_once("proj-").map(|(_, id)| id).expect("a ws id");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let attach = format!("  Attach:  workon attach {ws_id}{flag}\n");
+        assert!(stderr.contains(&attach), "{mux}: missing {attach:?}:\n{stderr}");
+    }
+}
+
+/// The resume line a finished `-w` prints is run later, in a shell that only has its words.
+#[test]
+fn w_prints_a_resume_command_that_names_the_multiplexer() {
+    let world = World::new();
+    let proj = world.project(&[("README.md", "hello\n")]);
+    let out = world.workon(&proj).args(["--mux", "tmux", "-w"]).assert().success().get_output().clone();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let line = stderr.lines().find(|line| line.contains("Resume with:")).unwrap_or_else(|| panic!("{stderr}"));
+    assert!(line.ends_with(" --mux tmux"), "{line}");
+}

@@ -258,7 +258,6 @@ mod tests {
         assert!(err.to_string().contains("unknown multiplexer 'screen'. workon supports zellij, tmux, zmx, and rex."));
     }
 
-
     /// Every subcommand that takes `--mux`, spelled before and after its name, with a `--`
     /// and with a value that starts with a dash.
     #[test]
