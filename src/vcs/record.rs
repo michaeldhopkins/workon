@@ -78,12 +78,19 @@ pub(crate) fn record_jj_working_copy_with_timeout(ws_dir: &Path, timeout: Durati
         String::from_utf8(sparse_out.stdout).map_err(|_| anyhow::anyhow!("`jj sparse list` output was not utf-8"))?;
     parse::check_full_sparse_tree(&sparse_stdout)?;
 
+    require_working_copy_commit(ws_dir, timeout)?;
     let output =
         jj_cmd(ws_dir, &["status"], &[r#"--config=templates.commit_summary="self.commit_id()""#], Some(timeout))?;
     let stdout = String::from_utf8(output.stdout).map_err(|_| anyhow::anyhow!("`jj status` output was not utf-8"))?;
     let recording = parse::check_jj_status(&stdout, &output.stderr)?;
     let _ = jj_working_copy_commit_id_with_timeout(ws_dir, timeout)?;
     Ok(recording)
+}
+
+/// Fails in a workspace jj has forgotten. Asked before any command that reads the
+/// working copy: jj 0.45.1 registers such a workspace again when one runs there.
+fn require_working_copy_commit(ws_dir: &Path, timeout: Duration) -> Result<()> {
+    jj_working_copy_commit_id_with_timeout(ws_dir, timeout).map(|_| ())
 }
 
 /// Listing is only for a message about a workspace that is being deleted anyway, so it
@@ -93,6 +100,7 @@ const JJ_LIST_TIMEOUT: Duration = Duration::from_secs(10);
 /// The files jj has never recorded. `auto-track=none()` keeps this from recording them.
 pub(crate) fn never_recorded_jj(ws_dir: &Path) -> Result<Vec<String>> {
     require_jj_dir(ws_dir)?;
+    require_working_copy_commit(ws_dir, JJ_LIST_TIMEOUT)?;
     let output = jj_cmd(
         ws_dir,
         &["status"],

@@ -6,6 +6,12 @@
 
 - `--mux rex` and `WORKON_MUX=rex` run sessions in [Rex](https://www.superlogical.com/rex). `workon` shows the session in the Rex app, which uses Remote Control.
 
+### Fixes
+
+- `send`, `exec` and `attach` given `--mux` now read what follows `--` as written, for tmux and zmx as well. Before, `send --mux tmux -- --help` failed, and `exec --mux tmux REF -- CMD` also passed `--mux tmux` to `CMD`.
+- The commands workon prints name the multiplexer in use, `workon destroy … --no-save` included. They say `--mux zellij` when `WORKON_MUX` names another one.
+- `workon destroy` of a workspace jj had already forgotten no longer registers it with jj again, as happened with jj 0.45.1.
+
 ## [0.31.1] - 2026-12-24
 
 ### Fixes

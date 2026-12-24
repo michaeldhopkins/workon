@@ -1647,6 +1647,22 @@ fn destroy_finishes_a_forgotten_workspace_by_its_directory() {
     assert!(!names.iter().any(|n| n == "proj-feature"), "jj still has proj-feature: {names:?}");
 }
 
+/// The same without `--no-save`. jj 0.45.1 registers a forgotten workspace again when a
+/// command reads its working copy, so destroy must not run one there.
+#[test]
+fn destroy_that_saves_does_not_register_a_forgotten_workspace_again() {
+    let Some(repo) = JjRepo::new() else { return };
+    let dir = repo.world.worktrees().join("proj-feature");
+    repo.add(&dir, "proj-feature");
+    jj_in(&repo.world, &repo.proj, &["workspace", "forget", "proj-feature"]);
+
+    repo.world.workon(&repo.proj).args(["destroy", dir.to_str().unwrap()]).assert().failure();
+
+    assert!(dir.exists(), "removed files it could not record");
+    let names = jj_names(&repo.world, &repo.proj);
+    assert!(!names.iter().any(|n| n == "proj-feature"), "jj has proj-feature again: {names:?}");
+}
+
 /// A path inside a workspace is not the workspace. Destroy leaves that subdirectory.
 #[test]
 fn destroy_of_a_subdirectory_inside_a_workspace_leaves_it() {
@@ -2184,6 +2200,26 @@ fn a_kept_workspace_lists_each_unrecorded_file_and_how_to_look_or_delete() {
 
     repo.world.workon(&repo.proj).args(["destroy", &ws_id, "--no-save"]).assert().success();
     assert_removed_soon(&ws_dir);
+}
+
+/// The command `destroy` suggests keeps the multiplexer the person chose, including
+/// the default one chosen over `WORKON_MUX`.
+#[test]
+fn a_kept_workspace_hint_names_the_multiplexer_in_use() {
+    let Some(repo) = JjRepo::new() else { return };
+    write_jj_user_config(&repo.world, "[snapshot]\nauto-track = \"none()\"\n");
+    let (ws_id, ws_dir) = jj_create_named(&repo, "footer", Some("main"));
+    std::fs::write(ws_dir.join("one.txt"), "1\n").unwrap();
+
+    for (flag, from_env) in [("rex", ""), ("zellij", "rex")] {
+        repo.world
+            .workon(&repo.proj)
+            .env("WORKON_MUX", from_env)
+            .args(["destroy", &ws_id, "--mux", flag])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(format!("workon destroy {ws_id} --no-save --mux {flag}\n")));
+    }
 }
 
 /// Reproduces the 0.31.0 data loss bug: creating a file in a jj workspace without
