@@ -74,6 +74,7 @@ case "$1 $2" in
   "do session.select") {show} ;;
   "session kill") /bin/rm -f "$state" ;;
   "session rename") ;;
+  "capture -s") echo ready ;;
   "split -b") if command -v rex-split >/dev/null; then rex-split split; else exit 1; fi ;;
   "send -s"|"send-key -s") ;;
   *) echo "Error: unknown command \"$1\" for \"rex\"" >&2; exit 1 ;;
@@ -677,4 +678,13 @@ fn rex_new_session_replaces_a_running_one() {
     let removed = verbs.iter().position(|verb| verb == "session kill").expect("the old session is removed");
     let created = verbs.iter().position(|verb| verb.starts_with("new ")).expect("a new session");
     assert!(removed < created, "{verbs:?}");
+}
+
+#[test]
+fn rex_history_prints_what_the_session_shows() {
+    let world = World::new();
+    let proj = project(&world);
+    stateful_rex(&world, true, ":");
+
+    world.workon(&proj).args(["--mux", "rex", "history", "--name", "demo"]).assert().success().stdout("ready\n");
 }
