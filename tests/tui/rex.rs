@@ -1,8 +1,8 @@
 //! `--mux rex`.
 //!
 //! Stub tests record the argv workon passes. The rest start a private Rex server and
-//! drive the real `rex` against it, and skip when Rex is not installed. No test lets
-//! the real `rex` see `app` or `do`: those open and steer the Rex app, so showing a
+//! drive the real `rex` against it, and skip when Rex is not installed. `open` is a stub
+//! and the real `rex` never sees `do`: those open and steer the Rex app, so showing a
 //! session in the app is not covered here.
 
 use std::path::{Path, PathBuf};
@@ -14,19 +14,39 @@ use predicates::prelude::*;
 use super::mux::{bless, bless_empty, calls_starting, drive, installed, project, session_name, wait_and_read};
 use crate::support::World;
 
+/// The apps a server lists for an owner with a phone: it arrives over the network, this
+/// machine's app over the Unix socket, beside a connection that has not said what it is.
+const PHONE: &str = r#"{"client_id":"client:phone","info":{"kind":"app","platform":"ios"},"principal":{"kind":"peer","transport":"tailscale"}}"#;
+const UNNAMED: &str = r#"{"client_id":"client:unnamed","principal":{"kind":"peer","transport":"unix"}}"#;
+const LOCAL: &str = r#"{"client_id":"client:mac","info":{"kind":"app","platform":"macos"},"principal":{"kind":"peer","transport":"unix"}}"#;
+
+/// What Rex 1.0.1 says with Remote Control off.
+const REFUSAL: &str = "Rex.app is not accepting actions. Turn on Remote Control in its Settings under General.";
+
+/// This machine's app is connected, as when Rex is already open.
+fn connect_app(world: &World) {
+    std::fs::write(world.path().join("rex-app"), "").expect("a connected app");
+}
+
 /// A `rex` with one session named `demo`, which exists while its file does. The
 /// first terminal listing after `do` still has the terminal and the next is empty.
 fn stateful_rex(world: &World, session_exists: bool, show: &str) {
     let state = world.path().join("rex-session");
     let shown = world.path().join("rex-shown");
+    let app = world.path().join("rex-app");
     if session_exists {
         std::fs::write(&state, "").expect("an existing session");
     }
     let body = format!(
         r#"state='{state}'
 shown='{shown}'
+app='{app}'
 full='{{"blocks":[{{}}]}}'
+if [ "$1" = -C ]; then shift 2; fi
 case "$1 $2" in
+  "client ls")
+    if [ -e "$app" ]; then echo '{{"clients":[{PHONE},{UNNAMED},{LOCAL}]}}'
+    else echo '{{"clients":[{PHONE},{UNNAMED}]}}'; fi ;;
   "ls --json")
     if [ -e "$state" ]; then echo '{{"sessions":[{{"session_id":"session:1","label":"demo"}}]}}'
     else echo '{{"sessions":[]}}'; fi ;;
@@ -41,11 +61,15 @@ case "$1 $2" in
     echo '{{"initial_windows":[{{"block_ids":["block:1"]}}]}}' ;;
   "do session.select") {show} ;;
   "session kill") /bin/rm -f "$state" ;;
+  "send -s"|"send-key -s") ;;
+  *) echo "Error: unknown command \"$1\" for \"rex\"" >&2; exit 1 ;;
 esac"#,
         state = state.display(),
         shown = shown.display(),
+        app = app.display(),
     );
     world.stubs.set("rex", &body);
+    world.stubs.set("open", &format!(": > '{}'", app.display()));
 }
 
 fn shows(world: &World) -> String {
@@ -82,9 +106,10 @@ fn rex_run_creates_a_session_and_types_the_command() {
     let typed = calls_starting(&world, "rex", "send");
     assert_eq!(typed[0].args, ["send", "-s", "session:1", "--", "printf ready"]);
     assert_eq!(calls_starting(&world, "rex", "send-key")[0].args, ["send-key", "-s", "session:1", "enter"]);
-    assert!(calls_starting(&world, "rex", "app").is_empty());
+    assert!(world.stubs.calls("open").is_empty());
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn rex_opens_the_app_on_the_session_and_waits_for_it_to_end() {
     let world = World::new();
@@ -99,33 +124,30 @@ fn rex_opens_the_app_on_the_session_and_waits_for_it_to_end() {
         .success()
         .stderr(predicate::str::contains("Session 'demo' is open in Rex. workon returns when the session ends."));
 
-    let selected = calls_starting(&world, "rex", "do");
-    assert_eq!(selected[0].args, ["do", "session.select", "session_id=session:1"]);
+    let opened = world.stubs.calls("open");
+    assert_eq!(opened.len(), 1, "{opened:?}");
+    assert_eq!(opened[0].args, ["-b", "com.superlogical.rex"]);
     let verbs = verbs(&world);
-    let app = verbs.iter().position(|verb| verb == "app").expect("the app is opened");
-    let select = verbs.iter().position(|verb| verb == "do session.select").expect("selected");
-    assert!(app < select, "{verbs:?}");
+    let select = verbs.iter().position(|verb| verb.starts_with("-C ")).expect("selected");
     // Two listings while waiting (one terminal, then none), then the empty session goes.
     assert_eq!(verbs[select + 1..], ["block ls", "block ls", "session kill"], "{verbs:?}");
 }
 
 #[test]
-fn rex_inside_a_rex_terminal_does_not_open_the_app_again() {
+fn rex_switches_only_this_machines_app_and_leaves_a_connected_one_open() {
     let world = World::new();
     let proj = project(&world);
     bless_empty(&world);
     stateful_rex(&world, true, &shows(&world));
+    connect_app(&world);
 
-    world
-        .workon(&proj)
-        .env("REX_BLOCK", "block:9")
-        .args(["--mux", "rex", "--config", "empty", "--name", "demo"])
-        .assert()
-        .success();
+    world.workon(&proj).args(["--mux", "rex", "--config", "empty", "--name", "demo"]).assert().success();
 
-    assert!(calls_starting(&world, "rex", "app").is_empty());
+    assert!(world.stubs.calls("open").is_empty());
     assert!(calls_starting(&world, "rex", "new").is_empty());
-    assert_eq!(calls_starting(&world, "rex", "do").len(), 1);
+    let selected = calls_starting(&world, "rex", "-C");
+    assert_eq!(selected.len(), 1, "{selected:?}");
+    assert_eq!(selected[0].args, ["-C", "client:mac", "do", "session.select", "session_id=session:1"]);
 }
 
 #[test]
@@ -133,7 +155,8 @@ fn rex_says_how_to_allow_the_app_when_it_refuses() {
     let world = World::new();
     let proj = project(&world);
     bless_empty(&world);
-    stateful_rex(&world, true, "echo 'Error: refused' >&2; exit 1");
+    stateful_rex(&world, true, &format!("echo 'Error: {REFUSAL}' >&2; exit 1"));
+    connect_app(&world);
 
     world
         .workon(&proj)
@@ -141,7 +164,8 @@ fn rex_says_how_to_allow_the_app_when_it_refuses() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("Rex did not show session 'demo', which is still running."))
-        .stderr(predicate::str::contains("Turn on Remote Control in the Rex app's settings"));
+        .stderr(predicate::str::contains("Turn on Remote Control under General in the Rex app's settings"))
+        .stderr(predicate::str::contains(REFUSAL));
 
     assert!(calls_starting(&world, "rex", "session").is_empty());
 }
@@ -186,9 +210,9 @@ impl Server {
         world.stubs.set(
             "rex",
             &format!(
-                "case \"$1\" in app|do) exit 0 ;; esac\n\
+                "case \"$1\" in -C|do) exit 0 ;; client) echo '{{\"clients\":[{}]}}'; exit 0 ;; esac\n\
                  REX_SERVER='{}' REX_AUTOSTART=0 exec '{text}' \"$@\"",
-                server.socket
+                LOCAL, server.socket
             ),
         );
         server

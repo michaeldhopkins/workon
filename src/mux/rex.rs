@@ -20,6 +20,8 @@ use super::{last_lines, panes, run, Open};
 /// How long a just-opened app has to connect to the server.
 const APP_CONNECT_LIMIT: Duration = Duration::from_secs(20);
 
+const APP_BUNDLE: &str = "com.superlogical.rex";
+
 pub struct Rex;
 
 impl Rex {
@@ -64,23 +66,34 @@ impl Rex {
         Ok(())
     }
 
-    /// Select the session in the Rex app. Inside a Rex terminal the app is already
-    /// open, and `REX_BLOCK` stays set so Rex can tell which client is asking.
+    /// Select the session in the Rex app on this machine, opening the app when it
+    /// is not connected. The client is always named, so the owner's other apps (a
+    /// phone, say) are never switched.
     fn show(&self, name: &str, id: &str) -> Result<()> {
-        let inside = std::env::var_os("REX_BLOCK").is_some();
-        if !inside {
-            run(self.cmd().args(["app"]))?;
-        }
         let session = format!("session_id={id}");
         let start = Instant::now();
+        let mut opened = false;
         loop {
-            let select = Cmd::new("rex").timeout(Duration::from_secs(15)).args(["do", "session.select", &session]);
-            let Err(err) = select.run() else { return Ok(()) };
-            let connecting = err.stderr().is_some_and(|text| text.contains("no app client is connected"));
-            if !connecting || start.elapsed() >= APP_CONNECT_LIMIT {
-                return Err(anyhow::Error::from(err).context(format!(
+            let waiting = start.elapsed() < APP_CONNECT_LIMIT;
+            let failure = match local_app(&self.json(&["client", "ls", "--json"])?) {
+                Some(client) => {
+                    let select = self.cmd().args(["-C", &client, "do", "session.select", &session]);
+                    let Err(err) = select.run() else { return Ok(()) };
+                    let connecting = err.stderr().is_some_and(|text| text.contains("no app client is connected"));
+                    (!connecting || !waiting).then(|| anyhow::Error::from(err))
+                }
+                None => {
+                    if !opened && cfg!(target_os = "macos") {
+                        run(Cmd::new("open").args(["-b", APP_BUNDLE]).timeout(Duration::from_secs(15)))?;
+                        opened = true;
+                    }
+                    (!waiting).then(|| anyhow!("no Rex app on this machine is connected"))
+                }
+            };
+            if let Some(err) = failure {
+                return Err(err.context(format!(
                     "Rex did not show session '{name}', which is still running. \
-                     Turn on Remote Control in the Rex app's settings and try again."
+                     Turn on Remote Control under General in the Rex app's settings and try again."
                 )));
             }
             std::thread::sleep(Duration::from_millis(500));
@@ -189,6 +202,17 @@ fn sessions(listing: &Value) -> Vec<(String, String)> {
             Some((id.to_string(), session["label"].as_str().unwrap_or_default().to_string()))
         })
         .collect()
+}
+
+/// The id of the Rex app running on this machine, from `rex client ls --json`. Apps
+/// elsewhere reach the server over the network, not its Unix socket.
+fn local_app(listing: &Value) -> Option<String> {
+    listing["clients"]
+        .as_array()?
+        .iter()
+        .find(|client| client["info"]["kind"] == "app" && client["principal"]["transport"] == "unix")
+        .and_then(|client| client["client_id"].as_str())
+        .map(str::to_string)
 }
 
 fn has_blocks(listing: &Value) -> bool {

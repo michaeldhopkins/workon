@@ -10,7 +10,7 @@
 # workon takes its git backend.
 programs = [
     "bundle", "createdb", "dotnet", "dropdb", "git", "id", "jj", "mise", "mix", "mysqladmin",
-    "npx", "php", "pgrep", "pkill", "ps", "rex", "rm", "tmux", "zellij", "zmx",
+    "npx", "open", "php", "pgrep","pkill", "ps", "rex", "rm", "tmux", "zellij", "zmx",
 ]
 
 # The commands the default layout (layouts/workon.kdl) runs in its panes. workon never runs
