@@ -63,7 +63,10 @@ pub fn list_worktree_dirs() -> Result<Vec<PathBuf>> {
     Ok(list_dirs_in(&worktrees_dir()?))
 }
 
-/// Immediate subdirectories of `root`, sorted. Empty if `root` is missing.
+/// Where `destroy` moves files too large to save. It is not a workspace.
+pub(crate) const KEPT_DIR: &str = ".kept";
+
+/// Immediate subdirectories of `root` other than [`KEPT_DIR`], sorted. Empty if `root` is missing.
 /// Split from `list_worktree_dirs` so callers (and tests) can scan an arbitrary
 /// worktrees root.
 pub fn list_dirs_in(root: &Path) -> Vec<PathBuf> {
@@ -71,7 +74,8 @@ pub fn list_dirs_in(root: &Path) -> Vec<PathBuf> {
         Ok(e) => e,
         Err(_) => return Vec::new(),
     };
-    let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    let mut dirs: Vec<PathBuf> =
+        entries.flatten().filter(|e| e.file_name() != KEPT_DIR).map(|e| e.path()).filter(|p| p.is_dir()).collect();
     dirs.sort();
     dirs
 }
@@ -113,7 +117,7 @@ fn assert_under(worktrees: &Path, ws_dir: &Path) -> Result<()> {
     let root = std::fs::canonicalize(worktrees).with_context(|| format!("{} does not exist", worktrees.display()))?;
     let target =
         std::fs::canonicalize(ws_dir).with_context(|| format!("cannot resolve workspace path {}", ws_dir.display()))?;
-    if !is_strictly_inside(&target, &root) {
+    if !is_strictly_inside(&target, &root) || target.starts_with(root.join(KEPT_DIR)) {
         bail!("refusing to operate on {} — not a workspace under {}", target.display(), root.display());
     }
     Ok(())

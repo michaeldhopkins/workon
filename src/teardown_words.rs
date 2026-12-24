@@ -1,0 +1,93 @@
+//! What `destroy` says about files it moved, lost or left behind, in one place so
+//! the wording is easy to change.
+
+use std::io::Write;
+
+use anyhow::Result;
+
+use crate::kept::Moved;
+use crate::save_prompt::{SaveMode, UnsavedWork};
+use crate::vcs::record::sanitize_single_line;
+
+pub(crate) fn print_unsaved_banner(work: &UnsavedWork) {
+    eprintln!("Workspace has unsaved work that won't survive teardown:");
+    for f in &work.changed_paths {
+        eprintln!("    changed:  {}", sanitize_single_line(f));
+    }
+    for c in &work.commits {
+        eprintln!("    commit:   {}", c.display_line());
+    }
+    for s in &work.stranded {
+        eprintln!("    stranded: {}", s.display_line());
+    }
+}
+
+pub(crate) fn print_too_large(work: &UnsavedWork) {
+    for f in &work.oversized {
+        eprintln!("    large:    {}", sanitize_single_line(f));
+    }
+}
+
+/// Default-yes answer: empty input (bare Enter, or EOF from a closed
+/// session) and any `y`/`yes` mean yes; only an explicit `n`/`no`/other
+/// declines.
+pub(crate) fn is_affirmative(answer: &str) -> bool {
+    let a = answer.trim();
+    a.is_empty() || a.eq_ignore_ascii_case("y") || a.eq_ignore_ascii_case("yes")
+}
+
+/// Decide whether teardown saves the unsaved work it found. `Save`/`NoSave` are
+/// non-interactive; `Prompt` asks on stderr and reads stdin (default yes).
+pub(crate) fn should_save(save: &SaveMode, ws_id: &str) -> Result<bool> {
+    match save {
+        SaveMode::Save => Ok(true),
+        SaveMode::NoSave => Ok(false),
+        SaveMode::Prompt => {
+            // Default yes: the prompt only fires for work that would otherwise
+            // be lost, so preserving is almost always what you want. Empty/EOF
+            // (you closed the session without answering) counts as yes.
+            eprint!("Save under workon/{}? [Y/n] ", sanitize_single_line(ws_id));
+            std::io::stderr().flush()?;
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            Ok(is_affirmative(&answer))
+        }
+    }
+}
+
+pub(crate) fn print_kept_large_files(moved: &Moved) {
+    if moved.files.is_empty() {
+        return;
+    }
+    eprintln!("Kept large files in {}:", sanitize_single_line(&moved.folder.display().to_string()));
+    for file in &moved.files {
+        eprintln!("    {} ({})", sanitize_single_line(&file.name), human_size(file.bytes));
+    }
+}
+
+pub(crate) fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut tenths = bytes.saturating_mul(10) / 1024;
+    let mut unit = 0;
+    while tenths >= 10_240 && unit + 1 < UNITS.len() {
+        tenths /= 1024;
+        unit += 1;
+    }
+    format!("{}.{} {}", tenths / 10, tenths % 10, UNITS[unit])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_use_the_largest_unit_that_fits() {
+        assert_eq!(human_size(12), "12 B");
+        assert_eq!(human_size(1536), "1.5 KiB");
+        assert_eq!(human_size(2 * 1024 * 1024), "2.0 MiB");
+        assert_eq!(human_size(3 * 1024 * 1024 * 1024), "3.0 GiB");
+    }
+}

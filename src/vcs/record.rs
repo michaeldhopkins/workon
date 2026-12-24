@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use vcs_runner::{Cmd, RunError, RunOutput};
 
-use super::parse;
+use super::{parse, Recording};
 
 /// Bound a hung `jj status` (such as a lock held by another process) while
 /// still giving large working trees ample time to snapshot.
@@ -63,13 +63,13 @@ fn jj_cmd(dir: &Path, subcmd: &[&str], args: &[&str], timeout: Option<Duration>)
 
 /// Record `ws_dir`'s own jj working copy (never the primary checkout) so
 /// `--ignore-working-copy` checks see every unignored edit and new file.
-/// Returns any untracked paths jj left unsnapshotted.
-pub(crate) fn record_jj_working_copy(ws_dir: &Path) -> Result<Vec<String>> {
+/// Returns what jj left unsnapshotted.
+pub(crate) fn record_jj_working_copy(ws_dir: &Path) -> Result<Recording> {
     record_jj_working_copy_with_timeout(ws_dir, JJ_RECORD_TIMEOUT)
 }
 
 /// [`record_jj_working_copy`] with an explicit timeout, for lock/hang tests.
-pub(crate) fn record_jj_working_copy_with_timeout(ws_dir: &Path, timeout: Duration) -> Result<Vec<String>> {
+pub(crate) fn record_jj_working_copy_with_timeout(ws_dir: &Path, timeout: Duration) -> Result<Recording> {
     // Refuse before invoking `jj`: without `.jj` here, `jj` walks parent
     // directories and could snapshot an enclosing repo.
     require_jj_dir(ws_dir)?;
@@ -81,9 +81,9 @@ pub(crate) fn record_jj_working_copy_with_timeout(ws_dir: &Path, timeout: Durati
     let output =
         jj_cmd(ws_dir, &["status"], &[r#"--config=templates.commit_summary="self.commit_id()""#], Some(timeout))?;
     let stdout = String::from_utf8(output.stdout).map_err(|_| anyhow::anyhow!("`jj status` output was not utf-8"))?;
-    let untracked = parse::check_jj_status(&stdout, &output.stderr)?;
+    let recording = parse::check_jj_status(&stdout, &output.stderr)?;
     let _ = jj_working_copy_commit_id_with_timeout(ws_dir, timeout)?;
-    Ok(untracked)
+    Ok(recording)
 }
 
 /// Run `jj` inside `ws_dir`'s own working copy (without `--ignore-working-copy`).

@@ -5,9 +5,18 @@ use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 use vcs_runner::{run_git, run_git_utf8};
 
-use super::{detect_git_remote, parse, path_str, record, StackCommit, StrandedCommit, Vcs, WorkspaceFacts};
+use super::{detect_git_remote, parse, path_str, record, Recording, StackCommit, StrandedCommit, Vcs, WorkspaceFacts};
 
 const HASH_OBJECT_BATCH: usize = 256;
+
+/// jj's default `snapshot.max-new-file-size`, applied to git's untracked files.
+const MAX_UNTRACKED_BYTES: u64 = 1024 * 1024;
+
+fn is_oversized_untracked(ws_dir: &Path, entry: &parse::GitStatusEntry) -> bool {
+    entry.x == b'?'
+        && std::fs::symlink_metadata(ws_dir.join(&entry.path))
+            .is_ok_and(|meta| !meta.is_dir() && meta.len() > MAX_UNTRACKED_BYTES)
+}
 
 pub struct GitBackend;
 
@@ -62,10 +71,14 @@ impl Vcs for GitBackend {
         // git worktrees have their own index; no sync needed.
     }
 
-    fn record_working_copy(&self, ws_dir: &Path) -> Result<Vec<String>> {
+    fn record_working_copy(&self, ws_dir: &Path) -> Result<Recording> {
         let out = record::run_git_clean_raw(ws_dir, &["status", "--porcelain=v1", "-uall", "-z"])?;
-        let _ = parse::parse_git_status_entries_z(&out.stdout)?;
-        Ok(Vec::new())
+        let oversized = parse::parse_git_status_entries_z(&out.stdout)?
+            .into_iter()
+            .filter(|entry| is_oversized_untracked(ws_dir, entry))
+            .map(|entry| entry.path)
+            .collect();
+        Ok(Recording { untracked: Vec::new(), oversized })
     }
 
     fn workspace_state(&self, _ws_id: &str, _project_dir: &Path, ws_dir: &Path) -> Result<String> {
@@ -110,6 +123,11 @@ impl Vcs for GitBackend {
                     parse::validate_hex_id(oid, "git hash-object")?;
                     feed_field(&mut hasher, b"symlink", entry.path.as_bytes());
                     feed_field(&mut hasher, b"oid", oid.as_bytes());
+                }
+                // Never saved, only moved: its size and time show a change without reading it.
+                Ok(meta) if is_oversized_untracked(ws_dir, entry) => {
+                    feed_field(&mut hasher, b"large", entry.path.as_bytes());
+                    feed_field(&mut hasher, b"stat", format!("{} {:?}", meta.len(), meta.modified().ok()).as_bytes());
                 }
                 Ok(meta) if meta.file_type().is_file() => regular_paths.push(&entry.path),
                 Ok(meta) if meta.file_type().is_dir() => {

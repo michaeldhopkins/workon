@@ -431,14 +431,15 @@ fn w_jj_save_prompt_no_discards_new_file() {
 #[test]
 fn w_jj_keeps_workspace_when_recording_fails() {
     let Some((world, proj)) = jj_world() else { return };
-    world.stubs.set("zellij", &zellij_that("head -c 2097152 /dev/zero > big.bin", NO_SESSIONS));
+    run_jj(&world, &proj, &["config", "set", "--repo", "snapshot.auto-track", "none()"]);
+    world.stubs.set("zellij", &zellij_that("echo x > new.txt", NO_SESSIONS));
 
     let mut tui = world.tui(&proj, &["-w"]);
     assert_ne!(tui.wait_for_exit_code(), 0, "{}", tui.screen());
     let screen = tui.screen();
-    assert!(screen.contains("big.bin"), "{screen}");
+    assert!(screen.contains("new.txt"), "{screen}");
     let ws_dir = world.stubs.call("zellij", "--new-session-with-layout").cwd;
-    assert!(ws_dir.join("big.bin").is_file(), "workspace and big.bin must stay");
+    assert!(ws_dir.join("new.txt").is_file(), "workspace and new.txt must stay");
 }
 
 #[test]

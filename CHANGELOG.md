@@ -6,6 +6,7 @@
 
 - `workon destroy` no longer loses files written since the last jj command. It records them first, then saves them with the rest of the unsaved work.
 - A workspace is kept when workon cannot record it, check it for unsaved work or save it, and the error says why.
+- `workon destroy` moves new files too large to save to `~/.worktrees/.kept/<ws_id>/`, saves the rest, and no longer stops for them. In a jj workspace the limit is your `snapshot.max-new-file-size`; in a git worktree, untracked files over 1 MiB are moved too instead of committed. `--json` adds `kept`.
 
 ## [0.31.0] - 2026-12-22
 

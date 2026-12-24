@@ -23,6 +23,7 @@ owed = []
   "parse_major_minor_needs_a_numeric_minor",
 ]
 "src/discover.rs" = ["is_strictly_inside_is_a_proper_component_prefix"]
+"src/evaluate.rs" = ["workspace_is_clean_only_when_unbranched_commits_and_status_have_nothing_beyond_unmodified_generated"]
 "src/forget_hint.rs" = ["one_sorted_forget_line_per_name", "a_quoted_word_unquotes_to_the_original"]
 "src/not_ready.rs" = ["only_n_or_no_keeps_the_session_closed"]
 "src/mux/kind.rs" = ["parse_succeeds_iff_the_name_is_known"]
@@ -118,7 +119,9 @@ owed = []
 "src/provision/rails.rs" = "runs bundle and rails to provision databases"
 "src/rails_launch.rs" = "reads process env and refreshes the data-dir script"
 "src/provision/python_venv.rs" = "rewrites a copied virtualenv's files in place"
-"src/save_prompt.rs" = "reads the answer to the save prompt from stdin; evaluate_workspace has property workspace_is_clean_only_when_unbranched_commits_and_status_have_nothing_beyond_unmodified_generated"
+"src/save_prompt.rs" = "records, saves and re-checks a workspace through the VCS"
+"src/kept.rs" = "moves files out of a workspace"
+"src/teardown_words.rs" = "prints what destroy says and reads the answer to the save prompt from stdin"
 "src/resolve.rs" = "reads the current directory and the repository root"
 "src/session.rs" = "drives zellij and ps; its parsers (parse_descendants, anchored_server_pattern) are fuzzed by ps_tree and encoders"
 "src/copy_ignored.rs" = "copies gitignored files into a workspace; which paths to leave out is decided in skip_copy"

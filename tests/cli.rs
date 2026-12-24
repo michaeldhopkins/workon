@@ -2287,30 +2287,92 @@ fn destroy_keeps_jj_workspace_on_stale_working_copy_unless_no_save() {
     assert_removed_soon(&ws_dir);
 }
 
-/// A file larger than `snapshot.max-new-file-size` is refused by jj (which exits 0
-/// with a warning on stderr). Teardown must keep the folder, say why in one line, and
-/// exit non-zero; `--no-save` stays as it is.
+const BIG: usize = 2 * 1024 * 1024;
+
+/// A file jj refuses for size is moved out before the workspace is deleted; the rest
+/// is saved under the bookmark.
 #[test]
-fn destroy_keeps_jj_workspace_when_file_exceeds_snapshot_size_limit() {
+fn destroy_moves_a_file_over_jj_new_file_size_limit_out_and_saves_the_rest() {
     let Some(repo) = JjRepo::new() else { return };
-    let (_ws_id, ws_dir) = jj_create_named(&repo, "big", Some("main"));
-    std::fs::write(ws_dir.join("big.bin"), vec![b'x'; 2 * 1024 * 1024]).unwrap();
+    let (ws_id, ws_dir) = jj_create_named(&repo, "big", Some("main"));
+    std::fs::create_dir(ws_dir.join("new dir")).unwrap();
+    std::fs::write(ws_dir.join("new dir/big dump.sql"), vec![b'x'; BIG]).unwrap();
+    std::fs::write(ws_dir.join("note.txt"), "note\n").unwrap();
 
     let out = repo
         .world
         .workon(&repo.proj)
         .args(["destroy", ws_dir.to_str().unwrap(), "--json"])
         .assert()
-        .failure()
+        .success()
         .get_output()
         .clone();
-    assert!(out.stdout.is_empty(), "no JSON on failure: {}", String::from_utf8_lossy(&out.stdout));
-    let line = single_error_line(&out.stderr);
-    assert!(line.contains("big.bin"), "expected refused filename in one line: {line}");
-    assert!(ws_dir.join("big.bin").is_file(), "oversize file must not be deleted");
-
-    repo.world.workon(&repo.proj).args(["destroy", "--no-save", ws_dir.to_str().unwrap()]).assert().success();
     assert_removed_soon(&ws_dir);
+
+    let folder = repo.world.worktrees().join(".kept").join(&ws_id);
+    let kept = folder.join("new dir/big dump.sql");
+    assert_eq!(std::fs::metadata(&kept).unwrap().len(), BIG as u64);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let said = format!("Kept large files in {}:\n    new dir/big dump.sql (2.0 MiB)\n", folder.display());
+    assert!(stderr.contains(&said), "{stderr}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("destroy --json");
+    assert_eq!(report["kept"], serde_json::json!([kept.to_str().unwrap()]), "{report}");
+
+    let bookmark = format!("workon/{ws_id}");
+    let files =
+        jj_in(&repo.world, &repo.proj, &["--ignore-working-copy", "--no-pager", "file", "list", "-r", &bookmark]);
+    assert!(files.contains("note.txt") && !files.contains("big dump"), "{files}");
+
+    let list = repo.world.workon(&repo.proj).args(["list", "--json"]).assert().success().get_output().clone();
+    assert!(!String::from_utf8_lossy(&list.stdout).contains(".kept"));
+    for reference in [".kept", folder.to_str().unwrap()] {
+        let dir = repo.world.worktrees();
+        repo.world.workon(&dir).args(["destroy", "--no-save", reference]).assert().failure();
+    }
+    assert!(kept.is_file());
+}
+
+/// The user's own `snapshot.max-new-file-size` is the only limit for jj.
+#[test]
+fn destroy_saves_a_file_within_the_users_jj_size_limit() {
+    let Some(repo) = JjRepo::new() else { return };
+    jj_in(&repo.world, &repo.proj, &["config", "set", "--repo", "snapshot.max-new-file-size", "10MiB"]);
+    let (ws_id, ws_dir) = jj_create_named(&repo, "big", Some("main"));
+    std::fs::write(ws_dir.join("big.bin"), vec![b'x'; BIG]).unwrap();
+
+    repo.world.workon(&repo.proj).args(["destroy", ws_dir.to_str().unwrap()]).assert().success();
+    assert_removed_soon(&ws_dir);
+
+    let bookmark = format!("workon/{ws_id}");
+    let saved = jj_in(
+        &repo.world,
+        &repo.proj,
+        &["--ignore-working-copy", "--no-pager", "file", "show", "big.bin", "-r", &bookmark],
+    );
+    assert_eq!(saved.len(), BIG);
+    assert!(!repo.world.worktrees().join(".kept").exists());
+}
+
+/// Git would commit an untracked file of any size; over 1 MiB it is moved out instead.
+#[test]
+fn destroy_moves_a_large_untracked_file_out_of_a_git_worktree() {
+    let world = World::new();
+    let proj = world.project(&[("README.md", "hi\n")]);
+    let out = world.workon(&proj).args(["create", "--name", "big"]).assert().success().get_output().stdout.clone();
+    let ws_dir = PathBuf::from(String::from_utf8_lossy(&out).lines().last().unwrap());
+    assert!(!ws_dir.join(".jj").exists(), "this test is about git worktrees");
+    std::fs::write(ws_dir.join("big dump.sql"), vec![b'x'; BIG]).unwrap();
+    std::fs::write(ws_dir.join("note.txt"), "note\n").unwrap();
+    std::os::unix::fs::symlink("big dump.sql", ws_dir.join("link")).unwrap();
+
+    world.workon(&proj).args(["destroy", ws_dir.to_str().unwrap()]).assert().success();
+    assert_removed_soon(&ws_dir);
+
+    let ws_id = ws_dir.file_name().unwrap().to_str().unwrap().strip_prefix("proj-").unwrap().to_string();
+    let kept = world.worktrees().join(".kept").join(&ws_id).join("big dump.sql");
+    assert_eq!(std::fs::metadata(kept).unwrap().len(), BIG as u64);
+    let files = world.git(&proj, &["ls-tree", "-r", "--name-only", &format!("workon/{ws_id}")]);
+    assert!(files.contains("note.txt") && files.contains("link") && !files.contains("big dump"), "{files}");
 }
 
 /// Missing `jj`, failing `jj`, full disk, lock held, or failing `save_work`: with Save,

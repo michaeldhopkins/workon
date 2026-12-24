@@ -15,7 +15,7 @@ use crate::layout::{self, Config, ResolvedLayout};
 use crate::not_ready;
 use crate::predestroy::Gate;
 use crate::provision::{self, Provisioner, Resource};
-use crate::save_prompt::{resolve_unsaved_work, SaveMode, SaveVerdict, TeardownTarget};
+use crate::save_prompt::{resolve_unsaved_work, SaveMode, TeardownTarget};
 use crate::session;
 use crate::stale;
 use crate::vcs::Vcs;
@@ -98,6 +98,8 @@ struct TeardownOutcome {
     saved: Vec<String>,
     /// Test databases (and other resources) dropped.
     dropped: Vec<String>,
+    /// Where files too large to save were moved.
+    kept: Vec<String>,
 }
 
 /// Everything up to (but not including) the interactive session: create the
@@ -339,11 +341,7 @@ fn teardown(
     let ws_dir = std::fs::canonicalize(&ws.ws_dir).unwrap_or_else(|_| ws.ws_dir.clone());
     let target =
         TeardownTarget { ws_id: &ws.ws_id, base: ws.base.as_deref(), project_dir: &ws.project_dir, ws_dir: &ws_dir };
-    let saved = match resolve_unsaved_work(&target, &save, vcs, gate) {
-        SaveVerdict::Saved(names) => names,
-        SaveVerdict::NothingToLose => Vec::new(),
-        SaveVerdict::Unknown(reason) => bail!("{reason}"),
-    };
+    let (saved, kept) = resolve_unsaved_work(&target, &save, vcs, gate).into_saved_and_moved()?;
     eprintln!();
     eprintln!("Cleaning up workspace {}...", crate::vcs::record::sanitize_single_line(&ws.ws_id));
     if let Some(sid) = session_id {
@@ -372,7 +370,7 @@ fn teardown(
         }
     }
 
-    Ok(TeardownOutcome { saved, dropped })
+    Ok(TeardownOutcome { saved, dropped, kept })
 }
 
 /// Rebuild a `Workspace` handle in a fresh process by inferring structure from
@@ -556,6 +554,7 @@ pub fn cmd_destroy(reference: Option<&str>, no_save: bool, json: bool) -> Result
             "ws_id": ws.ws_id,
             "saved": outcome.saved,
             "dropped": outcome.dropped,
+            "kept": outcome.kept,
         });
         println!("{obj}");
     }

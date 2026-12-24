@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use anyhow::{bail, Result};
 
 use super::record::{refused_snapshot_reason, sanitize_single_line};
-use super::{StackCommit, StrandedCommit};
+use super::{Recording, StackCommit, StrandedCommit};
 
 /// Confirm `text` looks like a hexadecimal commit or operation id.
 pub(crate) fn validate_hex_id(text: &str, context: &str) -> Result<()> {
@@ -66,13 +66,31 @@ pub(crate) fn untracked_paths(stdout: &str) -> Vec<String> {
     paths
 }
 
-/// Verify `jj status` had no refused snapshot warning and return any raw
-/// untracked paths listed on stdout.
-pub(crate) fn check_jj_status(stdout: &str, stderr: &str) -> Result<Vec<String>> {
-    if let Some(reason) = refused_snapshot_reason(stderr) {
-        bail!("{reason}");
+/// The paths in jj's refused-snapshot warning when every one was refused for
+/// its size. `None` for any other kind of refusal or an unreadable warning.
+fn size_refused_paths(stderr: &str) -> Option<Vec<String>> {
+    if stderr.to_ascii_lowercase().contains("failed to snapshot") {
+        return None;
     }
-    Ok(untracked_paths(stdout))
+    let mut lines = stderr.lines().skip_while(|l| !l.contains("Refused to snapshot some files:"));
+    lines.next()?;
+    let mut paths = Vec::new();
+    for line in lines.take_while(|l| !l.starts_with("Hint:") && !l.starts_with("Warning:")) {
+        let (path_and_size, _) = line.strip_prefix("  ")?.split_once("; the maximum size allowed is ")?;
+        paths.push(path_and_size.rsplit_once(": ")?.0.to_string());
+    }
+    (!paths.is_empty()).then_some(paths)
+}
+
+/// Verify `jj status` refused nothing except files over the size limit, and
+/// return those along with any raw untracked paths listed on stdout.
+pub(crate) fn check_jj_status(stdout: &str, stderr: &str) -> Result<Recording> {
+    let mut oversized = Vec::new();
+    if let Some(reason) = refused_snapshot_reason(stderr) {
+        let Some(paths) = size_refused_paths(stderr) else { bail!("{reason}") };
+        oversized = paths;
+    }
+    Ok(Recording { untracked: untracked_paths(stdout), oversized })
 }
 
 /// Split NUL-terminated string fields, failing if non-empty output lacks a
@@ -291,6 +309,7 @@ mod tests {
 
     #[test]
     fn check_jj_status_collects_untracked_requires_question_line_and_rejects_refused() {
+        let check_jj_status = |stdout, stderr| check_jj_status(stdout, stderr).map(|r| r.untracked);
         assert_eq!(
             check_jj_status("The working copy has no changes.\nWorking copy  (@) : abcdef\n", "").unwrap(),
             Vec::<String>::new()
@@ -308,6 +327,14 @@ mod tests {
         assert_eq!(check_jj_status(untracked_middle, "").unwrap(), vec!["a.txt", "b.txt"]);
         assert_eq!(check_jj_status("Untracked paths:\n?  \n", "").unwrap(), vec![" "]);
         assert!(check_jj_status("", "Warning: Refused to snapshot some files:\n  big.bin: too big\n").is_err());
+    }
+
+    #[test]
+    fn only_refusals_for_size_are_reported_as_files_to_move() {
+        let size = "Warning: Refused to snapshot some files:\n  new dir/a: b.sql: 2.0MiB (2097152 bytes); the maximum size allowed is 1.0MiB (1048576 bytes)\nHint: x\n  - y\n";
+        assert_eq!(check_jj_status("", size).unwrap().oversized, vec!["new dir/a: b.sql"]);
+        let mixed = "Warning: Refused to snapshot some files:\n  a: 2.0MiB; the maximum size allowed is 1.0MiB\n  b: unreadable\n";
+        assert!(check_jj_status("", mixed).is_err());
     }
 
     #[test]

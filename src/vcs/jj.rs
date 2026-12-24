@@ -3,7 +3,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use vcs_runner::{run_git, run_git_utf8, run_jj, run_jj_utf8, RunError};
 
-use super::{detect_git_remote, jj_stack, path_str, record, trunk, Vcs, WorkspaceFacts};
+use super::{detect_git_remote, jj_stack, path_str, record, trunk, Recording, Vcs, WorkspaceFacts};
 
 pub struct JjBackend;
 
@@ -221,7 +221,7 @@ impl Vcs for JjBackend {
         let _ = run_jj(project_dir, &["status"]);
     }
 
-    fn record_working_copy(&self, ws_dir: &Path) -> Result<Vec<String>> {
+    fn record_working_copy(&self, ws_dir: &Path) -> Result<Recording> {
         super::record::record_jj_working_copy(ws_dir)
     }
 

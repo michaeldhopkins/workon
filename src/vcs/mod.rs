@@ -33,6 +33,15 @@ pub struct StackCommit {
     pub wc_changed_paths: Vec<String>,
 }
 
+/// What recording a working copy left out, as paths relative to the workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Recording {
+    /// Untracked paths that the VCS did not snapshot (empty for git).
+    pub untracked: Vec<String>,
+    /// New files too large to save, which teardown moves out instead.
+    pub oversized: Vec<String>,
+}
+
 /// Raw VCS facts for one workspace, evaluated by the single rule in `save_prompt`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WorkspaceFacts {
@@ -73,9 +82,8 @@ pub trait Vcs: Send + Sync {
     fn pre_copy_sync(&self, project_dir: &Path);
 
     /// Record the workspace's own working copy before teardown checks for
-    /// unsaved work (never the primary checkout). Returns any untracked paths
-    /// that the VCS did not snapshot (empty for git).
-    fn record_working_copy(&self, ws_dir: &Path) -> Result<Vec<String>>;
+    /// unsaved work (never the primary checkout).
+    fn record_working_copy(&self, ws_dir: &Path) -> Result<Recording>;
 
     /// Content-based fingerprint of the entire workspace after recording it, used
     /// to detect any edit (including in-place edits to already-changed files)
@@ -213,8 +221,8 @@ mod tests {
             Ok("base".into())
         }
         fn pre_copy_sync(&self, _: &Path) {}
-        fn record_working_copy(&self, _: &Path) -> Result<Vec<String>> {
-            Ok(Vec::new())
+        fn record_working_copy(&self, _: &Path) -> Result<Recording> {
+            Ok(Recording::default())
         }
         fn workspace_state(&self, _: &str, _: &Path, _: &Path) -> Result<String> {
             Ok(String::new())

@@ -98,7 +98,7 @@ impl Vcs for PinnedBase {
     fn pre_copy_sync(&self, project_dir: &Path) {
         self.inner.pre_copy_sync(project_dir);
     }
-    fn record_working_copy(&self, ws_dir: &Path) -> Result<Vec<String>> {
+    fn record_working_copy(&self, ws_dir: &Path) -> Result<super::Recording> {
         self.inner.record_working_copy(ws_dir)
     }
     fn workspace_state(&self, ws_id: &str, project_dir: &Path, ws_dir: &Path) -> Result<String> {
