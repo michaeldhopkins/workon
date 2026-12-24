@@ -66,7 +66,7 @@ pub fn list_worktree_dirs() -> Result<Vec<PathBuf>> {
 /// Where `destroy` moves files too large to save. It is not a workspace.
 pub(crate) const KEPT_DIR: &str = ".kept";
 
-/// Immediate subdirectories of `root` other than [`KEPT_DIR`], sorted. Empty if `root` is missing.
+/// Immediate subdirectories of `root` other than the `.kept` folder, sorted. Empty if `root` is missing.
 /// Split from `list_worktree_dirs` so callers (and tests) can scan an arbitrary
 /// worktrees root.
 pub fn list_dirs_in(root: &Path) -> Vec<PathBuf> {
