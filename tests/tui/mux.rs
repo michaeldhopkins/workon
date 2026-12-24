@@ -13,29 +13,34 @@ use crate::support::World;
 
 const EMPTY_LAYOUT: &str = "layout {\n    pane\n}\n";
 
-fn project(world: &World) -> PathBuf {
+pub(super) fn project(world: &World) -> PathBuf {
     let proj = world.path().join("proj");
     std::fs::create_dir_all(&proj).expect("a project");
     proj
 }
 
 /// A trusted `layout { pane }` named `empty`, so `run` does not load the embedded layout.
-fn bless_empty(world: &World) {
+pub(super) fn bless_empty(world: &World) {
+    bless(world, "empty", EMPTY_LAYOUT);
+}
+
+/// A trusted layout named `name`. One per world: the trust file is rewritten.
+pub(super) fn bless(world: &World, name: &str, layout: &str) {
     let workon = world.home().join(".config/workon");
     let configs = workon.join("configs");
     std::fs::create_dir_all(&configs).expect("a config dir");
-    let file = configs.join("empty.kdl");
-    std::fs::write(&file, EMPTY_LAYOUT).expect("a layout");
+    let file = configs.join(format!("{name}.kdl"));
+    std::fs::write(&file, layout).expect("a layout");
     let canon = std::fs::canonicalize(&file).expect("canonical layout");
     let entry = format!(
         "[[trusted]]\npath = {:?}\nsha256 = \"{}\"\n",
         canon.to_string_lossy(),
-        workon::trust::sha256_hex(EMPTY_LAYOUT.as_bytes()),
+        workon::trust::sha256_hex(layout.as_bytes()),
     );
     std::fs::write(workon.join("trusted.toml"), entry).expect("a trust pin");
 }
 
-fn calls_starting(world: &World, program: &str, first: &str) -> Vec<crate::support::Call> {
+pub(super) fn calls_starting(world: &World, program: &str, first: &str) -> Vec<crate::support::Call> {
     world.stubs.calls(program).into_iter().filter(|call| call.args.first().is_some_and(|arg| arg == first)).collect()
 }
 
@@ -150,7 +155,7 @@ fn wait_says_when_the_session_is_not_running() {
 }
 
 /// The real binary, looked up in fixed directories. The test process's `PATH` is not read.
-fn installed(name: &str) -> Option<PathBuf> {
+pub(super) fn installed(name: &str) -> Option<PathBuf> {
     let mut dirs = vec![
         PathBuf::from("/opt/homebrew/bin"),
         PathBuf::from("/usr/local/bin"),
@@ -176,7 +181,7 @@ fn require_installed(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn session_name(world: &World) -> String {
+pub(super) fn session_name(world: &World) -> String {
     let path = world.path();
     let raw = path.file_name().expect("a directory name").to_string_lossy();
     let mut name: String = raw.chars().map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' }).collect();
@@ -219,7 +224,7 @@ impl Drop for Stop {
 /// Waits for `marker` in the session, then returns what `history` printed.
 /// The typed command is echoed by the shell, so each command builds its marker
 /// with `%s` and the marker only exists in the command's output.
-fn wait_and_read(world: &World, proj: &Path, mux: &'static str, name: &str, marker: &str) -> String {
+pub(super) fn wait_and_read(world: &World, proj: &Path, mux: &'static str, name: &str, marker: &str) -> String {
     let shell = [("SHELL", "/bin/sh")];
     let mut wait =
         world.tui_with(proj, &["--mux", mux, "wait", "--for", marker, "--timeout", "30", "--name", name], &shell);
@@ -233,16 +238,22 @@ fn wait_and_read(world: &World, proj: &Path, mux: &'static str, name: &str, mark
     seen
 }
 
-fn drive(mux: &'static str, bin: &Path) {
+fn drive_real(mux: &'static str, bin: &Path) {
     let world = World::new();
-    let proj = project(&world);
-    bless_empty(&world);
     let name = session_name(&world);
     let socket = world.socket_dir(mux);
     let _stop = Stop { bin: bin.to_path_buf(), mux, name: name.clone(), socket: socket.clone() };
     let text = bin.display().to_string();
     assert!(!text.contains('\''), "{text}");
     world.stubs.set(mux, &format!("exec '{text}' \"$@\""));
+    drive(&world, mux);
+}
+
+/// `run`, then `send`, each read back through `wait` and `history`.
+pub(super) fn drive(world: &World, mux: &'static str) {
+    let proj = project(world);
+    bless_empty(world);
+    let name = session_name(world);
 
     let shell = [("SHELL", "/bin/sh")];
     let mut run = world.tui_with(
@@ -251,30 +262,30 @@ fn drive(mux: &'static str, bin: &Path) {
         &shell,
     );
     assert!(run.wait_for_exit(), "{}", run.screen());
-    wait_and_read(&world, &proj, mux, &name, "from-run-one");
+    wait_and_read(world, &proj, mux, &name, "from-run-one");
 
     let mut send =
         world.tui_with(&proj, &["--mux", mux, "send", "--name", &name, "printf 'from-send-%s\\n' two"], &shell);
     assert!(send.wait_for_exit(), "{}", send.screen());
-    wait_and_read(&world, &proj, mux, &name, "from-send-two");
+    wait_and_read(world, &proj, mux, &name, "from-send-two");
 }
 
 #[test]
 fn zellij_run_send_and_history() {
     let Some(bin) = require_installed("zellij") else { return };
-    drive("zellij", &bin);
+    drive_real("zellij", &bin);
 }
 
 #[test]
 fn tmux_run_send_and_history() {
     let Some(bin) = require_installed("tmux") else { return };
-    drive("tmux", &bin);
+    drive_real("tmux", &bin);
 }
 
 #[test]
 fn zmx_run_send_and_history() {
     let Some(bin) = require_installed("zmx") else { return };
-    drive("zmx", &bin);
+    drive_real("zmx", &bin);
 }
 
 /// tmux matches a bare target by prefix and reads `.` as a pane separator, so

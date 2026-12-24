@@ -10,7 +10,7 @@
 # workon takes its git backend.
 programs = [
     "bundle", "createdb", "dotnet", "dropdb", "git", "id", "jj", "mise", "mix", "mysqladmin",
-    "npx", "php", "pgrep", "pkill", "ps", "rm", "tmux", "zellij", "zmx",
+    "npx", "php", "pgrep", "pkill", "ps", "rex", "rm", "tmux", "zellij", "zmx",
 ]
 
 # The commands the default layout (layouts/workon.kdl) runs in its panes. workon never runs
@@ -110,6 +110,14 @@ test = "tests/tui/mux.rs::tmux_run_send_and_history"
 [[pty]]
 what = "zmx run, send, and history drive a real zmx in the background"
 test = "tests/tui/mux.rs::zmx_run_send_and_history"
+
+[[pty]]
+what = "rex run, send, and history drive a real rex on a private server"
+test = "tests/tui/rex.rs::rex_run_send_and_history"
+
+[[pty]]
+what = "rex attach waits for the session to end on a real rex (the app is stubbed)"
+test = "tests/tui/rex.rs::rex_returns_from_attach_when_the_session_ends"
 
 # How an answer to a prompt is read, with its unit test.
 [[key]]

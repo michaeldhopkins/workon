@@ -158,7 +158,7 @@ impl World {
         std::fs::create_dir_all(&zellij_cfg).expect("a zellij config dir");
         std::fs::write(zellij_cfg.join("config.kdl"), "default_shell \"/bin/sh\"\n").expect("a zellij config");
         let sockets = tempfile::Builder::new().prefix("wz").tempdir_in("/tmp").expect("short sockets");
-        for name in ["zellij", "tmux", "zmx"] {
+        for name in ["zellij", "tmux", "zmx", "rex"] {
             std::fs::create_dir_all(sockets.path().join(name)).expect("a socket dir");
         }
         // workon commits rescued work, so the identity it commits under lives in the fake HOME.

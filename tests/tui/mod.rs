@@ -3,6 +3,7 @@
 //! how it was called (`support::Stubs`).
 
 mod mux;
+mod rex;
 
 use crate::support::World;
 
