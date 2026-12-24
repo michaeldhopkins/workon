@@ -8,7 +8,8 @@ pub(crate) use crate::evaluate::evaluate_workspace;
 use crate::kept::Moved;
 use crate::predestroy::Gate;
 use crate::teardown_words::{
-    print_asking_again, print_kept_large_files, print_too_large, print_unsaved_banner, should_save,
+    file_lines, kept_footer, print_asking_again, print_kept_large_files, print_too_large, print_unsaved_banner,
+    should_save,
 };
 use crate::vcs::record::sanitize_single_line;
 use crate::vcs::{Recording, StrandedCommit, Vcs};
@@ -48,16 +49,19 @@ pub(crate) enum SaveVerdict {
     SavedAndMoved(Vec<String>, Vec<String>),
     NothingToLose,
     Unknown(String),
+    /// The `before-destroy` command refused, which `--no-save` cannot get past either.
+    Refused(String),
 }
 
 impl SaveVerdict {
     /// The bookmarks made and the files moved out, or why the workspace is kept.
-    pub(crate) fn into_saved_and_moved(self) -> Result<(Vec<String>, Vec<String>)> {
+    pub(crate) fn into_saved_and_moved(self, target: &TeardownTarget<'_>) -> Result<(Vec<String>, Vec<String>)> {
         match self {
             Self::Saved(names) => Ok((names, Vec::new())),
             Self::SavedAndMoved(names, moved) => Ok((names, moved)),
             Self::NothingToLose => Ok((Vec::new(), Vec::new())),
-            Self::Unknown(reason) => anyhow::bail!("{reason}"),
+            Self::Unknown(reason) => anyhow::bail!("{reason}\n{}", kept_footer(target.ws_id, target.ws_dir)),
+            Self::Refused(reason) => anyhow::bail!("{reason}"),
         }
     }
 }
@@ -146,17 +150,10 @@ where
     facts.unsnapshotted_paths.extend(untracked.into_iter().filter(|p| !covered_by_oversized(p, &oversized)));
     let eval = evaluate_workspace(&facts, is_unmodified);
     if fail_closed && !eval.unsnapshotted_paths.is_empty() {
-        let joined: Vec<String> = eval
-            .unsnapshotted_paths
-            .iter()
-            .map(|p| sanitize_single_line(p))
-            .map(|p| if p.is_empty() { "(whitespace path)".to_string() } else { p })
-            .collect();
-        return Err(unknown_err(
-            &ws_display,
-            "cannot record workspace",
-            format!("untracked files not snapshotted by jj: {}", joined.join(", ")),
-        ));
+        return Err(SaveVerdict::Unknown(format!(
+            "cannot record workspace {ws_display}: untracked files not snapshotted by jj (the workspace was kept):{}",
+            file_lines(&eval.unsnapshotted_paths)
+        )));
     }
     let stranded = check_or_default(
         vcs.stranded_work(target.ws_id, target.base, target.project_dir, target.ws_dir),
@@ -238,7 +235,7 @@ where
 }
 
 fn run_gate(gate: &Gate, target: &TeardownTarget<'_>) -> std::result::Result<(), SaveVerdict> {
-    gate.check(target.project_dir, target.ws_dir).map_err(|err| SaveVerdict::Unknown(err.to_string()))
+    gate.check(target.project_dir, target.ws_dir).map_err(|err| SaveVerdict::Refused(err.to_string()))
 }
 
 /// How often the question is asked while the files keep changing under it.

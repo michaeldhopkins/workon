@@ -2,6 +2,7 @@
 //! the wording is easy to change.
 
 use std::io::Write;
+use std::path::Path;
 
 use anyhow::Result;
 
@@ -30,6 +31,33 @@ pub(crate) fn print_too_large(work: &UnsavedWork) {
 
 pub(crate) fn print_asking_again() {
     eprintln!("The files changed while the question was open. Asking again.");
+}
+
+/// Each file on its own indented line, each line starting with a newline.
+pub(crate) fn file_lines(files: &[String]) -> String {
+    files
+        .iter()
+        .map(|f| sanitize_single_line(f))
+        .map(|f| format!("\n    {}", if f.is_empty() { "(whitespace path)" } else { &f }))
+        .collect()
+}
+
+/// How to review a kept workspace, or delete it anyway.
+pub(crate) fn kept_footer(ws_id: &str, ws_dir: &Path) -> String {
+    format!(
+        "Look at the files: cd {}\nDelete the workspace and these files: workon destroy {} --no-save",
+        shell_word(&ws_dir.display().to_string()),
+        shell_word(ws_id)
+    )
+}
+
+/// `text` as one shell word, quoted only when a shell would otherwise split or expand it.
+fn shell_word(text: &str) -> String {
+    let text = sanitize_single_line(text);
+    if text.chars().all(|c| c.is_alphanumeric() || "/._-+,:@=".contains(c)) {
+        return text;
+    }
+    format!("'{}'", text.replace('\'', r"'\''"))
 }
 
 /// Default-yes answer: empty input (bare Enter, or EOF from a closed
@@ -86,6 +114,12 @@ pub(crate) fn human_size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_with_a_space_or_quote_is_quoted_for_the_shell() {
+        assert_eq!(shell_word("/a/proj-ws_1"), "/a/proj-ws_1");
+        assert_eq!(shell_word("/a b/it's"), r"'/a b/it'\''s'");
+    }
 
     #[test]
     fn sizes_use_the_largest_unit_that_fits() {

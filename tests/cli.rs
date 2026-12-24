@@ -1984,6 +1984,7 @@ fn destroy_no_save_and_json_are_gated_the_same_way() {
         world.workon(&proj).args(destroy_args(&ws, &["--no-save", "--json"])).assert().code(1).get_output().clone();
     assert!(out.stdout.is_empty(), "no JSON for a refused removal");
     assert!(String::from_utf8_lossy(&out.stderr).contains("exited with status 3"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("--no-save"), "--no-save is refused too");
     assert!(ws.is_dir());
 }
 
@@ -2136,11 +2137,42 @@ fn jj_commit_id(world: &World, repo_dir: &Path, rev: &str) -> String {
     .to_string()
 }
 
+/// Why a workspace was kept: one reason line and any files it lists, joined, followed
+/// only by how to look or delete.
 fn single_error_line(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    assert_eq!(lines.len(), 1, "expected exactly one non-empty stderr line, got:\n{text}");
-    lines[0].to_string()
+    let [reason @ .., look, delete] = lines.as_slice() else { panic!("no footer:\n{text}") };
+    assert!(look.starts_with("Look at the files: cd "), "{text}");
+    assert!(delete.starts_with("Delete the workspace and these files: workon destroy "), "{text}");
+    assert!(reason.iter().skip(1).all(|l| l.starts_with("    ")), "one reason line:\n{text}");
+    assert!(!reason.is_empty(), "{text}");
+    reason.join(" ")
+}
+
+#[test]
+fn a_kept_workspace_lists_each_unrecorded_file_and_how_to_look_or_delete() {
+    let Some(repo) = JjRepo::new() else { return };
+    write_jj_user_config(&repo.world, "[snapshot]\nauto-track = \"none()\"\n");
+    let (ws_id, ws_dir) = jj_create_named(&repo, "footer", Some("main"));
+    std::fs::write(ws_dir.join("one.txt"), "1\n").unwrap();
+    std::fs::write(ws_dir.join("two words.txt"), "2\n").unwrap();
+    let folder = std::fs::canonicalize(&ws_dir).unwrap().display().to_string();
+
+    let out = repo.world.workon(&repo.proj).args(["destroy", ws_dir.to_str().unwrap()]).assert().failure();
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+    assert_eq!(
+        stderr,
+        format!(
+            "Error: cannot record workspace {folder}: untracked files not snapshotted by jj (the workspace was kept):\n    \
+             one.txt\n    two words.txt\n\
+             Look at the files: cd {folder}\n\
+             Delete the workspace and these files: workon destroy {ws_id} --no-save\n"
+        )
+    );
+
+    repo.world.workon(&repo.proj).args(["destroy", &ws_id, "--no-save"]).assert().success();
+    assert_removed_soon(&ws_dir);
 }
 
 /// Reproduces the 0.31.0 data loss bug: creating a file in a jj workspace without
@@ -2397,7 +2429,9 @@ fn destroy_keeps_jj_workspace_on_jj_missing_failing_full_disk_lock_and_save_erro
             .failure()
             .get_output()
             .clone();
-        let line = single_error_line(&out.stderr);
+        // Refused before teardown starts, so there is no footer.
+        let line = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        assert_eq!(line.lines().count(), 1, "{line}");
         assert!(line.contains("jj"), "expected jj reason: {line}");
         assert!(ws_dir.join("new.txt").is_file());
     }

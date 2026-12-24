@@ -341,7 +341,7 @@ fn teardown(
     let ws_dir = std::fs::canonicalize(&ws.ws_dir).unwrap_or_else(|_| ws.ws_dir.clone());
     let target =
         TeardownTarget { ws_id: &ws.ws_id, base: ws.base.as_deref(), project_dir: &ws.project_dir, ws_dir: &ws_dir };
-    let (saved, kept) = resolve_unsaved_work(&target, &save, vcs, gate).into_saved_and_moved()?;
+    let (saved, kept) = resolve_unsaved_work(&target, &save, vcs, gate).into_saved_and_moved(&target)?;
     eprintln!();
     eprintln!("Cleaning up workspace {}...", crate::vcs::record::sanitize_single_line(&ws.ws_id));
     if let Some(sid) = session_id {

@@ -18,6 +18,15 @@ fn zellij_that(on_launch: &str, listing: &str) -> String {
     )
 }
 
+/// Wait until the save question has been shown `count` times.
+fn wait_for_question(tui: &mut crate::support::pty::Tui, count: usize) {
+    let start = std::time::Instant::now();
+    while tui.screen().matches("? [Y/n]").count() < count {
+        assert!(start.elapsed().as_secs() < 30, "question {count} never came:\n{}", tui.screen());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 const NO_SESSIONS: &str = "echo 'No active zellij sessions found.' >&2; exit 1";
 
 fn workon_branches(world: &World, proj: &std::path::Path) -> String {
@@ -453,9 +462,14 @@ fn w_jj_save_prompt_keeps_late_file_written_at_prompt() {
     let ws_dir = world.stubs.call("zellij", "--new-session-with-layout").cwd;
     std::fs::write(ws_dir.join("late.txt"), "do not lose me\n").unwrap();
     tui.press("y\r");
+    wait_for_question(&mut tui, 2);
+    tui.wait_for_text("changed:  late.txt");
+    tui.press("y\r");
 
-    assert_ne!(tui.wait_for_exit_code(), 0, "{}", tui.screen());
-    assert!(ws_dir.join("late.txt").is_file(), "late.txt written at prompt must not be lost");
+    assert!(tui.wait_for_exit(), "{}", tui.screen());
+    let branches = workon_branches(&world, &proj);
+    let saved = branches.trim().trim_start_matches(['*', '+', ' ']);
+    assert_eq!(world.git(&proj, &["show", &format!("{saved}:late.txt")]), "do not lose me\n", "{branches}");
 }
 
 #[test]
@@ -476,9 +490,13 @@ fn w_git_save_prompt_keeps_late_file_written_at_stranded_prompt() {
     let ws_dir = world.stubs.call("zellij", "--new-session-with-layout").cwd;
     std::fs::write(ws_dir.join("late.txt"), "do not lose me\n").unwrap();
     tui.press("y\r");
+    wait_for_question(&mut tui, 2);
+    tui.wait_for_text("changed:  late.txt");
+    tui.press("y\r");
 
-    assert_ne!(tui.wait_for_exit_code(), 0, "{}", tui.screen());
-    assert!(ws_dir.join("late.txt").is_file(), "late.txt written at git stranded prompt must not be lost");
+    assert!(tui.wait_for_exit(), "{}", tui.screen());
+    let id = ws_dir.file_name().unwrap().to_str().unwrap().trim_start_matches("proj-");
+    assert_eq!(world.git(&proj, &["show", &format!("workon/{id}:late.txt")]), "do not lose me\n");
 }
 
 #[test]
@@ -502,8 +520,11 @@ fn w_prompt_edit_in_place_keeps_workspace_jj() {
         tui.wait_for_text("changed:  notes.txt");
         tui.wait_for_text("? [Y/n]");
         let ws_dir = world.stubs.call("zellij", "--new-session-with-layout").cwd;
-        std::fs::write(ws_dir.join("notes.txt"), "final version\n").unwrap();
-        tui.press(answer);
+        for (asked, text) in [(1, "draft 2\n"), (2, "draft 3\n"), (3, "final version\n")] {
+            wait_for_question(&mut tui, asked);
+            std::fs::write(ws_dir.join("notes.txt"), text).unwrap();
+            tui.press(answer);
+        }
 
         assert_ne!(tui.wait_for_exit_code(), 0, "with_parent={with_parent} answer={answer:?}\n{}", tui.screen());
         assert_eq!(
@@ -533,8 +554,11 @@ fn w_prompt_edit_in_place_keeps_workspace_git() {
         tui.wait_for_text("changed:  notes.txt");
         tui.wait_for_text("? [Y/n]");
         let ws_dir = world.stubs.call("zellij", "--new-session-with-layout").cwd;
-        std::fs::write(ws_dir.join("notes.txt"), "final version\n").unwrap();
-        tui.press(answer);
+        for (asked, text) in [(1, "draft 2\n"), (2, "draft 3\n"), (3, "final version\n")] {
+            wait_for_question(&mut tui, asked);
+            std::fs::write(ws_dir.join("notes.txt"), text).unwrap();
+            tui.press(answer);
+        }
 
         assert_ne!(tui.wait_for_exit_code(), 0, "stranded={stranded} answer={answer:?}\n{}", tui.screen());
         assert_eq!(
