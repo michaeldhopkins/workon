@@ -4332,11 +4332,14 @@ fn collect_git_reflog_tokens(world: &World, ws_dir: &Path, expected: &mut Vec<St
     }
 }
 
-fn collect_jj_commit_tokens(world: &World, proj: &Path, expected: &mut Vec<String>) {
+/// Every commit but the workspace's own `@`. What `@` holds is only as new as
+/// the last jj command: a file rewritten or removed since then replaces it at
+/// the next one, and the files on disk are what must survive.
+fn collect_jj_commit_tokens(world: &World, proj: &Path, ws_dir: &Path, expected: &mut Vec<String>) {
     let cids = jj_in(
         world,
-        proj,
-        &["--ignore-working-copy", "--no-pager", "log", "--no-graph", "-r", "all()", "-T", "commit_id ++ \"\\n\""],
+        ws_dir,
+        &["--ignore-working-copy", "--no-pager", "log", "--no-graph", "-r", "all() ~ @", "-T", "commit_id ++ \"\\n\""],
     );
     for cid in cids.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let files = jj_in(world, proj, &["--ignore-working-copy", "--no-pager", "file", "list", "-r", cid]);
@@ -4347,6 +4350,138 @@ fn collect_jj_commit_tokens(world: &World, proj: &Path, expected: &mut Vec<Strin
             }
         }
     }
+}
+
+/// Git commands whose refusals the history ignores: nothing to reset, no such
+/// branch.
+fn git_quietly(world: &World, dir: &Path, args: &[&str]) {
+    let _ = Command::new("/usr/bin/git")
+        .args(args)
+        .current_dir(dir)
+        .env("HOME", world.home())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+fn apply_git_history_action(world: &World, ws_dir: &Path, step: usize, action: &HistoryAction) {
+    let git = |args: &[&str]| git_quietly(world, ws_dir, args);
+    let message = format!("step {step}");
+    match action {
+        HistoryAction::Commit { empty: true } => git(&["commit", "-q", "--allow-empty", "-m", &message]),
+        HistoryAction::Commit { empty: false } => {
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "-m", &message]);
+        }
+        HistoryAction::New => git(&["checkout", "-q", "--detach", "origin/main"]),
+        HistoryAction::Reset { hard } => git(&["reset", "-q", if *hard { "--hard" } else { "--soft" }, "HEAD~1"]),
+        HistoryAction::Tag { slot } => git(&["tag", "-f", &format!("tag_{slot}")]),
+        HistoryAction::Branch { slot, delete: true } => git(&["branch", "-D", &format!("br_{slot}")]),
+        HistoryAction::Branch { slot, delete: false } => git(&["checkout", "-q", "-B", &format!("br_{slot}")]),
+        HistoryAction::Edit { .. } | HistoryAction::Delete { .. } | HistoryAction::DropMeta => {}
+    }
+}
+
+fn apply_jj_history_action(world: &World, ws_dir: &Path, step: usize, action: &HistoryAction) {
+    let jj = |args: &[&str]| {
+        jj_in(world, ws_dir, args);
+    };
+    let message = format!("step {step}");
+    match action {
+        HistoryAction::Commit { empty: true } => {
+            jj(&["describe", "-m", &message]);
+            jj(&["new"]);
+        }
+        HistoryAction::Commit { empty: false } => jj(&["commit", "-m", &message]),
+        HistoryAction::New | HistoryAction::Reset { .. } => jj(&["new", "main"]),
+        HistoryAction::Branch { slot, delete: true } => {
+            // Deleting a bookmark that was never set fails; that is fine.
+            let _ = Command::new(jj_bin().unwrap())
+                .args(["bookmark", "delete", &format!("br_{slot}")])
+                .current_dir(ws_dir)
+                .env("HOME", world.home())
+                .env("XDG_CONFIG_HOME", world.home().join(".config"))
+                .env_remove("JJ_CONFIG")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        // jj refuses to move a bookmark sideways (set, `new main`, set again)
+        // without the flag; this is the `checkout -B` of the Git side.
+        HistoryAction::Branch { slot, delete: false } => {
+            jj(&["bookmark", "set", "--allow-backwards", &format!("br_{slot}"), "-r", "@"]);
+        }
+        HistoryAction::Tag { .. }
+        | HistoryAction::Edit { .. }
+        | HistoryAction::Delete { .. }
+        | HistoryAction::DropMeta => {}
+    }
+}
+
+fn apply_history_action(world: &World, backend: TableBackend, ws_dir: &Path, step: usize, action: &HistoryAction) {
+    match action {
+        HistoryAction::Edit { slot, ignored } => {
+            let name = if *ignored { format!("scratch_{slot}.ignored") } else { format!("work_{slot}.txt") };
+            std::fs::write(ws_dir.join(name), format!("token-{step}-{slot}\n")).unwrap();
+        }
+        HistoryAction::Delete { slot } => {
+            let _ = std::fs::remove_file(ws_dir.join(format!("work_{slot}.txt")));
+        }
+        HistoryAction::DropMeta => {
+            let _ = std::fs::remove_file(ws_dir.join(".workon.json"));
+        }
+        _ if backend == TableBackend::Git => apply_git_history_action(world, ws_dir, step, action),
+        _ => apply_jj_history_action(world, ws_dir, step, action),
+    }
+}
+
+fn check_destroy_keeps_history(
+    backend_idx: usize,
+    actions: &[HistoryAction],
+) -> Result<(), proptest::test_runner::TestCaseError> {
+    let backend = match backend_idx {
+        0 => TableBackend::Git,
+        1 => TableBackend::JjColocated,
+        _ => TableBackend::JjNotColocated,
+    };
+    let Some((world, proj, _ws_id, ws_dir)) = setup_backend_repo(backend) else {
+        return Ok(());
+    };
+    for (step, action) in actions.iter().enumerate() {
+        apply_history_action(&world, backend, &ws_dir, step, action);
+    }
+
+    let mut expected_tokens = Vec::new();
+    for slot in 0u8..3 {
+        let p = ws_dir.join(format!("work_{slot}.txt"));
+        if p.is_file() {
+            expected_tokens.push(std::fs::read_to_string(p).unwrap().trim().to_string());
+        }
+    }
+    if backend == TableBackend::Git {
+        collect_git_reflog_tokens(&world, &ws_dir, &mut expected_tokens);
+    } else {
+        collect_jj_commit_tokens(&world, &proj, &ws_dir, &mut expected_tokens);
+    }
+    expected_tokens.sort();
+    expected_tokens.dedup();
+
+    let out = world.workon(&proj).args(["destroy", ws_dir.to_str().unwrap(), "--json"]).output().unwrap();
+    if !out.status.success() {
+        proptest::prop_assert!(ws_dir.is_dir(), "refused destroy must keep workspace");
+    } else {
+        assert_removed_soon(&ws_dir);
+        for token in &expected_tokens {
+            let found = if backend == TableBackend::Git {
+                git_repo_contains_token(&world, &proj, token)
+            } else {
+                jj_repo_contains_token(&world, &proj, token)
+            };
+            proptest::prop_assert!(found, "{backend:?}: lost token {token:?} across {actions:?}");
+        }
+    }
+    Ok(())
 }
 
 proptest::proptest! {
@@ -4360,112 +4495,23 @@ proptest::proptest! {
         backend_idx in 0usize..3,
         actions in proptest::collection::vec(history_action_strategy(), 1..8),
     ) {
-        let backend = match backend_idx {
-            0 => TableBackend::Git,
-            1 => TableBackend::JjColocated,
-            _ => TableBackend::JjNotColocated,
-        };
-        let Some((world, proj, _ws_id, ws_dir)) = setup_backend_repo(backend) else {
-            return Ok(());
-        };
-        for (step, action) in actions.iter().enumerate() {
-            match (backend, action) {
-                (_, HistoryAction::Edit { slot, ignored }) => {
-                    let name = if *ignored { format!("scratch_{slot}.ignored") } else { format!("work_{slot}.txt") };
-                    std::fs::write(ws_dir.join(name), format!("token-{step}-{slot}\n")).unwrap();
-                }
-                (_, HistoryAction::Delete { slot }) => {
-                    let p = ws_dir.join(format!("work_{slot}.txt"));
-                    if p.exists() {
-                        std::fs::remove_file(p).unwrap();
-                    }
-                }
-                (TableBackend::Git, HistoryAction::Commit { empty }) => {
-                    if *empty {
-                        let _ = Command::new("/usr/bin/git").args(["commit", "-q", "--allow-empty", "-m", &format!("step {step}")]).current_dir(&ws_dir).env("HOME", world.home()).env("GIT_CONFIG_NOSYSTEM", "1").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-                    } else {
-                        let _ = Command::new("/usr/bin/git").args(["add", "-A"]).current_dir(&ws_dir).env("HOME", world.home()).env("GIT_CONFIG_NOSYSTEM", "1").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-                        let _ = Command::new("/usr/bin/git").args(["commit", "-q", "-m", &format!("step {step}")]).current_dir(&ws_dir).env("HOME", world.home()).env("GIT_CONFIG_NOSYSTEM", "1").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-                    }
-                }
-                (_, HistoryAction::Commit { empty }) => {
-                    if *empty {
-                        jj_in(&world, &ws_dir, &["describe", "-m", &format!("step {step}")]);
-                        jj_in(&world, &ws_dir, &["new"]);
-                    } else {
-                        jj_in(&world, &ws_dir, &["commit", "-m", &format!("step {step}")]);
-                    }
-                }
-                (TableBackend::Git, HistoryAction::New) => {
-                    let _ = Command::new("/usr/bin/git").args(["checkout", "-q", "--detach", "origin/main"]).current_dir(&ws_dir).env("HOME", world.home()).env("GIT_CONFIG_NOSYSTEM", "1").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-                }
-                (_, HistoryAction::New) => {
-                    jj_in(&world, &ws_dir, &["new", "main"]);
-                }
-                (TableBackend::Git, HistoryAction::Reset { hard }) => {
-                    let flag = if *hard { "--hard" } else { "--soft" };
-                    let _ = Command::new("/usr/bin/git").args(["reset", "-q", flag, "HEAD~1"]).current_dir(&ws_dir).env("HOME", world.home()).env("GIT_CONFIG_NOSYSTEM", "1").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-                }
-                (_, HistoryAction::Reset { .. }) => {
-                    jj_in(&world, &ws_dir, &["new", "main"]);
-                }
-                (TableBackend::Git, HistoryAction::Tag { slot }) => {
-                    let _ = Command::new("/usr/bin/git").args(["tag", "-f", &format!("tag_{slot}")]).current_dir(&ws_dir).env("HOME", world.home()).env("GIT_CONFIG_NOSYSTEM", "1").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-                }
-                (_, HistoryAction::Tag { .. }) => {}
-                (TableBackend::Git, HistoryAction::Branch { slot, delete }) => {
-                    let name = format!("br_{slot}");
-                    if *delete {
-                        let _ = Command::new("/usr/bin/git").args(["branch", "-D", &name]).current_dir(&ws_dir).env("HOME", world.home()).env("GIT_CONFIG_NOSYSTEM", "1").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-                    } else {
-                        let _ = Command::new("/usr/bin/git").args(["checkout", "-q", "-B", &name]).current_dir(&ws_dir).env("HOME", world.home()).env("GIT_CONFIG_NOSYSTEM", "1").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-                    }
-                }
-                (_, HistoryAction::Branch { slot, delete }) => {
-                    let name = format!("br_{slot}");
-                    if *delete {
-                        let _ = Command::new(jj_bin().unwrap()).args(["bookmark", "delete", &name]).current_dir(&ws_dir).env("HOME", world.home()).env("XDG_CONFIG_HOME", world.home().join(".config")).env_remove("JJ_CONFIG").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-                    } else {
-                        jj_in(&world, &ws_dir, &["bookmark", "set", &name, "-r", "@"]);
-                    }
-                }
-                (_, HistoryAction::DropMeta) => {
-                    let meta = ws_dir.join(".workon.json");
-                    if meta.exists() {
-                        let _ = std::fs::remove_file(meta);
-                    }
-                }
-            }
-        }
+        check_destroy_keeps_history(backend_idx, &actions)?;
+    }
+}
 
-        let mut expected_tokens = Vec::new();
-        for slot in 0u8..3 {
-            let p = ws_dir.join(format!("work_{slot}.txt"));
-            if p.is_file() {
-                expected_tokens.push(std::fs::read_to_string(p).unwrap().trim().to_string());
-            }
-        }
-        if backend == TableBackend::Git {
-            collect_git_reflog_tokens(&world, &ws_dir, &mut expected_tokens);
-        } else {
-            collect_jj_commit_tokens(&world, &proj, &mut expected_tokens);
-        }
-        expected_tokens.sort();
-        expected_tokens.dedup();
-
-        let out = world.workon(&proj).args(["destroy", ws_dir.to_str().unwrap(), "--json"]).output().unwrap();
-        if !out.status.success() {
-            proptest::prop_assert!(ws_dir.is_dir(), "refused destroy must keep workspace");
-        } else {
-            assert_removed_soon(&ws_dir);
-            for token in &expected_tokens {
-                let found = if backend == TableBackend::Git {
-                    git_repo_contains_token(&world, &proj, token)
-                } else {
-                    jj_repo_contains_token(&world, &proj, token)
-                };
-                proptest::prop_assert!(found, "{backend:?}: lost token {token:?} across {actions:?}");
-            }
+/// Histories the random test once misjudged: a bookmark moved sideways, whose
+/// old commit must survive `destroy`, and a file rewritten after jj recorded
+/// it, where only the newer content can.
+#[test]
+fn destroy_preserves_work_through_bookmark_moves_and_rewrites() {
+    use HistoryAction::{Branch, Edit, New};
+    let branch = || Branch { slot: 0, delete: false };
+    let edit = || Edit { slot: 0, ignored: false };
+    let histories =
+        [vec![branch(), New, branch()], vec![edit(), branch(), New, branch()], vec![edit(), branch(), edit()]];
+    for backend_idx in 0..3 {
+        for actions in &histories {
+            check_destroy_keeps_history(backend_idx, actions).unwrap();
         }
     }
 }
