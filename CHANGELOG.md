@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.32.0] - 2026-12-24
+
+### Features
+
+- `--mux rex` and `WORKON_MUX=rex` run sessions in [Rex](https://www.superlogical.com/rex). `workon` shows the session in the Rex app, which uses Remote Control.
+
 ## [0.31.1] - 2026-12-24
 
 ### Fixes

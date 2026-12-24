@@ -21,6 +21,12 @@ The remaining dependencies are derived from whichever config you launch. The def
 
 A different config (see [Custom configs](#custom-configs)) may require different binaries — workon will detect them by parsing the active layout and tell you what's missing.
 
+## Multiplexers
+
+zellij is the default. `--mux` or `WORKON_MUX` picks another: `tmux`, `zmx`, or `rex` ([Rex](https://www.superlogical.com/rex)). `run`, `send`, `history`, and `wait` work with all four.
+
+Rex shows sessions in its app, not in your terminal. Turn on Remote Control in the app's settings; `workon` then opens the session there and returns when the session ends.
+
 ## Installation
 
 ```bash

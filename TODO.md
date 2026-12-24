@@ -77,13 +77,14 @@ workon replaces the project's URL, driver suffix and all. Options: keep a
 psycopg/psycopg2 the venv has. Undecided; `run_step` at least prints the failure
 now.
 
-## Multiplexers beyond zellij, tmux, and zmx
+## Multiplexers beyond zellij, tmux, zmx, and Rex
 
-workon drives zellij (the default), tmux, and zmx. `--mux` or `WORKON_MUX` selects one. Headless `run`, `send`, `history`, and `wait` work on all three. The spellings `create --background` and `logs` were not added.
+workon drives zellij (the default), tmux, zmx, and Rex. `--mux` or `WORKON_MUX` selects one. Headless `run`, `send`, `history`, and `wait` work on all four. The spellings `create --background` and `logs` were not added.
 
 Still to do:
 
-- GNU screen, herdr, WezTerm, kitty, Rex, and shpool. Each one needs the same end-to-end test before workon claims it.
+- Test by hand, with the Rex app open, that `workon --mux rex` shows the session, inside a Rex terminal and outside one, and what it says with Remote Control off.
+- GNU screen, herdr, WezTerm, kitty, and shpool. Each one needs the same end-to-end test before workon claims it.
 - tmux split direction, pane percentages, and `remain-on-exit`.
 - One layout model in place of the two line scanners above, so every multiplexer sees the same panes.
 - A `mux` key in a workon config, beside the flag and `WORKON_MUX`.
