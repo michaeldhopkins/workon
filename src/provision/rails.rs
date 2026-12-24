@@ -370,8 +370,9 @@ pub(crate) fn adapter(database_yml: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::io::Write;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
     use super::*;
     use crate::provision::Resource;
@@ -943,11 +944,18 @@ test:
     }
 
     fn db_exists(name: &str) -> bool {
-        assert!(name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_'), "{name}");
-        let out = Command::new("psql")
-            .args(["-tAc", &format!("SELECT 1 FROM pg_database WHERE datname = '{name}'")])
-            .output()
+        // psql quotes `:'name'` itself, and only reads variables in SQL from stdin, not from -c.
+        let mut psql = Command::new("psql")
+            .args(["-tA", "-v", "ON_ERROR_STOP=1", "-v", &format!("name={name}")])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
             .unwrap();
+        let sql = b"SELECT 1 FROM pg_database WHERE datname = :'name';\n";
+        psql.stdin.take().unwrap().write_all(sql).unwrap();
+        let out = psql.wait_with_output().unwrap();
+        // A failed query must not read as "no such database".
+        assert!(out.status.success(), "psql could not look up {name}");
         String::from_utf8_lossy(&out.stdout).trim() == "1"
     }
 
