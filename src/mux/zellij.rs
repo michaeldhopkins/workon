@@ -47,15 +47,6 @@ impl super::Multiplexer for Zellij {
         }
     }
 
-    fn list(&self) -> Result<Vec<String>> {
-        let result = self.cmd().args(["list-sessions", "--no-formatting"]).run();
-        match result {
-            Ok(out) => Ok(super::first_fields(&out.stdout_lossy())),
-            Err(err) if err.stderr().is_some_and(|text| text.contains("No active zellij sessions")) => Ok(Vec::new()),
-            Err(err) => Err(err.into()),
-        }
-    }
-
     fn ensure(&self, open: &Open<'_>) -> Result<()> {
         if self.exists(open.name)? {
             return Ok(());

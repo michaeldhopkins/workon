@@ -31,7 +31,9 @@ fn connect_app(world: &World) {
 /// A `rex` with one session, which exists while its file does and takes its label from its
 /// content (`demo` when it existed at the start). The first waiting listing after `do`
 /// still has the terminal and the next is empty. A `rex-listing` stub replaces the
-/// waiting listing, and a `rex-anywhere` stub answers the listing of every session.
+/// waiting listing, a `rex-anywhere` stub answers the listing of every session, a
+/// `rex-blocks` stub replaces what the session holds, and `split` fails without a
+/// `rex-split` stub. A `rex-app.late` file connects the app after one look for it.
 fn stateful_rex(world: &World, session_exists: bool, show: &str) {
     let state = world.path().join("rex-session");
     let shown = world.path().join("rex-shown");
@@ -49,7 +51,8 @@ if [ "$1" = -C ]; then shift 2; fi
 case "$1 $2" in
   "client ls")
     if [ -e "$app" ]; then echo '{{"clients":[{PHONE},{UNNAMED},{LOCAL}]}}'
-    else echo '{{"clients":[{PHONE},{UNNAMED}]}}'; fi ;;
+    else echo '{{"clients":[{PHONE},{UNNAMED}]}}'; fi
+    if [ -e "$app.late" ]; then /bin/mv "$app.late" "$app"; fi ;;
   "ls --json")
     if [ -e "$state" ]; then printf '{{"sessions":[{{"session_id":"session:1","label":"%s"}}]}}' "$(cat "$state")"
     else echo '{{"sessions":[]}}'; fi ;;
@@ -59,7 +62,8 @@ case "$1 $2" in
       *--autostart=false*)
         if command -v rex-listing >/dev/null; then exec rex-listing; fi
         if [ -e "$shown" ]; then /bin/rm -f "$shown"; echo "$full"; else echo '{{"blocks":[]}}'; fi ;;
-      *) echo "$full" ;;
+      *) if command -v rex-blocks >/dev/null; then exec rex-blocks block; fi
+         echo "$full" ;;
     esac ;;
   "new --json")
     : > "$state"
@@ -70,6 +74,7 @@ case "$1 $2" in
   "do session.select") {show} ;;
   "session kill") /bin/rm -f "$state" ;;
   "session rename") ;;
+  "split -b") if command -v rex-split >/dev/null; then rex-split split; else exit 1; fi ;;
   "send -s"|"send-key -s") ;;
   *) echo "Error: unknown command \"$1\" for \"rex\"" >&2; exit 1 ;;
 esac"#,
@@ -178,6 +183,7 @@ fn rex_says_how_to_allow_the_app_when_it_refuses() {
         .stderr(predicate::str::contains(REFUSAL))
         .stderr(predicate::str::contains("  Destroy: rex session kill session:1"));
 
+    assert_eq!(calls_starting(&world, "rex", "-C").len(), 1, "a refusal is not retried");
     assert!(calls_starting(&world, "rex", "session").is_empty());
 }
 
@@ -550,4 +556,125 @@ fn rex_attach_follows_a_terminal_moved_to_another_session() {
     assert!(server.rex(&["send-key", "-b", block_id, "enter"]).status.success());
     assert!(open.wait_for_exit(), "{}", open.screen());
     assert!(server.sessions().iter().all(|session| session.0 != from), "the ended session is removed");
+}
+
+/// `workon --mux rex` in the project, with a limit: a wait that never ends has to fail.
+fn open_demo(world: &World, proj: &Path) -> assert_cmd::assert::Assert {
+    world
+        .workon(proj)
+        .args(["--mux", "rex", "--config", "empty", "--name", "demo"])
+        .timeout(Duration::from_secs(60))
+        .assert()
+}
+
+#[test]
+fn rex_does_not_count_a_session_without_a_terminal_as_running() {
+    let world = World::new();
+    let proj = project(&world);
+    stateful_rex(&world, true, ":");
+    world.stubs.set("rex-blocks", "echo '{\"blocks\":[]}'");
+
+    world
+        .workon(&proj)
+        .args(["--mux", "rex", "history", "--name", "demo"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("session 'demo' is not running"));
+}
+
+#[test]
+fn rex_waits_for_the_app_to_connect() {
+    let world = World::new();
+    let proj = project(&world);
+    bless_empty(&world);
+    stateful_rex(&world, true, &shows(&world));
+    std::fs::write(world.path().join("rex-app.late"), "").expect("a slow app");
+
+    open_demo(&world, &proj).success();
+
+    let opened = world.stubs.calls("open").len();
+    assert_eq!(opened, usize::from(cfg!(target_os = "macos")), "only macOS has the app to open");
+}
+
+#[test]
+fn rex_asks_again_while_the_app_is_still_connecting() {
+    let world = World::new();
+    let proj = project(&world);
+    bless_empty(&world);
+    let tried = world.path().join("rex-tried");
+    let show = format!(
+        "if [ -e '{0}' ]; then {1}; else : > '{0}'; echo 'Error: no app client is connected' >&2; exit 1; fi",
+        tried.display(),
+        shows(&world)
+    );
+    stateful_rex(&world, true, &show);
+    connect_app(&world);
+
+    open_demo(&world, &proj).success();
+
+    assert_eq!(calls_starting(&world, "rex", "-C").len(), 2);
+}
+
+#[test]
+fn rex_returns_when_the_session_is_removed_while_it_waits() {
+    let world = World::new();
+    let proj = project(&world);
+    bless_empty(&world);
+    stateful_rex(&world, true, &shows(&world));
+    connect_app(&world);
+    world.stubs.set("rex-listing", "echo 'Error: session not found' >&2; exit 1");
+
+    open_demo(&world, &proj).success();
+
+    assert!(calls_starting(&world, "rex", "session").is_empty());
+}
+
+#[test]
+fn rex_does_not_read_a_failed_listing_as_the_session_ending() {
+    let world = World::new();
+    let proj = project(&world);
+    bless_empty(&world);
+    stateful_rex(&world, true, &shows(&world));
+    connect_app(&world);
+    world.stubs.set("rex-listing", "echo 'Error: connection refused' >&2; exit 1");
+
+    open_demo(&world, &proj).failure().stderr(predicate::str::contains("connection refused"));
+
+    assert!(calls_starting(&world, "rex", "session").is_empty());
+}
+
+#[test]
+fn rex_splits_every_later_pane_and_focuses_the_layouts_choice() {
+    let world = World::new();
+    let proj = project(&world);
+    bless(&world, "three", "layout {\n    pane\n    pane focus=true\n    pane\n}\n");
+    stateful_rex(&world, false, ":");
+    world.stubs.set("rex-split", ":");
+
+    world.workon(&proj).args(["--mux", "rex", "run", "--name", "demo", "--config", "three"]).assert().success();
+
+    let focus: Vec<String> =
+        calls_starting(&world, "rex", "split").into_iter().map(|call| call.args[3].clone()).collect();
+    assert_eq!(focus, ["--focus=true", "--focus=false"]);
+}
+
+#[test]
+fn rex_new_session_replaces_a_running_one() {
+    let world = World::new();
+    let proj = project(&world);
+    bless_empty(&world);
+    stateful_rex(&world, true, &shows(&world));
+    connect_app(&world);
+
+    world
+        .workon(&proj)
+        .args(["--mux", "rex", "--config", "empty", "--name", "demo", "--new-session"])
+        .timeout(Duration::from_secs(60))
+        .assert()
+        .success();
+
+    let verbs = verbs(&world);
+    let removed = verbs.iter().position(|verb| verb == "session kill").expect("the old session is removed");
+    let created = verbs.iter().position(|verb| verb.starts_with("new ")).expect("a new session");
+    assert!(removed < created, "{verbs:?}");
 }

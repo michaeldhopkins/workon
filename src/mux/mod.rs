@@ -38,7 +38,6 @@ pub struct Open<'a> {
 /// Create, drive, and close one session. Interactive attach inherits the terminal.
 pub trait Multiplexer {
     fn exists(&self, name: &str) -> Result<bool>;
-    fn list(&self) -> Result<Vec<String>>;
     fn ensure(&self, open: &Open<'_>) -> Result<()>;
     fn send_once(&self, name: &str, text: &str) -> Result<()>;
     fn history(&self, name: &str, lines: usize) -> Result<String>;

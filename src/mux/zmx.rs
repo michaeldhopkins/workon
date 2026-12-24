@@ -23,12 +23,8 @@ impl Zmx {
 
 impl super::Multiplexer for Zmx {
     fn exists(&self, name: &str) -> Result<bool> {
-        Ok(self.list()?.iter().any(|session| session == name))
-    }
-
-    fn list(&self) -> Result<Vec<String>> {
         let out = run(self.cmd().args(["list", "--short"]))?;
-        Ok(super::first_fields(&out.stdout_lossy()))
+        Ok(super::first_fields(&out.stdout_lossy()).iter().any(|session| session == name))
     }
 
     fn ensure(&self, open: &Open<'_>) -> Result<()> {

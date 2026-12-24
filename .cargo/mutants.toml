@@ -69,6 +69,12 @@ exclude_re = [
     '^src/vcs/parse\.rs:210:11: replace \+= with \*= in parse_git_status_entries_z',
     # The catch-all arm formats a spawn failure with the same words.
     '^src/vcs/record\.rs:.*delete match arm RunError::Spawn.* in one_line_run_error',
+    # Differs only when the wait is at the limit to the exact instant. Move the line
+    # if the function moves.
+    '^src/mux/rex\.rs:96:43: replace < with <= in Rex::show',
+    # Only macOS opens the app and mutation runs are on Linux; the macOS test
+    # asserts the one open.
+    '^src/mux/rex\.rs:105:24: delete ! in Rex::show',
 ]
 
 # A hung mutant (a loop counter turned the wrong way) is stopped after this multiple of the

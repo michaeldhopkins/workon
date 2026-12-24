@@ -171,16 +171,6 @@ impl super::Multiplexer for Rex {
         Ok(self.live(name)?.is_some())
     }
 
-    fn list(&self) -> Result<Vec<String>> {
-        let mut names = Vec::new();
-        for (id, label) in sessions(&self.json(&["ls", "--json"])?)? {
-            if self.has_terminal(&id)? {
-                names.push(label);
-            }
-        }
-        Ok(names)
-    }
-
     fn ensure(&self, open: &Open<'_>) -> Result<()> {
         for id in self.named(open.name)? {
             if self.has_terminal(&id)? {

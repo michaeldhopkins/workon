@@ -39,15 +39,6 @@ impl super::Multiplexer for Tmux {
         }
     }
 
-    fn list(&self) -> Result<Vec<String>> {
-        match self.cmd().args(["list-sessions", "-F", "#{session_name}"]).run() {
-            Ok(out) => Ok(super::first_fields(&out.stdout_lossy())),
-            // No server, or a server with no sessions: there is nothing to list.
-            Err(RunError::NonZeroExit { .. }) => Ok(Vec::new()),
-            Err(err) => Err(err.into()),
-        }
-    }
-
     fn ensure(&self, open: &Open<'_>) -> Result<()> {
         if self.exists(open.name)? {
             return Ok(());
