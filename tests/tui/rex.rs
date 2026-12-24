@@ -168,7 +168,7 @@ impl Server {
             .env_clear()
             .env("HOME", world.home())
             .env("SHELL", "/bin/sh")
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", world.stubs.path())
             .env("REX_CONFIG", &config)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
