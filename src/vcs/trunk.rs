@@ -183,6 +183,42 @@ mod tests {
     }
 
     #[test]
+    fn a_pinned_base_records_inspects_and_saves_as_its_backend_does() {
+        if !vcs_runner::jj_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = remoteless_repo(tmp.path());
+        let ws = tmp.path().join("ws");
+        let pinned = PinnedBase::new(Box::new(JjBackend), &repo, "@-").unwrap();
+        let base = pinned.detect_trunk(&repo).unwrap();
+        pinned.create_workspace(&repo, &ws, "ws-p", &base).unwrap();
+        std::fs::write(ws.join("app.rb"), "v3").unwrap();
+
+        assert!(pinned.record_working_copy(tmp.path()).is_err(), "a folder without .jj cannot be recorded");
+        pinned.record_working_copy(&ws).unwrap();
+        assert_eq!(
+            pinned.workspace_state("ws-p", &repo, &ws).unwrap(),
+            JjBackend.workspace_state("ws-p", &repo, &ws).unwrap()
+        );
+        let facts = pinned.inspect_workspace("ws-p", Some(&base), &repo, &ws).unwrap();
+        assert_eq!(facts.status_paths, ["app.rb"]);
+        let notice = pinned.save_work("ws-p", Some(&base), &repo, &ws, true).unwrap();
+        assert_eq!(notice, "Bookmarked as workon/ws-p");
+
+        // Saving starts a new working copy, so a later edit does not change what was saved.
+        let saved = commit_id(&repo, "workon/ws-p");
+        std::fs::write(ws.join("app.rb"), "v4").unwrap();
+        pinned.record_working_copy(&ws).unwrap();
+        assert_eq!(commit_id(&repo, "workon/ws-p"), saved);
+    }
+
+    #[test]
+    fn a_backend_without_stranded_commits_says_nothing_about_saving_one() {
+        assert_eq!(JjBackend.save_stranded(Path::new("."), "ws-1", "abc").unwrap(), "");
+    }
+
+    #[test]
     fn a_repo_with_commits_but_no_remote_or_bookmark_does_not_claim_to_be_empty() {
         if !vcs_runner::jj_available() {
             return;

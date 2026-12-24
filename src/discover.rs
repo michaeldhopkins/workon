@@ -130,6 +130,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_missing_path_is_reported_as_a_missing_directory() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("file"), "x").unwrap();
+
+        let missing = canonicalize_ws_path(&root.path().join("gone")).unwrap_err().to_string();
+        assert!(missing.ends_with("gone does not exist"), "{missing}");
+
+        let unresolvable = canonicalize_ws_path(&root.path().join("file/child")).unwrap_err().to_string();
+        assert!(unresolvable.starts_with("cannot resolve workspace path "), "{unresolvable}");
+    }
+
+    #[test]
     fn classify_ref_distinguishes_path_id_and_cwd() {
         assert_eq!(classify_ref(None), WsRef::Cwd);
         assert_eq!(classify_ref(Some("ws-abc123")), WsRef::Token("ws-abc123".into()));

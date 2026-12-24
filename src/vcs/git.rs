@@ -687,6 +687,28 @@ mod tests {
         git_c(ws, &["checkout", "--detach", "origin/main"]); // HEAD no longer ahead -> orphan
     }
 
+    /// Only the all-zero id means "no commit", so an id without a single zero digit is work
+    /// like any other. About one id in thirteen is such an id, hence the loop.
+    #[test]
+    fn stranded_work_finds_a_commit_whose_id_has_no_zero_digit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_origin, repo) = init_repo_with_remote(tmp.path());
+        let ws = tmp.path().join("wt");
+        GitBackend.create_workspace(&repo, &ws, "ws-z", "main").unwrap();
+
+        let tip = (0..1000)
+            .find_map(|attempt| {
+                git_c(&ws, &["commit", "--allow-empty", "-m", &format!("try {attempt}")]);
+                let id = base_of(&ws, "HEAD");
+                (!id.contains('0')).then_some(id)
+            })
+            .unwrap();
+        git_c(&ws, &["checkout", "--detach", "origin/main"]);
+
+        let stranded = GitBackend.stranded_work("ws-z", None, &repo, &ws).unwrap();
+        assert!(stranded.iter().any(|c| tip.starts_with(&c.id)), "{tip} missing from {stranded:?}");
+    }
+
     #[test]
     fn stranded_work_detects_and_excludes_branched_and_tagged() {
         let tmp = tempfile::tempdir().unwrap();
@@ -873,5 +895,79 @@ mod tests {
 
         backend.forget_workspace("ws-dir", &repo, &ws).unwrap();
         backend.forget_workspace("ws-du", &repo, &ws2).unwrap();
+    }
+
+    fn workspace(tmp: &Path, ws_id: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let (_origin, repo) = init_repo_with_remote(tmp);
+        let ws = tmp.join("wt");
+        GitBackend.create_workspace(&repo, &ws, ws_id, "main").unwrap();
+        (repo, ws)
+    }
+
+    #[test]
+    fn a_folder_git_cannot_report_on_is_not_recorded() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(GitBackend.record_working_copy(tmp.path()).is_err());
+    }
+
+    /// Status codes and the file on disk can stay the same while what is staged changes.
+    #[test]
+    fn a_change_to_only_the_staged_content_changes_the_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, ws) = workspace(tmp.path(), "ws-staged");
+        let stage = |staged: &str| {
+            std::fs::write(ws.join("README.md"), staged).unwrap();
+            git_c(&ws, &["add", "README.md"]);
+            std::fs::write(ws.join("README.md"), "on disk").unwrap();
+            GitBackend.workspace_state("ws-staged", &repo, &ws).unwrap()
+        };
+        assert_ne!(stage("first"), stage("second"));
+    }
+
+    #[test]
+    fn a_repository_nested_in_the_workspace_is_reported_as_a_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, ws) = workspace(tmp.path(), "ws-nested");
+        let nested = ws.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        git_c(&nested, &["init"]);
+        std::fs::write(nested.join("a"), "inside").unwrap();
+        let err = GitBackend.workspace_state("ws-nested", &repo, &ws).unwrap_err();
+        assert!(err.to_string().ends_with("is a directory"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tracked_file_replaced_by_a_pipe_is_reported_as_a_special_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, ws) = workspace(tmp.path(), "ws-pipe");
+        std::fs::remove_file(ws.join("README.md")).unwrap();
+        assert!(Command::new("mkfifo").arg(ws.join("README.md")).status().unwrap().success());
+        let err = GitBackend.workspace_state("ws-pipe", &repo, &ws).unwrap_err();
+        assert_eq!(err.to_string(), "README.md is a special file");
+    }
+
+    /// A file that cannot be looked at is not the same as a deleted one.
+    #[test]
+    fn a_tracked_file_behind_what_is_now_a_file_cannot_be_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, ws) = workspace(tmp.path(), "ws-enotdir");
+        std::fs::create_dir(ws.join("dir")).unwrap();
+        std::fs::write(ws.join("dir/file"), "tracked").unwrap();
+        git_c(&ws, &["add", "dir/file"]);
+        git_c(&ws, &["commit", "-m", "add dir"]);
+        std::fs::remove_dir_all(ws.join("dir")).unwrap();
+        std::fs::write(ws.join("dir"), "now a file").unwrap();
+        let err = GitBackend.workspace_state("ws-enotdir", &repo, &ws).unwrap_err();
+        assert!(err.to_string().starts_with("cannot read dir/file: "), "{err}");
+    }
+
+    #[test]
+    fn a_staged_rename_lists_both_the_old_and_the_new_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, ws) = workspace(tmp.path(), "ws-mv");
+        git_c(&ws, &["mv", "README.md", "MOVED.md"]);
+        let facts = GitBackend.inspect_workspace("ws-mv", None, &repo, &ws).unwrap();
+        assert_eq!(facts.status_paths, ["MOVED.md", "README.md"]);
     }
 }

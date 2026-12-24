@@ -277,6 +277,19 @@ mod tests {
     }
 
     #[test]
+    fn untracked_paths_reads_only_the_untracked_section() {
+        assert!(untracked_paths("? before\nWorking copy : x\n").is_empty());
+        assert_eq!(untracked_paths("Untracked paths:\n? a\n\n? b\nWorking copy : x\n? after\n"), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_git_status_record_with_any_one_fault_is_refused() {
+        for record in [&b"ZM a\0"[..], b"MZ a\0", b"   a\0", b"MMxa\0"] {
+            assert!(parse_git_status_entries_z(record).is_err(), "{:?}", String::from_utf8_lossy(record));
+        }
+    }
+
+    #[test]
     fn check_jj_status_collects_untracked_requires_question_line_and_rejects_refused() {
         assert_eq!(
             check_jj_status("The working copy has no changes.\nWorking copy  (@) : abcdef\n", "").unwrap(),

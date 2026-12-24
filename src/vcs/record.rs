@@ -402,6 +402,25 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_command_is_described_by_what_it_said() {
+        let failed = vcs_runner::Cmd::new("sh").args(["-c", "echo boom >&2; exit 1"]).run().unwrap_err();
+        assert_eq!(one_line_run_error(&failed), "boom");
+    }
+
+    #[test]
+    fn a_canceled_command_is_named_as_canceled() {
+        let command = vcs_runner::Cmd::new("false").run().unwrap_err().command().clone();
+        let cancelled = RunError::Cancelled { command, stdout: Vec::new(), stderr: String::new(), attempts: 1 };
+        let message = one_line_run_error(&cancelled);
+        assert!(message.ends_with("` was canceled"), "{message}");
+    }
+
+    #[test]
+    fn color_codes_are_removed_and_plain_brackets_are_kept() {
+        assert_eq!(sanitize_single_line("\x1b[31mred\x1b[0m a[1] b"), "red a[1] b");
+    }
+
+    #[test]
     fn record_jj_working_copy_rejects_missing_jj_dir() {
         let tmp = tempfile::tempdir().unwrap();
         let err = record_jj_working_copy(tmp.path()).unwrap_err().to_string();

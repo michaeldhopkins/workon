@@ -657,6 +657,16 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_check_is_an_empty_answer_only_when_nothing_depends_on_it() {
+        let failed = || -> Result<Vec<String>> { Err(anyhow::anyhow!("unreadable")) };
+        assert_eq!(check_or_default(failed(), false, "ws", "cannot check"), Ok(Vec::new()));
+        assert_eq!(
+            check_or_default(failed(), true, "ws", "cannot check"),
+            Err(SaveVerdict::Unknown("cannot check ws: unreadable (the workspace was kept)".into()))
+        );
+    }
+
+    #[test]
     fn resolve_unsaved_work_rejects_state_mismatch_and_state_error() {
         let dir = Path::new("ws-test");
         let with_base = TeardownTarget { ws_id: "ws-1", base: Some("abc"), project_dir: dir, ws_dir: dir };

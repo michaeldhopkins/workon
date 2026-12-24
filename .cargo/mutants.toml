@@ -49,6 +49,24 @@ exclude_re = [
     # compiled, so replacing it with Ok(()) reads MISSED. The Unix body is
     # mutated and caught by the copy tests. Move the line if the function moves.
     '^src/copy_ignored\.rs:385:.*replace place_symlink -> ',
+    # With `||` the staged diff is also hashed when nothing is staged, where it
+    # is empty: a constant in a value only ever compared with itself. Move the
+    # line if the function moves.
+    '^src/vcs/git\.rs:83:47: replace && with \|\|',
+    # `||` lets a repeated or all-zero id through to `git log`. git drops a
+    # repeated revision, and `git reflog show` lists no all-zero id.
+    '^src/vcs/git\.rs:.*replace && with \|\| in <impl Vcs for GitBackend>::stranded_work',
+    # The filter drops an empty parent, which an absolute path never has. Without
+    # the `!` the deletion starts from `/`: `rm` is given the absolute path, so it
+    # removes the same directory from either place.
+    '^src/background\.rs:.*delete ! in remove_dir_in_background',
+    # `*=` never moves past the first record, so parsing any non-empty status
+    # loops and allocates until it is killed. No test with a record can pass with
+    # it, but it takes the machine's memory before the timeout stops it. Move the
+    # line if the function moves.
+    '^src/vcs/parse\.rs:192:11: replace \+= with \*= in parse_git_status_entries_z',
+    # The catch-all arm formats a spawn failure with the same words.
+    '^src/vcs/record\.rs:.*delete match arm RunError::Spawn.* in one_line_run_error',
 ]
 
 # A hung mutant (a loop counter turned the wrong way) is stopped after this multiple of the

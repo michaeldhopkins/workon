@@ -1665,6 +1665,26 @@ fn destroy_of_a_subdirectory_inside_a_workspace_leaves_it() {
     assert!(destroyed.lines().all(|line| !line.starts_with("Forgot jj workspace")), "{destroyed}");
 }
 
+/// With no argument `destroy` takes the workspace it is run inside, from any depth,
+/// and refuses anywhere else.
+#[test]
+fn destroy_without_a_reference_takes_the_enclosing_workspace() {
+    let Some(repo) = JjRepo::new() else { return };
+    let dir = repo.world.worktrees().join("proj-feature");
+    repo.add(&dir, "proj-feature");
+    let nested = dir.join("src/deeper");
+    std::fs::create_dir_all(&nested).unwrap();
+
+    repo.world
+        .workon(&repo.proj)
+        .args(["destroy", "--no-save"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not inside a workspace"));
+    repo.world.workon(&nested).args(["destroy", "--no-save"]).assert().success();
+    assert_removed_soon(&dir);
+}
+
 /// A forgotten registration outside `~/.worktrees` is not a directory destroy may remove.
 #[test]
 fn destroy_of_a_forgotten_outside_directory_leaves_it() {
@@ -2561,6 +2581,29 @@ fn destroy_saves_jj_work_and_stranded_commit_under_ui_color_always() {
         ),
         "stranded under color\n"
     );
+}
+
+/// `destroy` says once what it found and where jj keeps it, and says neither for a
+/// workspace with nothing in it.
+#[test]
+fn destroy_names_the_unsaved_work_once_and_where_it_was_saved() {
+    let Some(repo) = JjRepo::new() else { return };
+    let (ws_id, ws_dir) = jj_create_named(&repo, "told", Some("main"));
+    std::fs::write(ws_dir.join("kept.txt"), "kept\n").unwrap();
+    jj_in(&repo.world, &ws_dir, &["describe", "-m", "kept summary"]);
+
+    let out = repo.world.workon(&repo.proj).args(["destroy", ws_dir.to_str().unwrap()]).assert().success();
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+    assert_eq!(stderr.matches("Workspace has unsaved work").count(), 1, "{stderr}");
+    assert!(stderr.contains("    changed:  kept.txt"), "{stderr}");
+    assert!(stderr.lines().any(|l| l.starts_with("    commit:   ") && l.ends_with("  kept summary")), "{stderr}");
+    assert!(stderr.contains(&format!("Bookmarked as workon/{ws_id}")), "{stderr}");
+
+    let (_, clean_dir) = jj_create_named(&repo, "clean", Some("main"));
+    let out = repo.world.workon(&repo.proj).args(["destroy", clean_dir.to_str().unwrap()]).assert().success();
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+    assert!(!stderr.contains("unsaved work"), "{stderr}");
+    assert!(!stderr.contains("Bookmarked as"), "{stderr}");
 }
 
 /// Finding 5 reproduction: a jj workspace registered with a name requiring revset quoting
@@ -4372,4 +4415,24 @@ end
     assert!(ws2_dev_db.is_file(), "sibling workspace development database must survive destroy");
     assert!(primary_dev_db.is_file(), "primary development database must survive destroy");
     assert!(sqlite_has_widgets_table(&primary_dev_db));
+}
+
+#[test]
+fn destroy_lists_unsaved_work_and_says_nothing_about_it_when_there_is_none() {
+    let Some(repo) = JjRepo::new() else { return };
+    let banner = "Workspace has unsaved work that won't survive teardown:";
+
+    let (clean_id, _clean_dir) = jj_create_named(&repo, "clean", Some("main"));
+    let out = repo.world.workon(&repo.proj).args(["destroy", &clean_id]).assert().success();
+    let clean = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+    assert!(!clean.contains(banner), "{clean}");
+
+    let (ws_id, ws_dir) = jj_create_named(&repo, "kept", Some("main"));
+    std::fs::write(ws_dir.join("new.txt"), "x\n").unwrap();
+    jj_in(&repo.world, &ws_dir, &["commit", "-m", "kept note"]);
+    let short = jj_in(&repo.world, &ws_dir, &["log", "--no-graph", "-r", "@-", "-T", "commit_id.shortest(8)"]);
+    let out = repo.world.workon(&repo.proj).args(["destroy", &ws_id]).assert().success();
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+    assert!(stderr.contains(banner), "{stderr}");
+    assert!(stderr.contains(&format!("    commit:   {}  kept note", short.trim())), "{stderr}");
 }

@@ -467,6 +467,28 @@ mod tests {
         Some(repo)
     }
 
+    #[test]
+    fn workspace_state_changes_with_the_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let Some(repo) = jj_repo(tmp.path()) else { return };
+        let ws = tmp.path().join("ws");
+        run_jj(&repo, &["workspace", "add", &path_str(&ws), "--name", "testws", "-r", "main"]).unwrap();
+
+        let state_with = |text: &str| {
+            std::fs::write(ws.join("notes.txt"), text).unwrap();
+            JjBackend.record_working_copy(&ws).unwrap();
+            JjBackend.workspace_state("testws", &repo, &ws).unwrap()
+        };
+        assert_ne!(state_with("draft"), state_with("final"));
+    }
+
+    #[test]
+    fn a_base_that_is_absent_or_not_an_id_is_not_used() {
+        let nowhere = Path::new("nowhere");
+        assert_eq!(jj_stack::usable_base(nowhere, None).unwrap(), None);
+        assert_eq!(jj_stack::usable_base(nowhere, Some("main")).unwrap(), None);
+    }
+
     fn workspace_names(repo: &Path) -> String {
         run_jj_utf8(repo, &["workspace", "list", "--ignore-working-copy"]).unwrap()
     }
