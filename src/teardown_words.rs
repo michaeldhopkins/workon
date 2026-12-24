@@ -44,10 +44,11 @@ pub(crate) fn file_lines(files: &[String]) -> String {
 
 /// How to review a kept workspace, or delete it anyway.
 pub(crate) fn kept_footer(ws_id: &str, ws_dir: &Path) -> String {
+    let destroy = format!("workon destroy {} --no-save", shell_word(ws_id));
     format!(
-        "Look at the files: cd {}\nDelete the workspace and these files: workon destroy {} --no-save",
+        "Look at the files: cd {}\nDelete the workspace and these files: {}",
         shell_word(&ws_dir.display().to_string()),
-        shell_word(ws_id)
+        crate::mux::current().command(&destroy)
     )
 }
 

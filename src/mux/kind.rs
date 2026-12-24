@@ -20,12 +20,19 @@ impl MuxKind {
     }
 
     /// A `workon …` command to print for the user to run: it names this multiplexer
-    /// unless it is the default. Every printed command that opens a session is built here.
+    /// unless a bare command would pick it anyway as the default. Every printed
+    /// command that names a session is built here.
     pub fn command(self, command: &str) -> String {
-        match self {
-            Self::Zellij => command.to_string(),
-            _ => format!("{command} --mux {}", self.as_str()),
+        self.command_under(command, std::env::var("WORKON_MUX").ok().as_deref())
+    }
+
+    /// [`Self::command`] for a shell whose `WORKON_MUX` is `from_env`.
+    fn command_under(self, command: &str, from_env: Option<&str>) -> String {
+        let bare_is_zellij = from_env.is_none_or(|name| name.is_empty() || name == "zellij");
+        if self == Self::Zellij && bare_is_zellij {
+            return command.to_string();
         }
+        format!("{command} --mux {}", self.as_str())
     }
 
     /// `zellij`, `tmux`, `zmx`, or `rex`. Anything else is an error the CLI can show.
@@ -64,8 +71,10 @@ mod tests {
             (MuxKind::Zmx, "workon attach x --mux zmx"),
             (MuxKind::Rex, "workon attach x --mux rex"),
         ] {
-            assert_eq!(kind.command("workon attach x"), printed);
+            assert_eq!(kind.command_under("workon attach x", None), printed);
         }
+        assert_eq!(MuxKind::Zellij.command_under("workon attach x", Some("")), "workon attach x");
+        assert_eq!(MuxKind::Zellij.command_under("workon attach x", Some("rex")), "workon attach x --mux zellij");
     }
 
     proptest::proptest! {
