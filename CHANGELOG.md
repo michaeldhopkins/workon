@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.31.1] - 2026-12-23
+
+### Fixes
+
+- `workon destroy` no longer loses files written since the last jj command. It records them first, then saves them with the rest of the unsaved work.
+- A workspace is kept when workon cannot record it, check it for unsaved work or save it, and the error says why.
+
 ## [0.31.0] - 2026-12-22
 
 ### Features
