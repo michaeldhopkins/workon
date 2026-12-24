@@ -9,7 +9,7 @@ use crate::workspace;
 #[command(name = "workon", version, about = "Development workspace launcher with Zellij")]
 #[command(args_conflicts_with_subcommands = true)]
 pub struct Cli {
-    /// Multiplexer for the session (zellij, tmux, or zmx)
+    /// Multiplexer for the session (zellij, tmux, zmx, or rex)
     #[arg(long, global = true, value_parser = crate::mux::parse_mux, value_name = "MUX")]
     pub mux: Option<crate::mux::MuxKind>,
 
@@ -252,7 +252,7 @@ mod tests {
     #[test]
     fn an_unknown_mux_names_the_three() {
         let err = Cli::try_parse_from(["workon", "--mux", "screen"]).unwrap_err();
-        assert!(err.to_string().contains("unknown multiplexer 'screen'. workon supports zellij, tmux, and zmx."));
+        assert!(err.to_string().contains("unknown multiplexer 'screen'. workon supports zellij, tmux, zmx, and rex."));
     }
 
     #[test]

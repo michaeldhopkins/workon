@@ -1,4 +1,4 @@
-//! Multiplexer backends. zellij is the default. tmux and zmx are selected with
+//! Multiplexer backends. zellij is the default. tmux, zmx, and Rex are selected with
 //! `--mux` or `WORKON_MUX`.
 //!
 //! Interactive zellij (the no-flag `workon` and `workon -w` path) stays in
@@ -7,6 +7,7 @@
 
 mod kind;
 mod panes;
+mod rex;
 mod tmux;
 mod zellij;
 mod zmx;
@@ -70,6 +71,7 @@ fn backend() -> Box<dyn Multiplexer> {
         MuxKind::Zellij => Box::new(zellij::Zellij),
         MuxKind::Tmux => Box::new(tmux::Tmux),
         MuxKind::Zmx => Box::new(zmx::Zmx),
+        MuxKind::Rex => Box::new(rex::Rex),
     }
 }
 
@@ -79,6 +81,7 @@ pub fn require(layout: &str) -> Result<()> {
         MuxKind::Zellij => crate::deps::check_all(layout),
         MuxKind::Tmux => crate::deps::check_mux("tmux", "brew install tmux", layout),
         MuxKind::Zmx => crate::deps::check_mux("zmx", "brew install neurosnap/tap/zmx", layout),
+        MuxKind::Rex => crate::deps::check_mux("rex", "brew install --cask rex-app", layout),
     }
 }
 
