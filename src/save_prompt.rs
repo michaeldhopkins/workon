@@ -761,4 +761,43 @@ mod tests {
             SaveVerdict::Saved(vec!["workon/ws-1".into()])
         );
     }
+
+    /// Files that vanish while a question is open end the questions, but vanishing
+    /// during the last one still keeps the workspace.
+    #[test]
+    fn vanished_files_end_the_questions_except_at_the_last_one() {
+        let dir = Path::new("ws-test");
+        let target = TeardownTarget { ws_id: "ws-1", base: Some("abc"), project_dir: dir, ws_dir: dir };
+        let run = |looks: &[&[&str]]| {
+            let facts = looks.iter().map(|paths| Ok(status_facts(paths))).collect();
+            let vcs = StubVcs::new(None, None, facts, vec![Ok(vec![])]);
+            let mut asked = 0;
+            let verdict = resolve_unsaved_work_with(
+                &target,
+                &SaveMode::Prompt,
+                &vcs,
+                &Gate::Open,
+                |_| false,
+                |_| {
+                    asked += 1;
+                    Ok(true)
+                },
+            );
+            (verdict, asked)
+        };
+
+        assert_eq!(run(&[&["a.txt"], &[]]).1, 1);
+        let (verdict, asked) = run(&[&["a.txt"], &["b.txt"], &["c.txt"], &[]]);
+        assert!(matches!(verdict, SaveVerdict::Unknown(_)), "{verdict:?}");
+        assert_eq!(asked, 3);
+    }
+
+    #[test]
+    fn only_a_large_file_or_a_folder_holding_one_is_covered_by_it() {
+        let large = ["dumps/big.sql".to_string()];
+        assert!(covered_by_oversized("dumps/big.sql", &large));
+        assert!(covered_by_oversized("dumps/", &large));
+        assert!(!covered_by_oversized("dumps", &large));
+        assert!(!covered_by_oversized("other/", &large));
+    }
 }

@@ -246,6 +246,12 @@ mod tests {
         fn ignore_generated_file(&self, _: &Path, _: &Path, _: &str) {}
     }
 
+    /// `None` would tell the owner that nothing uncommitted can be recovered.
+    #[test]
+    fn a_backend_that_cannot_list_unrecorded_files_names_none() {
+        assert_eq!(Minimal.never_recorded(Path::new("ws")), Some(Vec::new()));
+    }
+
     /// A backend that cannot find stranded work must report none, or teardown
     /// would offer to save commits that do not exist.
     #[test]

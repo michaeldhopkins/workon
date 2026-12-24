@@ -40,6 +40,8 @@ exclude_re = [
     '^src/vcs/jj\.rs:.*delete ! in absolute_git_dir$',
     # The default body is `Ok(Vec::new())`, so `Ok(vec![])` is the same value.
     '^src/vcs/mod\.rs:.*replace Vcs::stranded_work -> Result<Vec<StrandedCommit>> with Ok\(vec!\[\]\)$',
+    # The default body is `Some(Vec::new())`, so `Some(vec![])` is the same value.
+    '^src/vcs/mod\.rs:.*replace Vcs::never_recorded -> Option<Vec<String>> with Some\(vec!\[\]\)$',
     # exec's Windows `run` is under `cfg(not(unix))`: mutation runs build on
     # Linux and macOS, where it is never compiled, so any mutant of it reads
     # MISSED. Its Unix twin is mutated and caught by the exec CLI tests.
@@ -52,7 +54,7 @@ exclude_re = [
     # With `||` the staged diff is also hashed when nothing is staged, where it
     # is empty: a constant in a value only ever compared with itself. Move the
     # line if the function moves.
-    '^src/vcs/git\.rs:83:47: replace && with \|\|',
+    '^src/vcs/git\.rs:100:47: replace && with \|\|',
     # `||` lets a repeated or all-zero id through to `git log`. git drops a
     # repeated revision, and `git reflog show` lists no all-zero id.
     '^src/vcs/git\.rs:.*replace && with \|\| in <impl Vcs for GitBackend>::stranded_work',
@@ -64,7 +66,7 @@ exclude_re = [
     # loops and allocates until it is killed. No test with a record can pass with
     # it, but it takes the machine's memory before the timeout stops it. Move the
     # line if the function moves.
-    '^src/vcs/parse\.rs:192:11: replace \+= with \*= in parse_git_status_entries_z',
+    '^src/vcs/parse\.rs:210:11: replace \+= with \*= in parse_git_status_entries_z',
     # The catch-all arm formats a spawn failure with the same words.
     '^src/vcs/record\.rs:.*delete match arm RunError::Spawn.* in one_line_run_error',
 ]

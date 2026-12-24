@@ -351,4 +351,12 @@ mod tests {
             prop_assert_eq!(msg.contains("no commits yet"), !has);
         }
     }
+
+    #[test]
+    fn a_pinned_base_lists_unrecorded_files_as_its_backend_does() {
+        let pinned = |inner: Box<dyn Vcs>| PinnedBase { inner, commit: "abc".into() };
+        let missing = Path::new("no-such-workspace");
+        assert_eq!(pinned(Box::new(crate::vcs::git::GitBackend)).never_recorded(missing), None);
+        assert_eq!(pinned(Box::new(crate::vcs::jj::JjBackend)).never_recorded(missing), Some(Vec::new()));
+    }
 }

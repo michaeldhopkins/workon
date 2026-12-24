@@ -142,8 +142,15 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_list_of_unrecorded_files_names_none() {
+        assert_eq!(not_saved_line(Some(&[]), false), None);
+    }
+
+    #[test]
     fn sizes_use_the_largest_unit_that_fits() {
         assert_eq!(human_size(12), "12 B");
+        assert_eq!(human_size(1024), "1.0 KiB");
+        assert_eq!(human_size(2048 << 40), "2048.0 TiB");
         assert_eq!(human_size(1536), "1.5 KiB");
         assert_eq!(human_size(2 * 1024 * 1024), "2.0 MiB");
         assert_eq!(human_size(3 * 1024 * 1024 * 1024), "3.0 GiB");

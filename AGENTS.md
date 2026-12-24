@@ -164,7 +164,8 @@ cargo mutants -j2 --in-diff <(jj diff --git -r @-)   # one change, directly
   fixture). Giving mutation runs that environment would add those
   toolchains' setup to every run; the helpers they call (adapter parsing,
   `test_db_name`, the URL and Npgsql encoders) are still mutated.
-- `Vcs::stranded_work -> vec![]`: the default body is `Vec::new()`.
+- `Vcs::stranded_work -> vec![]`, `Vcs::never_recorded -> Some(vec![])`: each
+  default body already returns that value.
 - `exec`'s Windows `run` (`cfg(not(unix))`): never compiled on the Linux and
   macOS runners, so every mutant of it reads MISSED. The pattern names its line
   range; move it if that function moves. The Unix `run` is mutated.

@@ -992,4 +992,28 @@ mod tests {
         let facts = GitBackend.inspect_workspace("ws-mv", None, &repo, &ws).unwrap();
         assert_eq!(facts.status_paths, ["MOVED.md", "README.md"]);
     }
+
+    #[test]
+    fn an_untracked_file_is_oversized_only_above_one_mebibyte() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = std::fs::File::create(tmp.path().join("dump")).unwrap();
+        let entry = parse::GitStatusEntry { x: b'?', y: b'?', path: "dump".into(), old_path: None };
+        file.set_len(1024 * 1024).unwrap();
+        assert!(!is_oversized_untracked(tmp.path(), &entry));
+        file.set_len(1024 * 1024 + 1).unwrap();
+        assert!(is_oversized_untracked(tmp.path(), &entry));
+    }
+
+    #[test]
+    fn workspace_state_does_not_read_a_file_too_large_to_save() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, ws) = workspace(tmp.path(), "ws-large");
+        let file = std::fs::File::create(ws.join("dump")).unwrap();
+        file.set_len(MAX_UNTRACKED_BYTES + 1).unwrap();
+        std::fs::set_permissions(ws.join("dump"), std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        GitBackend.workspace_state("ws-large", &repo, &ws).unwrap();
+    }
 }

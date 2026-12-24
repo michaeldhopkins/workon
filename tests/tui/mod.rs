@@ -491,6 +491,7 @@ fn w_git_save_prompt_keeps_late_file_written_at_stranded_prompt() {
     std::fs::write(ws_dir.join("late.txt"), "do not lose me\n").unwrap();
     tui.press("y\r");
     wait_for_question(&mut tui, 2);
+    tui.wait_for_text("The files changed while the question was open. Asking again.");
     tui.wait_for_text("changed:  late.txt");
     tui.press("y\r");
 

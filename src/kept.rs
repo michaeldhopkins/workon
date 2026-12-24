@@ -120,6 +120,15 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_cannot_be_made_is_an_error_not_another_number() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().to_path_buf();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || send.send(new_folder(&path, &"n".repeat(300)).is_err()));
+        assert_eq!(receive.recv_timeout(std::time::Duration::from_secs(10)), Ok(true));
+    }
+
+    #[test]
     fn a_symlink_is_moved_and_its_target_is_left_where_it_is() {
         let root = tempfile::tempdir().unwrap();
         let ws = workspace(root.path(), "a", "body");
