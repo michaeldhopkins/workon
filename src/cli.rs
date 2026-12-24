@@ -193,7 +193,8 @@ pub fn given_name(name: Option<&str>) -> Option<&str> {
 ///
 /// Session flags conflict with subcommands (`args_conflicts_with_subcommands`),
 /// and clap applies that to every root flag, including this global one. Putting
-/// `--mux` last lets `workon --mux tmux run` parse as `workon run --mux tmux`.
+/// `--mux` after the other options lets `workon --mux tmux run` parse as
+/// `workon run --mux tmux`.
 pub fn normalize_argv<I, T>(args: I) -> Vec<OsString>
 where
     I: IntoIterator<Item = T>,
@@ -226,7 +227,9 @@ where
         }
         out.push(arg.clone());
     }
-    out.extend(mux);
+    // Before the first `--`: anything after it is text or a command, never an option.
+    let end = out.iter().position(|arg| arg == "--").unwrap_or(out.len());
+    out.splice(end..end, mux);
     out
 }
 
@@ -253,6 +256,48 @@ mod tests {
     fn an_unknown_mux_names_the_three() {
         let err = Cli::try_parse_from(["workon", "--mux", "screen"]).unwrap_err();
         assert!(err.to_string().contains("unknown multiplexer 'screen'. workon supports zellij, tmux, zmx, and rex."));
+    }
+
+
+    /// Every subcommand that takes `--mux`, spelled before and after its name, with a `--`
+    /// and with a value that starts with a dash.
+    #[test]
+    fn mux_reaches_the_root_from_either_side_of_every_session_subcommand() {
+        let cases: &[(&[&str], &[&str])] = &[
+            (&["send"], &["text"]),
+            (&["send"], &["--", "text"]),
+            (&["send"], &["--", "-n"]),
+            (&["send"], &["--name", "demo", "--", "--help"]),
+            (&["run"], &["--command=-n"]),
+            (&["run"], &["--name=-demo", "--"]),
+            (&["wait"], &["--for=-n"]),
+            (&["wait"], &["--for", "text", "--"]),
+            (&["history"], &["--name=-demo"]),
+            (&["history"], &["--"]),
+            (&["attach"], &["--", "-demo"]),
+            (&["path"], &["--", "-demo"]),
+            (&["destroy"], &["--", "-demo"]),
+            (&["exec"], &["demo", "--", "-n"]),
+        ];
+        for (command, rest) in cases {
+            let bare = Cli::try_parse_from(normalize_argv([&["workon"], *command, *rest].concat())).unwrap();
+            for mux in [&["--mux", "rex"][..], &["--mux=rex"]] {
+                let program: &[&str] = &["workon"];
+                for argv in [[program, mux, *command, *rest].concat(), [program, *command, mux, *rest].concat()] {
+                    let cli = Cli::try_parse_from(normalize_argv(argv.clone()))
+                        .unwrap_or_else(|err| panic!("{argv:?}: {err}"));
+                    assert_eq!(cli.mux, Some(crate::mux::MuxKind::Rex), "{argv:?}");
+                    assert_eq!(format!("{:?}", cli.command), format!("{:?}", bare.command), "{argv:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mux_text_after_a_literal_separator_is_still_the_text() {
+        let cli = Cli::try_parse_from(normalize_argv(["workon", "--mux", "rex", "send", "--", "--mux=tmux"])).unwrap();
+        assert_eq!(cli.mux, Some(crate::mux::MuxKind::Rex));
+        assert!(matches!(cli.command, Some(Command::Send { ref text, .. }) if text == "--mux=tmux"), "{cli:?}");
     }
 
     #[test]
