@@ -4,7 +4,7 @@ version = "0.31.1"
 edition = "2024"
 rust-version = "1.91"
 license = "MIT OR Apache-2.0"
-description = "Development workspace launcher with Zellij, Claude CLI, and branchdiff"
+description = "Create jj and git workspaces with your .env, dependencies and build output in place, plus their own test databases"
 repository = "https://github.com/michaeldhopkins/workon"
 
 [[bin]]

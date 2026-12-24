@@ -1,18 +1,15 @@
 # workon
 
-Development workspace launcher using Zellij.
+workon creates jj and git workspaces: extra copies of your project, one per change, for you or a coding agent to work in.
 
-Opens a project directory in a Zellij session using a layout you pick. The default layout is 3 panes:
-- **Left top (80%)**: Claude CLI
-- **Left bottom (20%)**: Terminal
-- **Right (50%)**: branchdiff
+Each one starts with the files a new checkout is missing, such as `.env`, `node_modules` and `target`. Rails projects get their own development and test databases, and supported Django, Laravel, Phoenix, Prisma, Alembic and EF Core projects get their own test database.
 
-You can switch to a different layout per invocation with `-c <name>` — see [Custom configs](#custom-configs).
+`workon destroy` saves your commits, drops those databases and deletes the copy.
 
 ## Dependencies
 
-- [zellij](https://zellij.dev/) - Terminal multiplexer (always required)
-- [jj](https://martinvonz.github.io/jj/) - Required for `-w` (workspace) mode
+- A terminal multiplexer: [zellij](https://zellij.dev/) by default, or one of the others under [Multiplexers](#multiplexers)
+- [git](https://git-scm.com/) or [jj](https://martinvonz.github.io/jj/) - For `-w` and `create`. With jj installed, workspaces are jj workspaces (a git-only project is set up as a colocated jj repository); without it they are git worktrees.
 
 The remaining dependencies are derived from whichever config you launch. The default config requires:
 
@@ -154,6 +151,13 @@ Structure is inferred live from jj/git and the `~/.worktrees/<project>-<ws_id>` 
 A workspace whose project directory has been deleted can't be removed with `destroy` (its structure is no longer inferable) — remove its `~/.worktrees/` directory by hand.
 
 ## Custom configs
+
+Opens a project directory in a Zellij session using a layout you pick. The default layout is 3 panes:
+- **Left top (80%)**: Claude CLI
+- **Left bottom (20%)**: Terminal
+- **Right (50%)**: branchdiff
+
+You can switch to a different layout per invocation with `-c <name>` — see [Custom configs](#custom-configs).
 
 A "config" is a named Zellij layout file, optionally opening with a [`workon` block](#declaring-the-agent) that declares the agent it drives. Pick one with `-c <name>`; the default is used when `-c` is omitted (or `-c default` is passed explicitly).
 
