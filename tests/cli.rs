@@ -1862,6 +1862,126 @@ fn list_does_not_report_the_default_jj_workspace() {
     }
 }
 
+/// Colocated jj project with `origin/main` tracked so `trunk()` resolves cleanly.
+fn init_jj_project(world: &World, name: &str) -> PathBuf {
+    let proj = world.path().join(name);
+    let origin = world.path().join(format!("{name}-origin.git"));
+    std::fs::create_dir_all(&proj).expect("project dir");
+    world.git(&proj, &["init", "-q", "-b", "main"]);
+    std::fs::write(proj.join("README"), "hi\n").expect("readme");
+    world.git(&proj, &["add", "."]);
+    world.git(&proj, &["commit", "-q", "-m", "init"]);
+    world.git(&world.path(), &["init", "-q", "--bare", origin.to_str().expect("utf-8")]);
+    world.git(&proj, &["remote", "add", "origin", origin.to_str().expect("utf-8")]);
+    world.git(&proj, &["push", "-q", "origin", "main"]);
+    jj_in(world, &proj, &["git", "init", "--colocate"]);
+    jj_in(world, &proj, &["bookmark", "track", "main@origin"]);
+    proj
+}
+
+/// Rewrite the workspace's working copy at the prior op so it becomes divergent.
+fn diverge_jj_workspace(world: &World, ws: &Path) {
+    jj_in(world, ws, &["describe", "-m", "mine"]);
+    let ops = jj_in(world, ws, &["op", "log", "--ignore-working-copy", "--no-graph", "-T", "id ++ \"\\n\""]);
+    let before = ops.lines().nth(1).expect("op before describe");
+    jj_in(world, ws, &["--at-operation", before, "describe", "-m", "FORKED"]);
+    jj_in(world, ws, &["status"]);
+}
+
+fn add_jj_ws(world: &World, proj: &Path, dir: &Path, name: &str) {
+    std::fs::create_dir_all(dir.parent().expect("parent")).expect("worktrees dir");
+    jj_in(world, proj, &["workspace", "add", dir.to_str().expect("utf-8"), "--name", name, "-r", "main"]);
+    link_git_worktree(world, proj, dir, name);
+}
+
+/// `workon list` must resolve project dirs and divergence per project (O(projects)),
+/// not per workspace (O(workspaces)), while keeping status accuracy across clean,
+/// divergent working-copy, divergent ancestor, unlisted, git-only and stale rows.
+#[test]
+fn list_scales_with_projects_not_workspaces_and_keeps_divergence_accurate() {
+    let Some(bin) = jj_bin() else { return };
+    let world = World::new();
+    world.stubs.set("jj", &format!("exec '{}' \"$@\"", bin.display()));
+
+    let proj_clean = init_jj_project(&world, "proj-clean");
+    let proj_div = init_jj_project(&world, "proj-div");
+    let proj_git = world.path().join("proj-git");
+    std::fs::create_dir_all(&proj_git).unwrap();
+    world.git(&proj_git, &["init", "-q", "-b", "main"]);
+    world.git(&proj_git, &["commit", "-q", "--allow-empty", "-m", "init"]);
+
+    let wt = world.worktrees();
+    for i in 0..6 {
+        let name = format!("clean-{i}");
+        add_jj_ws(&world, &proj_clean, &wt.join(format!("proj-clean-{name}")), &name);
+    }
+    let div_wc = wt.join("proj-div-div-wc");
+    add_jj_ws(&world, &proj_div, &div_wc, "div-wc");
+    diverge_jj_workspace(&world, &div_wc);
+
+    let div_anc = wt.join("proj-div-div-anc");
+    add_jj_ws(&world, &proj_div, &div_anc, "div-anc");
+    diverge_jj_workspace(&world, &div_anc);
+    let side = jj_in(
+        &world,
+        &div_anc,
+        &["log", "--ignore-working-copy", "--no-graph", "-r", "divergent() & \"div-anc\"@", "-T", "commit_id ++ \"\\n\""],
+    );
+    jj_in(&world, &div_anc, &["new", side.lines().next().expect("divergent commit"), "-m", "child"]);
+
+    let div_unlisted = wt.join("proj-div-div-unlisted");
+    add_jj_ws(&world, &proj_div, &div_unlisted, "div-unlisted");
+    jj_in(&world, &proj_div, &["workspace", "forget", "div-unlisted"]);
+
+    for i in 0..4 {
+        let name = format!("div-clean-{i}");
+        add_jj_ws(&world, &proj_div, &wt.join(format!("proj-div-{name}")), &name);
+    }
+    for i in 0..4 {
+        let dir = wt.join(format!("proj-git-git-{i}"));
+        world.git(&proj_git, &["worktree", "add", "-q", "--detach", dir.to_str().unwrap(), "HEAD"]);
+    }
+    std::fs::create_dir_all(wt.join("stale-dir")).unwrap();
+
+    let out = world.workon(&world.path()).args(["list", "--json"]).assert().success().get_output().stdout.clone();
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&out).expect("list --json");
+    assert_eq!(rows.len(), 18, "all 18 worktree dirs should be listed: {rows:?}");
+    let status_of = |id: &str| {
+        rows.iter()
+            .find(|r| r["ws_id"].as_str() == Some(id))
+            .unwrap_or_else(|| panic!("missing {id} in {rows:?}"))["status"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    for i in 0..6 {
+        assert_eq!(status_of(&format!("clean-{i}")), "active");
+    }
+    assert_eq!(status_of("div-wc"), "divergent");
+    assert_eq!(status_of("div-anc"), "divergent");
+    assert_eq!(status_of("proj-div-div-unlisted"), "divergent");
+    for i in 0..4 {
+        assert_eq!(status_of(&format!("div-clean-{i}")), "active");
+    }
+    for i in 0..4 {
+        assert_eq!(status_of(&format!("git-{i}")), "active");
+    }
+    assert_eq!(status_of("stale-dir"), "stale");
+
+    let git_calls = world.stubs.calls("git").len();
+    let jj_calls = world.stubs.calls("jj").len();
+    assert!(git_calls <= 2, "expected O(1) git calls (fast .git resolution), got {git_calls}");
+    assert!(jj_calls <= 6, "expected O(projects) jj calls across 2 jj projects, got {jj_calls}");
+
+    let scoped = world.workon(&proj_clean).args(["list", "--json"]).assert().success().get_output().stdout.clone();
+    let scoped_rows: Vec<serde_json::Value> = serde_json::from_slice(&scoped).expect("scoped list --json");
+    assert_eq!(scoped_rows.len(), 7, "6 clean workspaces + 1 stale dir: {scoped_rows:?}");
+    let jj_delta = world.stubs.calls("jj").len() - jj_calls;
+    let git_delta = world.stubs.calls("git").len() - git_calls;
+    assert!(git_delta <= 1, "expected <= 1 git call for scoped list, got {git_delta}");
+    assert!(jj_delta <= 2, "expected <= 2 jj calls for 1 clean project in scope, got {jj_delta}");
+}
+
 /// A workspace whose `mise env` adds a variable and puts `tools` (holding `only-in-mise`) first on
 /// PATH; returns the world, its ws_id and directory.
 fn exec_world() -> (World, String, PathBuf) {
