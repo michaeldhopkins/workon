@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.32.1] - 2026-12-26
+
+### Fixes
+
+- `workon list` is much faster with many workspaces: about 1.5 seconds instead of 234 for 1,700 of them.
+
 ## [0.32.0] - 2026-12-24
 
 ### Features
