@@ -1925,7 +1925,15 @@ fn list_scales_with_projects_not_workspaces_and_keeps_divergence_accurate() {
     let side = jj_in(
         &world,
         &div_anc,
-        &["log", "--ignore-working-copy", "--no-graph", "-r", "divergent() & \"div-anc\"@", "-T", "commit_id ++ \"\\n\""],
+        &[
+            "log",
+            "--ignore-working-copy",
+            "--no-graph",
+            "-r",
+            "divergent() & \"div-anc\"@",
+            "-T",
+            "commit_id ++ \"\\n\"",
+        ],
     );
     jj_in(&world, &div_anc, &["new", side.lines().next().expect("divergent commit"), "-m", "child"]);
 
@@ -1947,9 +1955,8 @@ fn list_scales_with_projects_not_workspaces_and_keeps_divergence_accurate() {
     let rows: Vec<serde_json::Value> = serde_json::from_slice(&out).expect("list --json");
     assert_eq!(rows.len(), 18, "all 18 worktree dirs should be listed: {rows:?}");
     let status_of = |id: &str| {
-        rows.iter()
-            .find(|r| r["ws_id"].as_str() == Some(id))
-            .unwrap_or_else(|| panic!("missing {id} in {rows:?}"))["status"]
+        rows.iter().find(|r| r["ws_id"].as_str() == Some(id)).unwrap_or_else(|| panic!("missing {id} in {rows:?}"))
+            ["status"]
             .as_str()
             .unwrap()
             .to_string()
@@ -1968,15 +1975,18 @@ fn list_scales_with_projects_not_workspaces_and_keeps_divergence_accurate() {
     }
     assert_eq!(status_of("stale-dir"), "stale");
 
+    let non_version_jj = || {
+        world.stubs.calls("jj").into_iter().filter(|c| c.args.first().map(String::as_str) != Some("--version")).count()
+    };
     let git_calls = world.stubs.calls("git").len();
-    let jj_calls = world.stubs.calls("jj").len();
+    let jj_calls = non_version_jj();
     assert!(git_calls <= 2, "expected O(1) git calls (fast .git resolution), got {git_calls}");
-    assert!(jj_calls <= 6, "expected O(projects) jj calls across 2 jj projects, got {jj_calls}");
+    assert!(jj_calls <= 5, "expected O(projects) jj calls across 2 jj projects, got {jj_calls}");
 
     let scoped = world.workon(&proj_clean).args(["list", "--json"]).assert().success().get_output().stdout.clone();
     let scoped_rows: Vec<serde_json::Value> = serde_json::from_slice(&scoped).expect("scoped list --json");
     assert_eq!(scoped_rows.len(), 7, "6 clean workspaces + 1 stale dir: {scoped_rows:?}");
-    let jj_delta = world.stubs.calls("jj").len() - jj_calls;
+    let jj_delta = non_version_jj() - jj_calls;
     let git_delta = world.stubs.calls("git").len() - git_calls;
     assert!(git_delta <= 1, "expected <= 1 git call for scoped list, got {git_delta}");
     assert!(jj_delta <= 2, "expected <= 2 jj calls for 1 clean project in scope, got {jj_delta}");

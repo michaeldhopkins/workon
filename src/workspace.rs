@@ -508,15 +508,28 @@ pub fn ref_candidates() -> Vec<CompletionCandidate> {
 
 fn ref_candidates_from(worktrees: &Path) -> Vec<CompletionCandidate> {
     // Completion is best-effort: a jj failure still offers the git-only ids.
-    let names = crate::registered::census(worktrees, Path::new("/")).map(|c| c.names).unwrap_or_default();
+    let census = crate::registered::census(worktrees, Path::new("/")).ok();
+    let names = census.as_ref().map(|c| &c.names);
+    let dirs = match census.as_ref() {
+        Some(c) => c.dirs.clone(),
+        None => discover::list_dirs_in(worktrees),
+    };
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for ws_dir in discover::list_dirs_in(worktrees) {
-        let project = crate::registered::project_of(&ws_dir).ok();
+    for ws_dir in dirs {
+        let project = match census.as_ref() {
+            Some(c) => c.projects.get(&ws_dir).cloned(),
+            None => crate::registered::project_of(&ws_dir).ok(),
+        };
         let project_name = project.as_ref().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
         let help = || project_name.clone().map(Into::into);
         if let Some(project) = project.as_ref()
-            && let Some(id) = crate::registered::listed_name(&names, &ws_dir, project, project_name.as_deref())
+            && let Some(id) = crate::registered::listed_name(
+                names.unwrap_or(&BTreeMap::new()),
+                &ws_dir,
+                project,
+                project_name.as_deref(),
+            )
             && seen.insert(id.clone())
         {
             out.push(CompletionCandidate::new(id).help(help()));
@@ -561,124 +574,7 @@ pub fn cmd_destroy(reference: Option<&str>, no_save: bool, json: bool) -> Result
     Ok(())
 }
 
-struct WorkspaceRow {
-    ws_id: String,
-    name: Option<String>,
-    age_seconds: u64,
-    project: Option<String>,
-    ws_dir: PathBuf,
-    status: &'static str,
-}
-
-/// `workon list`: workspaces whose project is at or under cwd, plus any stale
-/// (unresolvable) worktrees, which are surfaced from anywhere so leaks are
-/// visible.
-pub fn cmd_list(json: bool) -> Result<()> {
-    let cwd = std::env::current_dir()?;
-    let cwd_c = std::fs::canonicalize(&cwd).unwrap_or(cwd);
-    let census = crate::registered::census(&discover::worktrees_dir()?, &cwd_c)?;
-
-    let rows: Vec<WorkspaceRow> = discover::list_worktree_dirs()?
-        .iter()
-        .filter_map(|ws_dir| describe_workspace(ws_dir, &cwd_c, &census.names))
-        .collect();
-    // Before every return, including JSON and the empty table: the registrations
-    // jj has that this list does not manage.
-    crate::registered::report_unmanaged(&census.unmanaged);
-
-    if json {
-        let arr: Vec<serde_json::Value> = rows
-            .iter()
-            .map(|r| {
-                serde_json::json!({
-                    "ws_id": r.ws_id,
-                    "name": r.name,
-                    "age_seconds": r.age_seconds,
-                    "project": r.project,
-                    "ws_dir": path_str(&r.ws_dir),
-                    "status": r.status,
-                })
-            })
-            .collect();
-        println!("{}", serde_json::Value::Array(arr));
-        return Ok(());
-    }
-
-    if rows.is_empty() {
-        eprintln!("No workspaces.");
-        return Ok(());
-    }
-    println!("{}", list_row("WORKSPACE", "NAME", "AGE", "PROJECT", "STATUS"));
-    for r in &rows {
-        println!(
-            "{}",
-            list_row(
-                &r.ws_id,
-                r.name.as_deref().unwrap_or("-"),
-                &humanize_age(r.age_seconds),
-                r.project.as_deref().unwrap_or("-"),
-                r.status,
-            )
-        );
-    }
-    Ok(())
-}
-
-fn list_row(ws_id: &str, name: &str, age: &str, project: &str, status: &str) -> String {
-    format!("{ws_id:<26}  {name:<16}  {age:>5}  {project:<20}  {status}")
-}
-
-/// Build a `list` row for one worktree. Returns `None` for a resolvable
-/// workspace whose project isn't under cwd (not ours to show here); stale
-/// worktrees are always returned.
-fn describe_workspace(
-    ws_dir: &Path,
-    cwd_c: &Path,
-    names: &std::collections::BTreeMap<PathBuf, String>,
-) -> Option<WorkspaceRow> {
-    let age_seconds = workspace_age_seconds(ws_dir);
-    let name = read_meta(ws_dir).name;
-    let dir_basename = || ws_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-
-    let Ok(project_dir) = crate::registered::project_of(ws_dir) else {
-        return Some(WorkspaceRow {
-            ws_id: dir_basename(),
-            name,
-            age_seconds,
-            project: None,
-            ws_dir: ws_dir.to_path_buf(),
-            status: "stale",
-        });
-    };
-    let project_dir_c = std::fs::canonicalize(&project_dir).unwrap_or_else(|_| project_dir.clone());
-    if !project_dir_c.starts_with(cwd_c) {
-        return None;
-    }
-    let project_name = project_dir.file_name().map(|n| n.to_string_lossy().into_owned());
-    let listed = crate::registered::listed_name(names, ws_dir, &project_dir, project_name.as_deref());
-    let status = crate::divergence::listed_status(&project_dir, listed.as_deref());
-    let ws_id = listed.unwrap_or_else(dir_basename);
-    Some(WorkspaceRow { ws_id, name, age_seconds, project: project_name, ws_dir: ws_dir.to_path_buf(), status })
-}
-
-fn workspace_age_seconds(ws_dir: &Path) -> u64 {
-    std::fs::metadata(ws_dir).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map_or(0, |d| d.as_secs())
-}
-
-fn humanize_age(secs: u64) -> String {
-    const MIN: u64 = 60;
-    const HOUR: u64 = 60 * MIN;
-    const DAY: u64 = 24 * HOUR;
-    if secs < MIN {
-        format!("{secs}s")
-    } else if secs < HOUR {
-        format!("{}m", secs / MIN)
-    } else if secs < DAY {
-        format!("{}h", secs / HOUR)
-    } else {
-        format!("{}d", secs / DAY)
-    }
-}
+pub use crate::list::cmd_list;
 
 /// Copy a Claude session file from wherever it was originally stored to the new
 /// workspace's project directory so `claude --resume` can find it.
@@ -860,27 +756,20 @@ mod tests {
         assert!(!token_matches("anything", "ws-abc123", None));
     }
 
-    #[test]
-    fn workspace_age_is_the_time_since_the_directory_changed() {
-        let tmp = tempfile::tempdir().unwrap();
-        let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
-        std::fs::File::open(tmp.path()).unwrap().set_modified(two_hours_ago).unwrap();
-
-        let age = workspace_age_seconds(tmp.path());
-        assert!((7200..7260).contains(&age), "{age}");
-        assert_eq!(workspace_age_seconds(&tmp.path().join("missing")), 0, "no directory, no age");
-    }
-
-    #[test]
-    fn humanize_age_scales_by_unit() {
-        assert_eq!(humanize_age(5), "5s");
-        assert_eq!(humanize_age(59), "59s");
-        assert_eq!(humanize_age(60), "1m");
-        assert_eq!(humanize_age(3599), "59m");
-        assert_eq!(humanize_age(3600), "1h");
-        assert_eq!(humanize_age(86_399), "23h");
-        assert_eq!(humanize_age(86_400), "1d");
-        assert_eq!(humanize_age(200_000), "2d");
+    fn describe_workspace(
+        ws_dir: &Path,
+        cwd_c: &Path,
+        names: &BTreeMap<PathBuf, String>,
+    ) -> Option<crate::list::WorkspaceRow> {
+        let project = crate::registered::project_of(ws_dir).ok();
+        let divergence = match project.as_ref() {
+            Some(p) => {
+                let pc = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+                BTreeMap::from([(pc, crate::divergence::probe_project(p))])
+            }
+            None => BTreeMap::new(),
+        };
+        crate::list::describe_workspace(ws_dir, project.as_deref(), cwd_c, names, &divergence)
     }
 
     fn git(dir: &Path, args: &[&str]) {
@@ -1558,14 +1447,6 @@ mod tests {
             ref_candidates_from(&worktrees).iter().map(|c| c.get_value().to_string_lossy().into_owned()).collect();
 
         assert_eq!(values.iter().filter(|v| *v == "fix-bug").count(), 1, "{values:?}");
-    }
-
-    #[test]
-    fn list_row_lines_up_its_columns() {
-        assert_eq!(
-            list_row("ws-a1b2c3", "fix", "3m", "proj", "active"),
-            format!("ws-a1b2c3{}  fix{}     3m  proj{}  active", " ".repeat(17), " ".repeat(13), " ".repeat(16))
-        );
     }
 
     /// `workon list` shows only workspaces whose project is at or under cwd.

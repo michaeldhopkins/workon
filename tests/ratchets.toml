@@ -4,7 +4,7 @@ suppressions = 9
 check_baseline_lints = true
 
 [rust_pinned]
-"src/workspace.rs" = 731
+"src/workspace.rs" = 627
 
 [pinned_thresholds]
 "cognitive-complexity-threshold" = 30

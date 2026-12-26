@@ -46,7 +46,12 @@ enum Found<'a> {
     Many(Vec<&'a Known>),
 }
 
+pub(crate) use crate::discover::project_of;
+use crate::discover::WorktreeScan;
+
 pub(crate) struct Census {
+    pub(crate) dirs: Vec<PathBuf>,
+    pub(crate) projects: BTreeMap<PathBuf, PathBuf>,
     pub(crate) names: BTreeMap<PathBuf, String>,
     pub(crate) unmanaged: Vec<Unmanaged>,
 }
@@ -58,16 +63,6 @@ pub(crate) struct Unmanaged {
     name: String,
     project: PathBuf,
     detail: String,
-}
-
-/// The project a worktree belongs to. Git's common dir wins when it resolves;
-/// otherwise the `.jj/repo` pointer (a file in a secondary workspace, a directory
-/// in the main repo). When both fail, the git error is the one returned.
-pub(crate) fn project_of(ws_dir: &Path) -> Result<PathBuf> {
-    match discover::project_dir_of(ws_dir) {
-        Ok(dir) => Ok(dir),
-        Err(err) => jj_project(ws_dir).ok_or(err),
-    }
 }
 
 /// The jj-registered name of the workspace rooted at `ws_dir`, or the
@@ -115,20 +110,24 @@ pub(crate) fn root_for_token(token: &str) -> Result<PathBuf> {
     }
 }
 
+/// Complete a [`WorktreeScan`] by querying `jj workspace list` for each in-scope `.jj` project.
+pub(crate) fn finish_census(scan: WorktreeScan) -> Result<Census> {
+    let listings = crate::parallel::par_map(&scan.jj_projects, |project| list_registered(project));
+    let mut names = BTreeMap::new();
+    let mut unmanaged = Vec::new();
+    for (project, listing) in scan.jj_projects.iter().zip(listings) {
+        classify_regs(project, &scan.worktrees_c, listing?, &mut names, &mut unmanaged);
+    }
+    unmanaged.sort();
+    unmanaged.dedup();
+    Ok(Census { dirs: scan.dirs, projects: scan.projects, names, unmanaged })
+}
+
 /// Names of workspaces workon manages (root strictly inside `worktrees`), and the
 /// registrations in scope of `cwd` that it does not. A jj failure propagates: list
 /// must not fall back to directory names when it could not ask jj.
 pub(crate) fn census(worktrees: &Path, cwd: &Path) -> Result<Census> {
-    let cwd = canonical(cwd);
-    let worktrees = canonical(worktrees);
-    let mut names = BTreeMap::new();
-    let mut unmanaged = Vec::new();
-    for project in projects_for(&worktrees, &cwd) {
-        classify(&project, &cwd, &worktrees, &mut names, &mut unmanaged)?;
-    }
-    unmanaged.sort();
-    unmanaged.dedup();
-    Ok(Census { names, unmanaged })
+    finish_census(discover::scan_worktrees(worktrees, cwd))
 }
 
 /// Every repo has a jj workspace named `default`, so that line would show on
@@ -297,7 +296,7 @@ fn git_ws_id(dir: &Path, project: &Path) -> Option<String> {
 fn projects_for(worktrees: &Path, cwd: &Path) -> Vec<PathBuf> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
-    if let Some(project) = jj_project(cwd) {
+    if let Some(project) = discover::jj_project(cwd) {
         remember(&mut seen, &mut out, project);
     }
     for dir in discover::list_dirs_in(worktrees) {
@@ -314,29 +313,27 @@ fn remember(seen: &mut BTreeSet<PathBuf>, out: &mut Vec<PathBuf>, project: PathB
     }
 }
 
-fn classify(
+fn classify_regs(
     project: &Path,
-    cwd: &Path,
     worktrees: &Path,
+    regs: Vec<Registered>,
     names: &mut BTreeMap<PathBuf, String>,
     unmanaged: &mut Vec<Unmanaged>,
-) -> Result<()> {
-    let in_scope = canonical(project).starts_with(cwd);
-    for reg in list_registered(project)? {
+) {
+    for reg in regs {
         if !reg.exact {
             continue;
         }
         if let Some(root) = managed_root(reg.root.as_deref(), worktrees) {
             names.insert(root, reg.name);
-        } else if in_scope {
+        } else {
             unmanaged.push(Unmanaged {
                 name: reg.name,
-                project: canonical(project),
+                project: project.to_path_buf(),
                 detail: detail_of(reg.root.as_deref()),
             });
         }
     }
-    Ok(())
 }
 
 fn managed_root(root: Option<&Path>, worktrees: &Path) -> Option<PathBuf> {
@@ -347,30 +344,6 @@ fn managed_root(root: Option<&Path>, worktrees: &Path) -> Option<PathBuf> {
 
 fn detail_of(root: Option<&Path>) -> String {
     root.map(|path| canonical(path).display().to_string()).unwrap_or_else(|| "no root".to_string())
-}
-
-/// The main repo that owns `start`. A secondary workspace's `.jj/repo` is a file
-/// whose path is relative to the `.jj` directory; the store it names is
-/// `<project>/.jj/repo`.
-fn jj_project(start: &Path) -> Option<PathBuf> {
-    for ancestor in start.ancestors() {
-        let marker = ancestor.join(".jj").join("repo");
-        if marker.is_dir() {
-            return Some(canonical(ancestor));
-        }
-        if marker.is_file() {
-            return project_from_repo_file(&marker);
-        }
-    }
-    None
-}
-
-fn project_from_repo_file(marker: &Path) -> Option<PathBuf> {
-    let pointer = std::fs::read_to_string(marker).ok()?;
-    let base = marker.parent()?;
-    let store = std::path::absolute(base.join(pointer.trim())).ok()?;
-    let store = canonical(&store);
-    store.parent()?.parent().map(Path::to_path_buf)
 }
 
 fn canonical(path: &Path) -> PathBuf {

@@ -4,6 +4,7 @@
 //! (in `.workon.json`) is only what can't be inferred — see
 //! specs/non-interactive-workspaces.md.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -50,11 +51,205 @@ pub fn ws_id_of(ws_dir: &Path, project_name: &str) -> Option<String> {
 /// The project directory a worktree belongs to: the parent of its common git
 /// dir. Works for git worktrees and for jj workspaces, which workon backs with a
 /// git worktree pointer so `git -C <ws> rev-parse` resolves to the main repo.
+///
+/// Resolves `.git` / `commondir` directly on disk to avoid spawning `git` for
+/// every worktree, falling back to `git rev-parse` for unusual layouts or when
+/// git environment overrides are active.
 pub fn project_dir_of(ws_dir: &Path) -> Result<PathBuf> {
-    let common = run_git_utf8(ws_dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .with_context(|| format!("{} is not inside a git/jj worktree", ws_dir.display()))?;
-    let common = PathBuf::from(common.trim());
+    let common = match fast_git_common_dir(ws_dir) {
+        FastGitCommonDir::Found(common) => common,
+        FastGitCommonDir::NotARepo => bail!("{} is not inside a git/jj worktree", ws_dir.display()),
+        FastGitCommonDir::Fallback => {
+            let raw = run_git_utf8(ws_dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])
+                .with_context(|| format!("{} is not inside a git/jj worktree", ws_dir.display()))?;
+            PathBuf::from(raw.trim())
+        }
+    };
     common.parent().map(Path::to_path_buf).with_context(|| format!("git common dir {} has no parent", common.display()))
+}
+
+enum FastGitCommonDir {
+    Found(PathBuf),
+    NotARepo,
+    Fallback,
+}
+
+fn has_git_env_override() -> bool {
+    ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES", "GIT_OBJECT_DIRECTORY"]
+        .iter()
+        .any(|var| std::env::var_os(var).is_some())
+}
+
+fn fast_git_common_dir(ws_dir: &Path) -> FastGitCommonDir {
+    if has_git_env_override() {
+        return FastGitCommonDir::Fallback;
+    }
+    let Ok(start) = std::fs::canonicalize(ws_dir) else {
+        return FastGitCommonDir::Fallback;
+    };
+    if !start.is_dir() {
+        return FastGitCommonDir::Fallback;
+    }
+    for ancestor in start.ancestors() {
+        let dot_git = ancestor.join(".git");
+        if std::fs::symlink_metadata(&dot_git).is_ok() {
+            return resolve_dot_git(ancestor, &dot_git);
+        }
+        // A bare repository has no `.git` child; let `git` handle it.
+        if ancestor.join("HEAD").is_file() && ancestor.join("objects").is_dir() {
+            return FastGitCommonDir::Fallback;
+        }
+    }
+    FastGitCommonDir::NotARepo
+}
+
+fn resolve_dot_git(ancestor: &Path, dot_git: &Path) -> FastGitCommonDir {
+    let Ok(meta) = std::fs::metadata(dot_git) else {
+        return FastGitCommonDir::Fallback;
+    };
+    if meta.is_dir() {
+        if dot_git.join("HEAD").exists() && dot_git.join("objects").is_dir() && !dot_git.join("commondir").exists() {
+            return std::fs::canonicalize(dot_git).map_or(FastGitCommonDir::Fallback, FastGitCommonDir::Found);
+        }
+        return FastGitCommonDir::Fallback;
+    }
+    if !meta.is_file() {
+        return FastGitCommonDir::Fallback;
+    }
+    let Ok(contents) = std::fs::read_to_string(dot_git) else {
+        return FastGitCommonDir::Fallback;
+    };
+    let Some(raw_gitdir) = parse_gitdir_file(&contents) else {
+        return FastGitCommonDir::Fallback;
+    };
+    let gitdir = resolve_against(ancestor, raw_gitdir);
+    // Git stops at the first `.git` file and rejects targets without HEAD or objects.
+    if !gitdir.join("HEAD").exists() {
+        return FastGitCommonDir::NotARepo;
+    }
+    let commondir_file = gitdir.join("commondir");
+    if commondir_file.is_file() {
+        let Ok(raw_common) = std::fs::read_to_string(&commondir_file) else {
+            return FastGitCommonDir::Fallback;
+        };
+        let Some(rel_common) = parse_commondir_file(&raw_common) else {
+            return FastGitCommonDir::Fallback;
+        };
+        let common = resolve_against(&gitdir, rel_common);
+        if common.join("objects").is_dir() {
+            return std::fs::canonicalize(&common).map_or(FastGitCommonDir::Fallback, FastGitCommonDir::Found);
+        }
+        return FastGitCommonDir::NotARepo;
+    }
+    if gitdir.join("objects").is_dir() {
+        return std::fs::canonicalize(&gitdir).map_or(FastGitCommonDir::Fallback, FastGitCommonDir::Found);
+    }
+    FastGitCommonDir::NotARepo
+}
+
+fn resolve_against(base: &Path, target: &str) -> PathBuf {
+    let path = Path::new(target);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    }
+}
+
+/// Parse a `.git` file's single-line `gitdir: <path>` directive without stripping
+/// significant trailing spaces from the path.
+fn parse_gitdir_file(contents: &str) -> Option<&str> {
+    let line = contents.trim_end_matches(['\r', '\n']);
+    if line.contains(['\r', '\n']) {
+        return None;
+    }
+    let path = line.strip_prefix("gitdir: ")?;
+    (!path.is_empty()).then_some(path)
+}
+
+/// Parse a single-line `commondir` pointer file.
+fn parse_commondir_file(contents: &str) -> Option<&str> {
+    let line = contents.trim_end_matches(['\r', '\n']);
+    if line.is_empty() || line.contains(['\r', '\n']) {
+        return None;
+    }
+    Some(line)
+}
+
+/// The main repo that owns `start`. A secondary workspace's `.jj/repo` is a file
+/// whose path is relative to the `.jj` directory; the store it names is
+/// `<project>/.jj/repo`.
+pub(crate) fn jj_project(start: &Path) -> Option<PathBuf> {
+    for ancestor in start.ancestors() {
+        let marker = ancestor.join(".jj").join("repo");
+        if marker.is_dir() {
+            return Some(std::fs::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf()));
+        }
+        if marker.is_file() {
+            return project_from_repo_file(&marker);
+        }
+    }
+    None
+}
+
+fn project_from_repo_file(marker: &Path) -> Option<PathBuf> {
+    let pointer = std::fs::read_to_string(marker).ok()?;
+    let base = marker.parent()?;
+    let store = std::path::absolute(base.join(pointer.trim())).ok()?;
+    let store = std::fs::canonicalize(&store).unwrap_or(store);
+    store.parent()?.parent().map(Path::to_path_buf)
+}
+
+/// The project a worktree belongs to. Git's common dir wins when it resolves;
+/// otherwise the `.jj/repo` pointer (a file in a secondary workspace, a directory
+/// in the main repo). When both fail, the git error is the one returned.
+pub(crate) fn project_of(ws_dir: &Path) -> Result<PathBuf> {
+    match project_dir_of(ws_dir) {
+        Ok(dir) => Ok(dir),
+        Err(err) => jj_project(ws_dir).ok_or(err),
+    }
+}
+
+pub(crate) struct WorktreeScan {
+    /// Immediate subdirectories scanned under `worktrees`, sorted.
+    pub(crate) dirs: Vec<PathBuf>,
+    /// Resolved project directory for each resolvable worktree in `dirs`.
+    pub(crate) projects: BTreeMap<PathBuf, PathBuf>,
+    /// Unique in-scope `.jj` project directories (canonicalized).
+    pub(crate) jj_projects: Vec<PathBuf>,
+    pub(crate) worktrees_c: PathBuf,
+}
+
+/// Scan `worktrees` once, resolving each directory's project without invoking `jj`.
+pub(crate) fn scan_worktrees(worktrees: &Path, cwd: &Path) -> WorktreeScan {
+    let cwd_c = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let worktrees_c = std::fs::canonicalize(worktrees).unwrap_or_else(|_| worktrees.to_path_buf());
+    let dirs = list_dirs_in(worktrees);
+    let mut projects = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    let mut jj_projects = Vec::new();
+    let mut remember_jj = |project: &Path| {
+        if !seen.insert(project.to_path_buf()) {
+            return;
+        }
+        let project_c = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+        if project_c != project && !seen.insert(project_c.clone()) {
+            return;
+        }
+        if project_c.starts_with(&cwd_c) && project_c.join(".jj").is_dir() {
+            jj_projects.push(project_c);
+        }
+    };
+    if let Some(project) = jj_project(&cwd_c) {
+        remember_jj(&project);
+    }
+    for dir in &dirs {
+        if let Ok(project) = project_of(dir) {
+            remember_jj(&project);
+            projects.insert(dir.clone(), project);
+        }
+    }
+    WorktreeScan { dirs, projects, jj_projects, worktrees_c }
 }
 
 /// The immediate directory entries under `~/.worktrees` (each a workspace).
@@ -259,6 +454,74 @@ mod tests {
             let expected = target.len() > root.len() && target[..root.len()] == root[..];
             proptest::prop_assert_eq!(is_strictly_inside(&as_path(&target), &as_path(&root)), expected);
         }
+
+        #[test]
+        fn parse_gitdir_file_round_trips_single_line_paths(
+            path in "[^\r\n]{1,32}",
+            ending in proptest::sample::select(vec!["", "\n", "\r\n"]),
+        ) {
+            let content = format!("gitdir: {path}{ending}");
+            proptest::prop_assert_eq!(parse_gitdir_file(&content), Some(path.as_str()));
+            let multi = format!("gitdir: {path}\nextra\n");
+            proptest::prop_assert_eq!(parse_gitdir_file(&multi), None);
+        }
+    }
+
+    #[test]
+    fn fast_git_common_dir_resolves_worktree_main_repo_and_non_repo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let proj = base.join("proj");
+        std::fs::create_dir_all(proj.join(".git/objects")).unwrap();
+        std::fs::write(proj.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let wt_git = proj.join(".git/worktrees/ws-1");
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::write(wt_git.join("HEAD"), "deadbeef\n").unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+
+        let ws_abs = base.join("ws-abs");
+        std::fs::create_dir(&ws_abs).unwrap();
+        std::fs::write(ws_abs.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
+        assert_eq!(project_dir_of(&ws_abs).unwrap(), proj);
+
+        let ws_rel = base.join("ws-rel");
+        std::fs::create_dir(&ws_rel).unwrap();
+        std::fs::write(ws_rel.join(".git"), "gitdir: ../proj/.git/worktrees/ws-1\n").unwrap();
+        assert_eq!(project_dir_of(&ws_rel).unwrap(), proj);
+
+        let nested = ws_abs.join("src/sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert_eq!(project_dir_of(&nested).unwrap(), proj);
+        assert_eq!(project_dir_of(&proj).unwrap(), proj);
+
+        let plain = base.join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        assert!(matches!(fast_git_common_dir(&plain), FastGitCommonDir::NotARepo));
+        assert!(project_dir_of(&plain).is_err());
+
+        // Broken gitdir pointer and nested commondir without objects/ are rejected
+        // directly without spawning git.
+        let broken = base.join("broken");
+        std::fs::create_dir(&broken).unwrap();
+        std::fs::write(broken.join(".git"), "gitdir: /nonexistent/path\n").unwrap();
+        assert!(matches!(fast_git_common_dir(&broken), FastGitCommonDir::NotARepo));
+        assert!(project_dir_of(&broken).is_err());
+
+        let nested_git = wt_git.join("worktrees/ws-2");
+        std::fs::create_dir_all(&nested_git).unwrap();
+        std::fs::write(nested_git.join("HEAD"), "deadbeef\n").unwrap();
+        std::fs::write(nested_git.join("commondir"), "../..\n").unwrap();
+        let ws_nested = base.join("ws-nested");
+        std::fs::create_dir(&ws_nested).unwrap();
+        std::fs::write(ws_nested.join(".git"), format!("gitdir: {}\n", nested_git.display())).unwrap();
+        assert!(matches!(fast_git_common_dir(&ws_nested), FastGitCommonDir::NotARepo));
+        assert!(project_dir_of(&ws_nested).is_err());
+
+        // Malformed `.git` file falls back to git.
+        let weird = base.join("weird");
+        std::fs::create_dir(&weird).unwrap();
+        std::fs::write(weird.join(".git"), "not a gitdir line\n").unwrap();
+        assert!(matches!(fast_git_common_dir(&weird), FastGitCommonDir::Fallback));
     }
 
     #[test]

@@ -22,10 +22,14 @@ owed = []
   "parse_major_minor_reads_the_first_two_numbers",
   "parse_major_minor_needs_a_numeric_minor",
 ]
-"src/discover.rs" = ["is_strictly_inside_is_a_proper_component_prefix"]
+"src/discover.rs" = [
+  "is_strictly_inside_is_a_proper_component_prefix",
+  "parse_gitdir_file_round_trips_single_line_paths",
+]
 "src/evaluate.rs" = ["workspace_is_clean_only_when_unbranched_commits_and_status_have_nothing_beyond_unmodified_generated"]
 "src/forget_hint.rs" = ["one_sorted_forget_line_per_name", "a_quoted_word_unquotes_to_the_original"]
 "src/not_ready.rs" = ["only_n_or_no_keeps_the_session_closed"]
+"src/parallel.rs" = ["par_map_matches_sequential_map_and_preserves_order"]
 "src/mux/kind.rs" = ["parse_succeeds_iff_the_name_is_known"]
 "src/mux/panes.rs" = ["commanded_panes_read_back_in_order"]
 "src/layout.rs" = [
@@ -99,7 +103,8 @@ owed = []
 "src/zellij_reply.rs" = ["a_listing_finds_exactly_the_sessions_named_first_on_a_line"]
 
 [effectful]
-"src/divergence.rs" = "runs jj to read one workspace's stack; stack_touches_divergence and the stack revset have properties divergence_outside_the_stack_leaves_the_workspace_active, one_stack_change_id_among_divergent_ids_is_enough and a_workspace_name_round_trips_through_the_revset_string"
+"src/divergence.rs" = "runs jj once per project to find divergent workspaces; quote_symbol, parse_workspace_names and ProjectDivergence::status have properties a_workspace_name_round_trips_through_quote_symbol, parse_workspace_names_round_trips_json_lines and project_divergence_status_scopes_listed_and_falls_back_for_unlisted"
+"src/list.rs" = "reads cwd, filesystem metadata, registered census and divergence, and prints the list output"
 "src/exec.rs" = "replaces the process with the user's command in the workspace"
 "src/generated.rs" = "reads and writes .workon.json and verifies generated files on disk; seal_meta and verified_generated_hashes have property sealed_meta_round_trips_and_rejects_any_edit"
 "src/background.rs" = "deletes a directory on a background thread"

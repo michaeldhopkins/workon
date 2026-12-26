@@ -1,59 +1,90 @@
-//! Whether one workspace's stack holds a divergent change.
+//! Whether a workspace's stack holds a divergent change.
 //!
-//! The stack is `trunk()..<workspace>@` plus the working-copy commit. Divergence
-//! is by change id, so one copy in the stack counts when the other copy sits
-//! elsewhere. A jj error reads as `active`. Reads pass `--ignore-working-copy`.
+//! A workspace `w`'s stack is `(trunk()..w@) | w@`, which touches a divergent change
+//! if and only if `w@` is in `divergent() | (divergent() ~ ::trunk())::`. Computing
+//! `divergent()` once per unique `.jj` project lets clean repos skip stack queries
+//! completely and lets divergent repos resolve all workspaces in one batched query.
+//! A jj error reads as `active`. Reads pass `--ignore-working-copy`.
 
-use std::collections::BTreeSet;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use vcs_runner::{jj_divergent_change_ids, run_jj_utf8_ignore_wc};
 
-/// A listed workspace is scoped to its own stack. One jj does not list by name has no stack to
-/// scope by, so it reads the whole repo.
-pub(crate) fn listed_status(project_dir: &Path, listed: Option<&str>) -> &'static str {
-    match listed {
-        Some(name) => workspace_status(project_dir, name),
-        None => repo_status(project_dir),
+const DIVERGENT_WORKSPACES_TEMPLATE: &str =
+    r#"if(target.contained_in("divergent() | (divergent() ~ ::trunk())::"), name.escape_json() ++ "\n", "")"#;
+
+/// Divergence facts for one `.jj` project, computed once per unique project.
+#[derive(Debug, Default)]
+pub(crate) struct ProjectDivergence {
+    repo_divergent: bool,
+    divergent_workspaces: BTreeSet<String>,
+}
+
+impl ProjectDivergence {
+    /// `"divergent"` when a listed workspace's stack touches a divergent change, or when an
+    /// unlisted workspace belongs to a repo with any divergent change; otherwise `"active"`.
+    pub(crate) fn status(&self, listed: Option<&str>) -> &'static str {
+        match listed {
+            Some(name) if self.divergent_workspaces.contains(name) => "divergent",
+            Some(_) => "active",
+            None if self.repo_divergent => "divergent",
+            None => "active",
+        }
     }
 }
 
-/// `"divergent"` when any change in the repo is divergent. A jj error reads as `active`.
-fn repo_status(project_dir: &Path) -> &'static str {
-    if project_dir.join(".jj").is_dir() && jj_divergent_change_ids(project_dir).is_ok_and(|ids| !ids.is_empty()) {
-        "divergent"
-    } else {
-        "active"
-    }
+/// Probe divergence once per unique `.jj` project in parallel. Projects without any
+/// divergent change finish in a single `jj_divergent_change_ids` call.
+pub(crate) fn probe_projects(projects: &[PathBuf]) -> BTreeMap<PathBuf, ProjectDivergence> {
+    let results = crate::parallel::par_map(projects, |project| probe_project(project));
+    projects.iter().cloned().zip(results).collect()
 }
 
-/// `"divergent"` when `workspace`'s stack holds a divergent change, otherwise `"active"`.
-pub(crate) fn workspace_status(project_dir: &Path, workspace: &str) -> &'static str {
+pub(crate) fn probe_project(project_dir: &Path) -> ProjectDivergence {
     // `.jj` marks the repo root. Without that check, jj walks up to a parent
     // repo and reports that repo's divergence for a directory that is not one.
     if !project_dir.join(".jj").is_dir() {
-        return "active";
+        return ProjectDivergence::default();
     }
-    match (stack_change_ids(project_dir, workspace), jj_divergent_change_ids(project_dir)) {
-        (Some(stack), Ok(divergent)) if stack_touches_divergence(&stack, &divergent) => "divergent",
-        _ => "active",
+    let repo_divergent = jj_divergent_change_ids(project_dir).is_ok_and(|ids| !ids.is_empty());
+    if !repo_divergent {
+        return ProjectDivergence::default();
     }
+    let divergent_workspaces = batched_divergent_workspaces(project_dir).unwrap_or_default();
+    ProjectDivergence { repo_divergent, divergent_workspaces }
 }
 
-fn stack_change_ids(project_dir: &Path, workspace: &str) -> Option<BTreeSet<String>> {
-    let revset = stack_revset(workspace);
-    let out =
-        run_jj_utf8_ignore_wc(project_dir, &["log", "--no-graph", "-r", &revset, "-T", r#"change_id ++ "\n""#]).ok()?;
-    Some(out.lines().map(String::from).collect())
+fn batched_divergent_workspaces(project_dir: &Path) -> Option<BTreeSet<String>> {
+    // Query via `workspace list` rather than `log`'s `working_copies` template:
+    // jj hides `working_copies` on commits in single-workspace repos.
+    let out = run_jj_utf8_ignore_wc(
+        project_dir,
+        &["workspace", "list", "--color=never", "-T", DIVERGENT_WORKSPACES_TEMPLATE],
+    )
+    .ok()?;
+    Some(parse_workspace_names(&out))
 }
 
-/// `trunk()..<workspace>@` plus the working-copy commit.
-///
-/// `x..y` leaves `y` out when `y` is an ancestor of `x`, so a workspace checked
-/// out on trunk is in the stack only through the second term.
-fn stack_revset(workspace: &str) -> String {
-    let quoted = quote_symbol(workspace);
-    format!("(trunk()..{quoted}@) | {quoted}@")
+fn parse_workspace_names(output: &str) -> BTreeSet<String> {
+    output
+        .lines()
+        .filter_map(|line| serde_json::from_str::<String>(line).ok())
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// A listed workspace is scoped to its own stack. One jj does not list by name has no stack to
+/// scope by, so it reads the whole repo.
+#[cfg(test)]
+pub(crate) fn listed_status(project_dir: &Path, listed: Option<&str>) -> &'static str {
+    probe_project(project_dir).status(listed)
+}
+
+/// `"divergent"` when `workspace`'s stack holds a divergent change, otherwise `"active"`.
+#[cfg(test)]
+pub(crate) fn workspace_status(project_dir: &Path, workspace: &str) -> &'static str {
+    listed_status(project_dir, Some(workspace))
 }
 
 /// A jj double-quoted symbol. `\` and `"` are escaped.
@@ -67,11 +98,6 @@ pub(crate) fn quote_symbol(name: &str) -> String {
     }
     out.push('"');
     out
-}
-
-/// True when any divergent change id is also in the stack.
-fn stack_touches_divergence(stack: &BTreeSet<String>, divergent: &[String]) -> bool {
-    divergent.iter().any(|id| stack.contains(id))
 }
 
 #[cfg(test)]
@@ -90,8 +116,7 @@ mod tests {
     }
 
     #[test]
-    fn the_stack_revset_quotes_the_name_and_keeps_the_working_copy() {
-        assert_eq!(stack_revset("ws-fresh"), r#"(trunk().."ws-fresh"@) | "ws-fresh"@"#);
+    fn quote_symbol_escapes_quotes_and_backslashes() {
         assert_eq!(quote_symbol("a\"b\\c"), r#""a\"b\\c""#);
     }
 
@@ -119,33 +144,37 @@ mod tests {
 
     proptest::proptest! {
         #[test]
-        fn divergence_outside_the_stack_leaves_the_workspace_active(
-            stack in proptest::collection::btree_set("[0-9a-f]{8}", 0..8),
-            outside in proptest::collection::vec("[0-9a-f]{8}", 0..8),
-        ) {
-            let outside: Vec<String> = outside.into_iter().filter(|id| !stack.contains(id)).collect();
-            proptest::prop_assert!(!stack_touches_divergence(&stack, &outside));
-        }
-
-        #[test]
-        fn one_stack_change_id_among_divergent_ids_is_enough(
-            stack in proptest::collection::btree_set("[0-9a-f]{8}", 1..8),
-            mut divergent in proptest::collection::vec("[0-9a-f]{8}", 0..8),
-        ) {
-            divergent.retain(|id| !stack.contains(id));
-            divergent.push("not-in-the-stack".to_string());
-            proptest::prop_assert!(!stack_touches_divergence(&stack, &divergent));
-            let shared = stack.iter().next().expect("the strategy is non-empty").clone();
-            divergent.push(shared);
-            proptest::prop_assert!(stack_touches_divergence(&stack, &divergent));
-        }
-
-        #[test]
-        fn a_workspace_name_round_trips_through_the_revset_string(name in "[ -~]{0,24}") {
+        fn a_workspace_name_round_trips_through_quote_symbol(name in "[ -~]{0,24}") {
             let quoted = quote_symbol(&name);
-            let revset = stack_revset(&name);
-            proptest::prop_assert_eq!(revset, format!("(trunk()..{quoted}@) | {quoted}@"));
             proptest::prop_assert_eq!(unquote_symbol(&quoted), Some(name));
+        }
+
+        #[test]
+        fn parse_workspace_names_round_trips_json_lines(
+            names in proptest::collection::btree_set("[a-z0-9 _\"\\\\-]{1,16}", 0..12),
+        ) {
+            let raw = names
+                .iter()
+                .map(|n| serde_json::to_string(n).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n");
+            proptest::prop_assert_eq!(parse_workspace_names(&raw), names);
+        }
+
+        #[test]
+        fn project_divergence_status_scopes_listed_and_falls_back_for_unlisted(
+            divergent in proptest::collection::btree_set("[a-z]{1,8}", 0..8),
+            other in "[a-z]{1,8}",
+            repo_divergent in proptest::bool::ANY,
+        ) {
+            let info = ProjectDivergence { repo_divergent, divergent_workspaces: divergent.clone() };
+            for name in &divergent {
+                proptest::prop_assert_eq!(info.status(Some(name)), "divergent");
+            }
+            if !divergent.contains(&other) {
+                proptest::prop_assert_eq!(info.status(Some(&other)), "active");
+            }
+            proptest::prop_assert_eq!(info.status(None), if repo_divergent { "divergent" } else { "active" });
         }
     }
 }
