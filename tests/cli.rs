@@ -499,6 +499,35 @@ fn create_skips_stale_build_output_and_keeps_its_siblings() {
     assert!(stderr.contains("Cloned 2 gitignored files (1 dirs cloned, 1 copied individually)"), "{stderr}");
 }
 
+/// `.scratch/` holds local throwaway checkouts and scratch data (such as a nested repo
+/// under `.scratch/old-checkout`): never clone it into a new workspace, while
+/// keeping lookalike directories such as `.scratch-old/`.
+#[test]
+fn create_skips_scratch_dir_and_keeps_lookalikes() {
+    let world = World::new();
+    let proj = world.project(&[(".gitignore", ".scratch/\n.scratch-old/\n")]);
+    let nested = proj.join(".scratch/old-checkout");
+    std::fs::create_dir_all(&nested).unwrap();
+    let status = std::process::Command::new("git").args(["init", "-q"]).current_dir(&nested).status().unwrap();
+    assert!(status.success(), "git init in nested scratch repo");
+    std::fs::write(nested.join("big.bin"), "stale\n").unwrap();
+    std::fs::write(proj.join(".scratch/notes.txt"), "local\n").unwrap();
+    std::fs::create_dir_all(proj.join(".scratch-old")).unwrap();
+    std::fs::write(proj.join(".scratch-old/keep.txt"), "keep\n").unwrap();
+
+    let output = world.workon(&proj).args(["create", "--json"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let ws = PathBuf::from(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).expect("create --json prints JSON")["path"]
+            .as_str()
+            .expect("a path"),
+    );
+
+    assert!(!ws.join(".scratch").exists(), ".scratch/ must not be cloned: {stderr}");
+    assert!(ws.join(".scratch-old/keep.txt").is_file(), "lookalike .scratch-old/ must still be cloned: {stderr}");
+}
+
 /// workon#6: node_modules installed from the project's current lockfile are
 /// cloned into a workspace whose own commit still has the previous lockfile.
 /// That drift — a dependency tree that can no longer match the workspace's
