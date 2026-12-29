@@ -119,10 +119,7 @@ pub(crate) fn git_worktree_origin(ws_dir: &Path) -> Option<PathBuf> {
 pub(crate) fn git_worktree_admin_dir(project_dir: &Path, ws_dir: &Path) -> Option<PathBuf> {
     let wt_git = worktree_git_dir(ws_dir)?;
     let wt_canon = std::fs::canonicalize(&wt_git).ok()?;
-    let common_git =
-        vcs_runner::run_git_utf8(project_dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])
-            .ok()
-            .map(|s| PathBuf::from(s.trim()))?;
+    let common_git = crate::discover::git_common_dir(project_dir).ok()?;
     let worktrees_meta = std::fs::canonicalize(common_git.join("worktrees")).ok()?;
     (wt_canon.parent() == Some(worktrees_meta.as_path()) && wt_canon.is_dir()).then_some(wt_canon)
 }

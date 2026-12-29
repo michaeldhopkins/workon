@@ -51,21 +51,29 @@ pub fn ws_id_of(ws_dir: &Path, project_name: &str) -> Option<String> {
 /// The project directory a worktree belongs to: the parent of its common git
 /// dir. Works for git worktrees and for jj workspaces, which workon backs with a
 /// git worktree pointer so `git -C <ws> rev-parse` resolves to the main repo.
-///
-/// Resolves `.git` / `commondir` directly on disk to avoid spawning `git` for
-/// every worktree, falling back to `git rev-parse` for unusual layouts or when
-/// git environment overrides are active.
 pub fn project_dir_of(ws_dir: &Path) -> Result<PathBuf> {
-    let common = match fast_git_common_dir(ws_dir) {
-        FastGitCommonDir::Found(common) => common,
-        FastGitCommonDir::NotARepo => bail!("{} is not inside a git/jj worktree", ws_dir.display()),
-        FastGitCommonDir::Fallback => {
-            let raw = run_git_utf8(ws_dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])
-                .with_context(|| format!("{} is not inside a git/jj worktree", ws_dir.display()))?;
-            PathBuf::from(raw.trim())
-        }
-    };
+    let common = git_common_dir(ws_dir)?;
     common.parent().map(Path::to_path_buf).with_context(|| format!("git common dir {} has no parent", common.display()))
+}
+
+/// The repository's common git directory: the main `.git`, never a worktree's
+/// own git directory. Resolves `.git` and `commondir` on disk, and asks
+/// `git rev-parse --git-common-dir` for unusual layouts or when git environment
+/// overrides are active.
+pub(crate) fn git_common_dir(start: &Path) -> Result<PathBuf> {
+    match fast_git_common_dir(start) {
+        FastGitCommonDir::Found(common) => Ok(common),
+        FastGitCommonDir::NotARepo => bail!("{} is not inside a git/jj worktree", start.display()),
+        FastGitCommonDir::Fallback => {
+            let raw = run_git_utf8(start, &["rev-parse", "--path-format=absolute", "--git-common-dir"])
+                .with_context(|| format!("{} is not inside a git/jj worktree", start.display()))?;
+            let path = PathBuf::from(raw.trim());
+            if path.as_os_str().is_empty() {
+                bail!("{} is not inside a git/jj worktree", start.display());
+            }
+            Ok(std::fs::canonicalize(&path).unwrap_or(path))
+        }
+    }
 }
 
 enum FastGitCommonDir {
@@ -483,6 +491,7 @@ mod tests {
         std::fs::create_dir(&ws_abs).unwrap();
         std::fs::write(ws_abs.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
         assert_eq!(project_dir_of(&ws_abs).unwrap(), proj);
+        assert_eq!(git_common_dir(&ws_abs).unwrap(), std::fs::canonicalize(proj.join(".git")).unwrap());
 
         let ws_rel = base.join("ws-rel");
         std::fs::create_dir(&ws_rel).unwrap();

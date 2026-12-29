@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.33.1] - 2026-12-29
+
+### Fixes
+
+- A workspace created from inside another workspace links git at the repository's common git directory, so git works there. If that link cannot be made, create says so in one line and leaves no `.git` file.
+
 ## [0.33.0] - 2026-12-29
 
 ### Features

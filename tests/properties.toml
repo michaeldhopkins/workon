@@ -144,6 +144,7 @@ owed = []
 "src/copy_ignored/walk.rs" = "walks a directory that holds a skip entry and copies each remaining child"
 "src/trust.rs" = "reads and writes the trust manifest and the configs it hashes"
 "src/vcs/git.rs" = "runs git"
+"src/vcs/git_link.rs" = "writes a workspace's git link under the repository's common git directory and checks that git can read it"
 "src/vcs/jj.rs" = "runs jj and git"
 "src/vcs/jj_stack.rs" = "runs jj to read unsaved stack diffs and commit metadata"
 "src/vcs/record.rs" = "runs jj status and git status/commit/branch; sanitize_single_line, flatten_stderr and refused_snapshot_reason have properties sanitize_single_line_strips_newlines_controls_and_escapes, flattened_error_is_always_a_single_clean_line and refused_snapshot_reason_detects_refusals_past_earlier_warnings"

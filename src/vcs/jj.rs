@@ -3,7 +3,8 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use vcs_runner::{run_git, run_git_utf8, run_jj, run_jj_utf8, RunError};
 
-use super::{detect_git_remote, jj_stack, path_str, record, trunk, Recording, Vcs, WorkspaceFacts};
+use super::git_link::setup as setup_git_worktree;
+use super::{detect_git_remote, git_link, jj_stack, path_str, record, trunk, Recording, Vcs, WorkspaceFacts};
 
 pub struct JjBackend;
 
@@ -81,9 +82,7 @@ impl JjBackend {
     /// Not gated by `before-destroy`: a workspace that failed to be created cannot be in use yet.
     fn cleanup_partial_workspace(&self, ws_id: &str, project_dir: &Path, ws_dir: &Path) {
         let _ = run_jj(project_dir, &["workspace", "forget", ws_id]);
-        if let Some(git_dir) = absolute_git_dir(project_dir) {
-            let _ = std::fs::remove_dir_all(format!("{git_dir}/worktrees/{ws_id}"));
-        }
+        git_link::remove_admin_dir(project_dir, ws_id);
         let _ = std::fs::remove_dir_all(ws_dir);
     }
 }
@@ -208,7 +207,7 @@ impl Vcs for JjBackend {
         // git worktree reference, detached at the same pinned base, so git works
         // alongside jj and the two can't disagree on where the workspace started.
         if let Err(e) = setup_git_worktree(project_dir, ws_dir, ws_id, &base) {
-            eprintln!("Warning: could not set up git worktree for workspace: {e}");
+            eprintln!("{e}");
         }
 
         Ok(base)
@@ -289,10 +288,7 @@ impl Vcs for JjBackend {
     fn forget_workspace(&self, _ws_id: &str, project_dir: &Path, ws_dir: &Path) -> Result<()> {
         let Some(name) = crate::registered::name_to_forget(project_dir, ws_dir)? else { return Ok(()) };
         record::run_jj_clean(project_dir, &["workspace", "forget"], &["--", &name])?;
-        if let Some(git_dir) = absolute_git_dir(project_dir) {
-            let wt_dir = format!("{git_dir}/worktrees/{name}");
-            let _ = std::fs::remove_dir_all(wt_dir);
-        }
+        git_link::remove_admin_dir(project_dir, &name);
         eprintln!("Forgot jj workspace {name}");
         Ok(())
     }
@@ -330,40 +326,9 @@ fn stderr_reports_stale(stderr: &str) -> bool {
     stderr.contains("working copy is stale")
 }
 
-fn absolute_git_dir(project_dir: &Path) -> Option<String> {
-    run_git_utf8(project_dir, &["rev-parse", "--absolute-git-dir"]).ok().filter(|s| !s.is_empty())
-}
-
-/// Set up a git worktree reference in a jj workspace so that git commands work.
-///
-/// jj workspaces don't create a `.git` entry, which means git commands,
-/// branchdiff, and tools that expect a git repo all fail inside the workspace.
-/// This creates the minimal git worktree plumbing: a `.git` file pointing to a
-/// worktree entry under the main repo's `.git/worktrees/` directory.
-///
-/// `base` is the pinned commit jj branched the workspace from. We detach git's
-/// HEAD at exactly that commit — *not* a re-resolved `<remote>/<trunk>` — so the
-/// git and jj views can't diverge. Guessing a remote was an active bug: on a repo
-/// whose first remote is a stale deploy mirror (e.g. a heroku remote ordered
-/// before origin), `<remote>/master` resolved to a ref ~1000 commits behind, and
-/// branchdiff/git tooling showed that stale state instead of jj's real `@`.
-fn setup_git_worktree(project_dir: &Path, ws_dir: &Path, ws_id: &str, base: &str) -> Result<()> {
-    let git_dir = absolute_git_dir(project_dir).context("could not determine .git directory")?;
-    let wt_git_dir = format!("{git_dir}/worktrees/{ws_id}");
-
-    std::fs::create_dir_all(&wt_git_dir)?;
-    std::fs::write(format!("{wt_git_dir}/gitdir"), format!("{}/.git\n", path_str(ws_dir)))?;
-    std::fs::write(format!("{wt_git_dir}/commondir"), "../..\n")?;
-    std::fs::write(format!("{wt_git_dir}/HEAD"), format!("{base}\n"))?;
-
-    // Point the workspace at this worktree so git commands work.
-    std::fs::write(ws_dir.join(".git"), format!("gitdir: {wt_git_dir}\n"))?;
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::process::{Command, Stdio};
 
     use super::*;
@@ -1074,5 +1039,149 @@ mod tests {
         let before = at();
         let _ = vcs_runner::jj_divergent_change_ids(&repo);
         assert_eq!(before, at(), "the divergence read must not snapshot the working copy (@ must not move)");
+    }
+
+    fn git_head(dir: &Path) -> String {
+        let dot_git = std::fs::read_to_string(dir.join(".git")).unwrap_or_default();
+        let head = run_git_utf8(dir, &["rev-parse", "HEAD"])
+            .unwrap_or_else(|err| panic!("git rev-parse HEAD in {} failed: {err}\n.git is {dot_git}", dir.display()));
+        head.trim().to_string()
+    }
+
+    /// The admin directory named in `ws/.git` is `<repo>/.git/worktrees/<id>`, the
+    /// common git directory's own worktree list.
+    fn assert_link_uses_common_git_dir(repo: &Path, ws: &Path, ws_id: &str) {
+        let common = run_git_utf8(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).unwrap();
+        let expected = Path::new(common.trim()).join("worktrees").join(ws_id);
+        let gitfile = std::fs::read_to_string(ws.join(".git")).unwrap_or_default();
+        let gitdir = gitfile.trim().strip_prefix("gitdir: ").unwrap_or("");
+        let got = std::fs::canonicalize(gitdir).unwrap_or_else(|_| PathBuf::from(gitdir));
+        let want = std::fs::canonicalize(&expected).unwrap_or(expected);
+        assert_eq!(got, want, "git link must use the common git dir, got {gitfile}");
+    }
+
+    /// A workspace made from the main checkout, then one from inside that, then
+    /// one more. `git rev-parse HEAD` works in each and names the base commit.
+    #[test]
+    fn git_rev_parse_head_names_the_base_in_nested_workspaces() {
+        if !vcs_runner::jj_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let Some(repo) = jj_repo(tmp.path()) else { return };
+        let base = run_git_utf8(&repo, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        let mut parent = repo.clone();
+        for id in ["level-one", "level-two", "level-three"] {
+            let ws = tmp.path().join(id);
+            let created = JjBackend.create_workspace(&parent, &ws, id, "main").unwrap();
+            assert_eq!(created, base, "{id} branched from the base");
+            assert_eq!(git_head(&ws), base, "{id}");
+            assert_link_uses_common_git_dir(&repo, &ws, id);
+            parent = ws;
+        }
+    }
+
+    /// The parent is a git worktree, not the main checkout and not a jj workspace.
+    #[test]
+    fn git_rev_parse_head_names_the_base_when_the_parent_is_a_git_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "--initial-branch=main"]);
+        git(&repo, &["config", "user.email", "t@t.com"]);
+        git(&repo, &["config", "user.name", "T"]);
+        std::fs::write(repo.join("README"), "hi").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "init"]);
+        let base = run_git_utf8(&repo, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        let parent = tmp.path().join("parent");
+        run_git(&repo, &["worktree", "add", "--detach", &path_str(&parent), "HEAD"]).unwrap();
+        let child = tmp.path().join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        setup_git_worktree(&parent, &child, "child-ws", &base).unwrap();
+
+        assert_eq!(git_head(&child), base);
+        assert_link_uses_common_git_dir(&repo, &child, "child-ws");
+    }
+
+    /// `workon destroy` drops the inner workspace's git link, then the outer one's.
+    /// A workspace whose `.git` still names the old missing nested folder is
+    /// forgotten too.
+    #[test]
+    fn forgetting_nested_workspaces_removes_both_git_links_and_a_dead_link() {
+        if !vcs_runner::jj_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let Some(repo) = jj_repo(tmp.path()) else { return };
+        let base = run_git_utf8(&repo, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        let outer = tmp.path().join("outer");
+        let inner = tmp.path().join("inner");
+        JjBackend.create_workspace(&repo, &outer, "outer-ws", "main").unwrap();
+        JjBackend.create_workspace(&outer, &inner, "inner-ws", "main").unwrap();
+        assert_eq!(git_head(&outer), base);
+        assert_eq!(git_head(&inner), base);
+
+        let common = run_git_utf8(&repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).unwrap();
+        let link = |id: &str| PathBuf::from(common.trim()).join("worktrees").join(id);
+        assert!(link("inner-ws").is_dir());
+        assert!(link("outer-ws").is_dir());
+
+        JjBackend.forget_workspace("inner-ws", &repo, &inner).unwrap();
+        assert!(!link("inner-ws").exists(), "the inner git link is removed");
+        assert!(link("outer-ws").is_dir(), "the outer git link stays until that workspace is destroyed");
+        assert_eq!(git_head(&outer), base);
+
+        JjBackend.forget_workspace("outer-ws", &repo, &outer).unwrap();
+        assert!(!link("outer-ws").exists(), "the outer git link is removed");
+
+        let dead = tmp.path().join("dead");
+        JjBackend.create_workspace(&repo, &dead, "dead-ws", "main").unwrap();
+        let bogus = link("missing-parent").join("worktrees").join("dead-ws");
+        assert!(!bogus.exists(), "the old nested folder was never created");
+        std::fs::write(dead.join(".git"), format!("gitdir: {}\n", bogus.display())).unwrap();
+        let _ = std::fs::remove_dir_all(link("dead-ws"));
+        assert_eq!(crate::discover::project_of(&dead).unwrap(), std::fs::canonicalize(&repo).unwrap());
+        JjBackend.forget_workspace("dead-ws", &repo, &dead).unwrap();
+        assert!(!workspace_names(&repo).contains("dead-ws"), "{}", workspace_names(&repo));
+        assert!(!link("dead-ws").exists());
+        assert!(!bogus.exists());
+    }
+
+    /// The link is checked after it is written. When git cannot use it, the
+    /// workspace is not left with a `.git` file pointing nowhere.
+    #[test]
+    fn a_broken_git_link_is_not_left_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "--initial-branch=main"]);
+        git(&repo, &["config", "user.email", "t@t.com"]);
+        git(&repo, &["config", "user.name", "T"]);
+        std::fs::write(repo.join("README"), "hi").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "init"]);
+
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let err = setup_git_worktree(&repo, &ws, "broken-ws", "not-a-commit").unwrap_err();
+        assert!(!ws.join(".git").exists(), "a dead .git file is removed");
+        let common = run_git_utf8(&repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).unwrap();
+        assert!(!PathBuf::from(common.trim()).join("worktrees").join("broken-ws").exists());
+        let line = err.to_string();
+        assert_eq!(line.lines().count(), 1, "{line:?}");
+        assert!(line.starts_with("git does not work in this workspace"), "{line}");
+
+        let plain = tmp.path().join("plain");
+        let nowhere = tmp.path().join("nowhere");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::create_dir_all(&nowhere).unwrap();
+        let missed = setup_git_worktree(&plain, &nowhere, "nope", "not-a-commit").unwrap_err();
+        assert!(!nowhere.join(".git").exists(), "a link that cannot be made leaves no .git file");
+        let missed = missed.to_string();
+        assert_eq!(missed.lines().count(), 1, "{missed:?}");
+        assert!(missed.starts_with("git does not work in this workspace"), "{missed}");
     }
 }

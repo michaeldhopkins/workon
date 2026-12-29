@@ -1,4 +1,5 @@
 mod git;
+mod git_link;
 pub(crate) mod jj;
 mod jj_stack;
 pub(crate) mod parse;
@@ -178,9 +179,9 @@ pub(crate) fn path_str(p: &Path) -> String {
 /// per-workspace generated files like `.env.test.local` — they should never be
 /// tracked anywhere. Idempotent: a pattern already on its own line is left alone.
 pub(crate) fn append_git_exclude(project_dir: &Path, pattern: &str) -> Result<()> {
-    let git_dir = run_git_utf8(project_dir, &["rev-parse", "--absolute-git-dir"])
+    let git_dir = crate::discover::git_common_dir(project_dir)
         .map_err(|e| anyhow::anyhow!("could not locate .git directory: {e}"))?;
-    let exclude = Path::new(git_dir.trim()).join("info").join("exclude");
+    let exclude = git_dir.join("info").join("exclude");
 
     let existing = std::fs::read_to_string(&exclude).unwrap_or_default();
     if existing.lines().any(|l| l.trim() == pattern) {
