@@ -1405,8 +1405,8 @@ fn jj_bin() -> Option<PathBuf> {
     (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
-fn jj_in(world: &World, dir: &Path, args: &[&str]) -> String {
-    let out = Command::new(jj_bin().expect("jj"))
+fn jj_try(world: &World, dir: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(jj_bin().expect("jj"))
         .args(args)
         .current_dir(dir)
         .env("HOME", world.home())
@@ -1414,7 +1414,11 @@ fn jj_in(world: &World, dir: &Path, args: &[&str]) -> String {
         .env_remove("JJ_CONFIG")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()
-        .expect("jj runs");
+        .expect("jj runs")
+}
+
+fn jj_in(world: &World, dir: &Path, args: &[&str]) -> String {
+    let out = jj_try(world, dir, args);
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(out.status.success(), "jj {args:?} in {} failed\n{stdout}{stderr}", dir.display());
@@ -2497,23 +2501,136 @@ fn destroy_records_files_written_by_before_destroy_hook() {
     assert_eq!(rescued, "written by hook\n");
 }
 
-/// A stale working copy in the workspace cannot be recorded: with Save, destroy keeps
-/// the folder, says why in one line, and exits non-zero. `--no-save` stays as it is.
+/// A stale jj working copy with no changes on disk is refreshed with
+/// `jj workspace update-stale` and destroyed with nothing to save.
 #[test]
-fn destroy_keeps_jj_workspace_on_stale_working_copy_unless_no_save() {
+fn destroy_recovers_stale_jj_workspace_with_no_changes() {
     let Some(repo) = JjRepo::new() else { return };
-    let (_ws_id, ws_dir) = jj_create_named(&repo, "stale", Some("main"));
-    let op_before = jj_in(
-        &repo.world,
-        &repo.proj,
-        &["op", "log", "--ignore-working-copy", "--no-graph", "-n1", "-T", "id.short()"],
-    )
-    .trim()
-    .to_string();
+    let (_ws_id, ws_dir) = jj_create_named(&repo, "stale-clean", Some("main"));
+    let op_before =
+        jj_in(&repo.world, &repo.proj, &["op", "log", "--ignore-working-copy", "--no-graph", "-n1", "-T", "self.id()"])
+            .trim()
+            .to_string();
+    std::fs::write(ws_dir.join("tmp.txt"), "one\n").unwrap();
+    jj_in(&repo.world, &ws_dir, &["status"]);
+    jj_in(&repo.world, &repo.proj, &["op", "restore", &op_before]);
+
+    let status_out = jj_try(&repo.world, &ws_dir, &["status"]);
+    assert!(!status_out.status.success(), "precondition: workspace must be stale");
+
+    let out = repo
+        .world
+        .workon(&repo.proj)
+        .args(["destroy", ws_dir.to_str().unwrap(), "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("destroy --json");
+    assert_eq!(report["saved"], serde_json::json!([]), "{report}");
+    assert_removed_soon(&ws_dir);
+}
+
+/// A stale jj working copy with an edited tracked file or a new file is refreshed
+/// with `jj workspace update-stale`, its recovery commit is bookmarked, and the
+/// workspace is destroyed.
+#[test]
+fn destroy_recovers_stale_jj_workspace_and_saves_edited_and_new_files() {
+    let Some(repo) = JjRepo::new() else { return };
+
+    // 1. Stale workspace with an edited tracked file.
+    let (ws_edit_id, ws_edit) = jj_create_named(&repo, "stale-edit", Some("main"));
+    let op_before =
+        jj_in(&repo.world, &repo.proj, &["op", "log", "--ignore-working-copy", "--no-graph", "-n1", "-T", "self.id()"])
+            .trim()
+            .to_string();
+    std::fs::write(ws_edit.join("snap.txt"), "before\n").unwrap();
+    jj_in(&repo.world, &ws_edit, &["status"]);
+    jj_in(&repo.world, &repo.proj, &["op", "restore", &op_before]);
+    std::fs::write(ws_edit.join("README.md"), "edited while stale\n").unwrap();
+
+    let out = repo
+        .world
+        .workon(&repo.proj)
+        .args(["destroy", ws_edit.to_str().unwrap(), "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("destroy --json");
+    let saved = report["saved"].as_array().expect("saved array");
+    assert_eq!(saved.len(), 1, "{report}");
+    let bm = saved[0].as_str().unwrap();
+    assert!(bm.starts_with(&format!("workon/{ws_edit_id}")), "{bm}");
+    assert_removed_soon(&ws_edit);
+    assert_eq!(
+        jj_in(&repo.world, &repo.proj, &["--ignore-working-copy", "--no-pager", "file", "show", "README.md", "-r", bm]),
+        "edited while stale\n"
+    );
+
+    // 2. Stale workspace with a new file on disk.
+    let (ws_new_id, ws_new) = jj_create_named(&repo, "stale-new", Some("main"));
+    let op_before =
+        jj_in(&repo.world, &repo.proj, &["op", "log", "--ignore-working-copy", "--no-graph", "-n1", "-T", "self.id()"])
+            .trim()
+            .to_string();
+    std::fs::write(ws_new.join("first.txt"), "one\n").unwrap();
+    jj_in(&repo.world, &ws_new, &["status"]);
+    jj_in(&repo.world, &repo.proj, &["op", "restore", &op_before]);
+    std::fs::write(ws_new.join("second.txt"), "two\n").unwrap();
+
+    let out = repo
+        .world
+        .workon(&repo.proj)
+        .args(["destroy", ws_new.to_str().unwrap(), "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("destroy --json");
+    let saved = report["saved"].as_array().expect("saved array");
+    assert_eq!(saved.len(), 1, "{report}");
+    let bm = saved[0].as_str().unwrap();
+    assert!(bm.starts_with(&format!("workon/{ws_new_id}")), "{bm}");
+    assert_removed_soon(&ws_new);
+    assert_eq!(
+        jj_in(&repo.world, &repo.proj, &["--ignore-working-copy", "--no-pager", "file", "show", "first.txt", "-r", bm]),
+        "one\n"
+    );
+    assert_eq!(
+        jj_in(
+            &repo.world,
+            &repo.proj,
+            &["--ignore-working-copy", "--no-pager", "file", "show", "second.txt", "-r", bm]
+        ),
+        "two\n"
+    );
+}
+
+/// When `jj workspace update-stale` itself fails, destroy still fails closed,
+/// keeps the folder and unsaved files, and `--no-save` still removes it.
+#[test]
+fn destroy_keeps_jj_workspace_when_update_stale_fails_unless_no_save() {
+    let Some(bin) = jj_bin() else { return };
+    let Some(repo) = JjRepo::new() else { return };
+    let (_ws_id, ws_dir) = jj_create_named(&repo, "stale-fail", Some("main"));
+    let op_before =
+        jj_in(&repo.world, &repo.proj, &["op", "log", "--ignore-working-copy", "--no-graph", "-n1", "-T", "self.id()"])
+            .trim()
+            .to_string();
     std::fs::write(ws_dir.join("first.txt"), "one\n").unwrap();
     jj_in(&repo.world, &ws_dir, &["status"]);
     jj_in(&repo.world, &repo.proj, &["op", "restore", &op_before]);
     std::fs::write(ws_dir.join("second.txt"), "two\n").unwrap();
+
+    repo.world.stubs.set(
+        "jj",
+        &format!(
+            "case \"$*\" in *\"workspace update-stale\"*) echo 'Error: update-stale refused' >&2; exit 1 ;; esac\n\
+             exec '{}' \"$@\"",
+            bin.display()
+        ),
+    );
 
     let out = repo
         .world
@@ -2525,11 +2642,43 @@ fn destroy_keeps_jj_workspace_on_stale_working_copy_unless_no_save() {
         .clone();
     assert!(out.stdout.is_empty(), "no JSON on failure: {}", String::from_utf8_lossy(&out.stdout));
     let line = single_error_line(&out.stderr);
-    assert!(line.contains("stale"), "expected stale reason in one line: {line}");
+    assert!(line.contains("update-stale refused"), "expected failure reason in one line: {line}");
     assert!(ws_dir.join("second.txt").is_file(), "workspace and unsaved file must stay");
 
     repo.world.workon(&repo.proj).args(["destroy", "--no-save", ws_dir.to_str().unwrap()]).assert().success();
     assert_removed_soon(&ws_dir);
+}
+
+/// A non-stale `jj status` failure is returned directly without attempting
+/// `jj workspace update-stale`.
+#[test]
+fn destroy_does_not_run_update_stale_on_non_stale_status_error() {
+    let Some(bin) = jj_bin() else { return };
+    let Some(repo) = JjRepo::new() else { return };
+    let (_ws_id, ws_dir) = jj_create_named(&repo, "non-stale-err", Some("main"));
+    repo.world.stubs.set(
+        "jj",
+        &format!(
+            "case \"$*\" in\n\
+             *\"workspace update-stale\"*) echo 'Error: update-stale must not run' >&2; exit 1 ;;\n\
+             status\\ *) echo 'Error: permission denied on lock' >&2; exit 1 ;;\n\
+             esac\n\
+             exec '{}' \"$@\"",
+            bin.display()
+        ),
+    );
+
+    let out = repo
+        .world
+        .workon(&repo.proj)
+        .args(["destroy", ws_dir.to_str().unwrap(), "--json"])
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    let line = single_error_line(&out.stderr);
+    assert!(line.contains("permission denied on lock"), "{line}");
+    assert!(!line.contains("update-stale must not run"), "{line}");
 }
 
 const BIG: usize = 2 * 1024 * 1024;
@@ -3272,9 +3421,9 @@ fn assert_matrix_cell(backend: MatrixBackend, cfg: MatrixConfig, kind: MatrixWor
     let stderr = String::from_utf8_lossy(&out.stderr);
     let ctx = format!("{backend:?}/{cfg:?}/{kind:?}");
 
-    if kind == MatrixWorkKind::StaleWorkingCopy {
-        assert!(!out.status.success(), "{ctx}: stale must fail, stdout={stdout:?} stderr={stderr:?}");
-        assert!(out.stdout.is_empty(), "{ctx}: unexpected stdout on stale: {stdout:?}");
+    if kind == MatrixWorkKind::StaleWorkingCopy && backend == MatrixBackend::Git {
+        assert!(!out.status.success(), "{ctx}: corrupt git index must fail, stdout={stdout:?} stderr={stderr:?}");
+        assert!(out.stdout.is_empty(), "{ctx}: unexpected stdout on corrupt index: {stdout:?}");
         let line = single_error_line(&out.stderr);
         assert!(line.contains(ws_dir.to_str().unwrap()), "{ctx}: error must name workspace path: {line}");
         assert_eq!(
@@ -3289,6 +3438,51 @@ fn assert_matrix_cell(backend: MatrixBackend, cfg: MatrixConfig, kind: MatrixWor
 
     assert!(out.status.success(), "{ctx}: destroy failed stdout={stdout:?} stderr={stderr:?}");
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("destroy --json");
+    if kind == MatrixWorkKind::StaleWorkingCopy {
+        let saved = report["saved"].as_array().expect("saved array");
+        assert_eq!(saved.len(), 1, "{ctx}: {report}");
+        let bm = saved[0].as_str().unwrap();
+        assert!(bm.starts_with(&format!("workon/{ws_id}-")), "{ctx}: unexpected bookmark {bm}");
+        assert!(stderr.contains(bm), "{ctx}: stderr notice did not name {bm}: {stderr:?}");
+        assert_removed_soon(&ws_dir);
+        assert_eq!(
+            jj_in(
+                &world,
+                &proj,
+                &[
+                    "--ignore-working-copy",
+                    "--no-pager",
+                    "--color=never",
+                    "--config=templates.file_show=\"\"",
+                    "file",
+                    "show",
+                    "pre-stale.txt",
+                    "-r",
+                    bm,
+                ],
+            ),
+            "before\n"
+        );
+        assert_eq!(
+            jj_in(
+                &world,
+                &proj,
+                &[
+                    "--ignore-working-copy",
+                    "--no-pager",
+                    "--color=never",
+                    "--config=templates.file_show=\"\"",
+                    "file",
+                    "show",
+                    "stale-unsaved.txt",
+                    "-r",
+                    bm,
+                ],
+            ),
+            "must survive stale\n"
+        );
+        return;
+    }
     let expected = format!("workon/{ws_id}");
     assert_eq!(report["saved"], serde_json::json!([expected]), "{ctx}: {report}");
     assert!(stderr.contains(&expected), "{ctx}: stderr notice did not name {expected}: {stderr:?}");
@@ -5181,4 +5375,327 @@ fn destroy_refuses_non_workspace_and_outside_folder_without_worktrees_record() {
     assert!(nested.exists(), "subdirectory inside renamed workspace must not be removed");
     assert!(renamed.exists(), "renamed workspace must stay when destroy was given a subdirectory");
     assert!(jj_names(&repo.world, &repo.proj).iter().any(|n| n == &ws_id));
+}
+
+/// Set up two conflicting bookmarks `side-a` and `side-b` on `repo` that both edit
+/// `a.txt` and `b.txt`, plus a two-hunk conflicting file `multi.txt`.
+fn seed_conflicting_sides(repo: &JjRepo) {
+    let base_multi = "top-0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\nbot-0\n";
+    let side_a_multi = "top-a\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\nbot-a\n";
+    let side_b_multi = "top-b\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\nbot-b\n";
+
+    jj_in(&repo.world, &repo.proj, &["new", "main", "-m", "seed conflict files"]);
+    std::fs::write(repo.proj.join("a.txt"), "a-base\n").unwrap();
+    std::fs::write(repo.proj.join("b.txt"), "b-base\n").unwrap();
+    std::fs::write(repo.proj.join("multi.txt"), base_multi).unwrap();
+    jj_in(&repo.world, &repo.proj, &["bookmark", "set", "main", "-r", "@"]);
+
+    jj_in(&repo.world, &repo.proj, &["new", "main", "-m", "side a"]);
+    std::fs::write(repo.proj.join("a.txt"), "a-from-a\n").unwrap();
+    std::fs::write(repo.proj.join("b.txt"), "b-from-a\n").unwrap();
+    std::fs::write(repo.proj.join("multi.txt"), side_a_multi).unwrap();
+    jj_in(&repo.world, &repo.proj, &["bookmark", "set", "side-a", "-r", "@"]);
+
+    jj_in(&repo.world, &repo.proj, &["new", "main", "-m", "side b"]);
+    std::fs::write(repo.proj.join("a.txt"), "a-from-b\n").unwrap();
+    std::fs::write(repo.proj.join("b.txt"), "b-from-b\n").unwrap();
+    std::fs::write(repo.proj.join("multi.txt"), side_b_multi).unwrap();
+    jj_in(&repo.world, &repo.proj, &["bookmark", "set", "side-b", "-r", "@"]);
+    jj_in(&repo.world, &repo.proj, &["new", "main"]);
+}
+
+/// An empty `@` sitting on top of a saved conflicted merge only inherits the conflict
+/// from its parent; it holds no new work and must be destroyed cleanly. An unsaved
+/// conflicted merge is saved first, then its empty conflicted child passes the post-save check.
+#[test]
+fn destroy_removes_empty_commit_inheriting_conflict_on_saved_merge() {
+    let Some(repo) = JjRepo::new() else { return };
+    seed_conflicting_sides(&repo);
+
+    // 1. `@` is an empty commit on top of an already-saved conflicted merge.
+    let (ws_id, ws_dir) = jj_create_named(&repo, "empty-conflict", Some("main"));
+    jj_in(&repo.world, &ws_dir, &["new", "side-a", "side-b"]);
+    jj_in(&repo.world, &ws_dir, &["bookmark", "set", &format!("workon/{ws_id}"), "-r", "@"]);
+    jj_in(&repo.world, &ws_dir, &["new"]);
+
+    let out = repo
+        .world
+        .workon(&repo.proj)
+        .args(["destroy", ws_dir.to_str().unwrap(), "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("destroy --json");
+    assert_eq!(report["saved"], serde_json::json!([]), "{report}");
+    assert_removed_soon(&ws_dir);
+
+    // 2. `@` is an unsaved conflicted merge: destroy saves it, runs `jj new` (creating an
+    // empty child that inherits the conflict), and the post-save check accepts it.
+    let (ws2_id, ws2_dir) = jj_create_named(&repo, "unsaved-conflict", Some("main"));
+    jj_in(&repo.world, &ws2_dir, &["new", "side-a", "side-b"]);
+
+    let out2 = repo
+        .world
+        .workon(&repo.proj)
+        .args(["destroy", ws2_dir.to_str().unwrap(), "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let report2: serde_json::Value = serde_json::from_slice(&out2.stdout).expect("destroy --json");
+    assert_eq!(report2["saved"], serde_json::json!([format!("workon/{ws2_id}")]), "{report2}");
+    assert_removed_soon(&ws2_dir);
+}
+
+/// When `@` sits on top of a saved conflicted merge and partly resolves the conflict
+/// (either resolving one of two conflicted files, or resolving one of two conflicted
+/// hunks in a single file so `@` itself remains conflicted), destroy saves `@` first
+/// and then destroys the workspace.
+#[test]
+fn destroy_saves_partly_resolved_conflict_in_working_copy() {
+    let Some(repo) = JjRepo::new() else { return };
+    seed_conflicting_sides(&repo);
+
+    // Case A: resolve `a.txt`, leave `b.txt` conflicted.
+    let (ws_id, ws_dir) = jj_create_named(&repo, "part-file", Some("main"));
+    let bm = format!("workon/{ws_id}");
+    jj_in(&repo.world, &ws_dir, &["new", "side-a", "side-b"]);
+    jj_in(&repo.world, &ws_dir, &["bookmark", "set", &bm, "-r", "@"]);
+    jj_in(&repo.world, &ws_dir, &["new"]);
+    std::fs::write(ws_dir.join("a.txt"), "a-resolved\n").unwrap();
+
+    let out = repo
+        .world
+        .workon(&repo.proj)
+        .args(["destroy", ws_dir.to_str().unwrap(), "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("destroy --json");
+    assert_eq!(report["saved"], serde_json::json!([bm]), "{report}");
+    assert_removed_soon(&ws_dir);
+    assert_eq!(
+        jj_in(&repo.world, &repo.proj, &["--ignore-working-copy", "--no-pager", "file", "show", "a.txt", "-r", &bm]),
+        "a-resolved\n"
+    );
+
+    // Case B: resolve only the top hunk of `multi.txt`, leaving the bottom hunk conflicted.
+    let (ws2_id, ws2_dir) = jj_create_named(&repo, "part-hunk", Some("main"));
+    let bm2 = format!("workon/{ws2_id}");
+    jj_in(&repo.world, &ws2_dir, &["new", "side-a", "side-b"]);
+    jj_in(&repo.world, &ws2_dir, &["bookmark", "set", &bm2, "-r", "@"]);
+    jj_in(&repo.world, &ws2_dir, &["new"]);
+    let orig = std::fs::read_to_string(ws2_dir.join("multi.txt")).unwrap();
+    let mut resolved = String::new();
+    let mut skipping = false;
+    let mut replaced_first = false;
+    for line in orig.lines() {
+        if !replaced_first && line.starts_with("<<<<<<< ") {
+            skipping = true;
+            resolved.push_str("top-resolved\n");
+            continue;
+        }
+        if skipping && line.starts_with(">>>>>>> ") {
+            skipping = false;
+            replaced_first = true;
+            continue;
+        }
+        if !skipping {
+            resolved.push_str(line);
+            resolved.push('\n');
+        }
+    }
+    assert!(replaced_first, "expected conflict markers in multi.txt:\n{orig}");
+    std::fs::write(ws2_dir.join("multi.txt"), resolved).unwrap();
+
+    let out2 = repo
+        .world
+        .workon(&repo.proj)
+        .args(["destroy", ws2_dir.to_str().unwrap(), "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let report2: serde_json::Value = serde_json::from_slice(&out2.stdout).expect("destroy --json");
+    assert_eq!(report2["saved"], serde_json::json!([bm2]), "{report2}");
+    assert_removed_soon(&ws2_dir);
+    let saved_multi = jj_in(
+        &repo.world,
+        &repo.proj,
+        &["--ignore-working-copy", "--no-pager", "file", "show", "multi.txt", "-r", &bm2],
+    );
+    assert!(saved_multi.contains("top-resolved\n"), "partial hunk resolution lost:\n{saved_multi}");
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DestroyOp {
+    EditFile,
+    NewFile,
+    Commit,
+    MergeConflict,
+    MakeStaleByRebase,
+    MakeStaleByOpRestore,
+    SaveBookmark,
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(10))]
+
+    /// Over random sequences of edits, commits, conflicted merges, changes made elsewhere
+    /// (leaving the workspace stale), and saves, `workon destroy` succeeds and leaves every
+    /// edited line reachable from a bookmark or remote bookmark.
+    #[test]
+    fn destroy_preserves_every_edited_line_across_random_jj_sequences(
+        ops in proptest::collection::vec(
+            proptest::sample::select(vec![
+                DestroyOp::EditFile,
+                DestroyOp::NewFile,
+                DestroyOp::Commit,
+                DestroyOp::MergeConflict,
+                DestroyOp::MakeStaleByRebase,
+                DestroyOp::MakeStaleByOpRestore,
+                DestroyOp::SaveBookmark,
+            ]),
+            1..=6,
+        )
+    ) {
+        let Some(repo) = JjRepo::new() else { return Ok(()) };
+
+        // Seed `notes.txt` and `conflict.txt` on `main`, plus a conflicting `side` bookmark.
+        jj_in(&repo.world, &repo.proj, &["new", "main", "-m", "seed prop"]);
+        std::fs::write(repo.proj.join("notes.txt"), "base-note\n").unwrap();
+        std::fs::write(repo.proj.join("conflict.txt"), "base-conflict\n").unwrap();
+        jj_in(&repo.world, &repo.proj, &["bookmark", "set", "main", "-r", "@"]);
+        let initial_base = jj_commit_id(&repo.world, &repo.proj, "main");
+
+        jj_in(&repo.world, &repo.proj, &["new", "main", "-m", "side conflict"]);
+        std::fs::write(repo.proj.join("conflict.txt"), "side-conflict\n").unwrap();
+        jj_in(&repo.world, &repo.proj, &["bookmark", "set", "side", "-r", "@"]);
+        jj_in(&repo.world, &repo.proj, &["new", "main"]);
+
+        let git_dir = repo.world.git(&repo.proj, &["rev-parse", "--absolute-git-dir"]);
+        std::fs::write(format!("{}/info/exclude", git_dir.trim()), ".workon.json\n").unwrap();
+        let ws_id = "ws-prop".to_string();
+        let ws_dir = repo.world.worktrees().join("proj-ws-prop");
+        std::fs::create_dir_all(repo.world.worktrees()).unwrap();
+        repo.add(&ws_dir, &ws_id);
+        std::fs::write(ws_dir.join(".workon.json"), format!("{{\"base\":\"{initial_base}\"}}")).unwrap();
+
+        let mut expected_lines: Vec<String> = Vec::new();
+        let mut is_stale = false;
+
+        for (step, op) in ops.iter().enumerate() {
+            match op {
+                DestroyOp::EditFile => {
+                    let marker = format!("prop-edit-step-{step}");
+                    let path = ws_dir.join("notes.txt");
+                    let mut body = std::fs::read_to_string(&path).unwrap_or_default();
+                    body.push_str(&marker);
+                    body.push('\n');
+                    std::fs::write(&path, body).unwrap();
+                    expected_lines.push(marker);
+                }
+                DestroyOp::NewFile => {
+                    let marker = format!("prop-new-step-{step}");
+                    std::fs::write(ws_dir.join(format!("new-{step}.txt")), format!("{marker}\n")).unwrap();
+                    expected_lines.push(marker);
+                }
+                DestroyOp::Commit => {
+                    if !is_stale {
+                        jj_in(&repo.world, &ws_dir, &["commit", "-m", &format!("commit step {step}")]);
+                    }
+                }
+                DestroyOp::MergeConflict => {
+                    if !is_stale {
+                        // Ensure `@` differs on `conflict.txt` so merging with `side` conflicts.
+                        let marker = format!("prop-conflict-step-{step}");
+                        std::fs::write(ws_dir.join("conflict.txt"), format!("{marker}\n")).unwrap();
+                        jj_in(&repo.world, &ws_dir, &["commit", "-m", &format!("pre-merge {step}")]);
+                        expected_lines.push(marker);
+                        jj_in(&repo.world, &ws_dir, &["new", "@-", "side"]);
+                    }
+                }
+                DestroyOp::MakeStaleByRebase => {
+                    // Advance `main` in the primary checkout and rebase the workspace's
+                    // working-copy branch onto it, leaving the workspace stale without
+                    // discarding any prior commits.
+                    jj_in(&repo.world, &repo.proj, &["new", "main", "-m", &format!("upstream {step}")]);
+                    std::fs::write(repo.proj.join(format!("upstream-{step}.txt")), format!("up-{step}\n")).unwrap();
+                    jj_in(&repo.world, &repo.proj, &["bookmark", "set", "main", "-r", "@"]);
+                    jj_in(&repo.world, &repo.proj, &["new", "main"]);
+                    let rebase_out = jj_try(
+                        &repo.world,
+                        &repo.proj,
+                        &["--no-pager", "--color=never", "rebase", "-b", &format!("{ws_id}@"), "-d", "main"],
+                    );
+                    if rebase_out.status.success() {
+                        is_stale = true;
+                    }
+                }
+                DestroyOp::MakeStaleByOpRestore => {
+                    if !is_stale {
+                        // Snapshot a scratch file, then restore the op before it: this makes
+                        // the workspace stale while leaving all previously committed lines intact.
+                        jj_in(&repo.world, &ws_dir, &["status"]);
+                        let op_before = jj_in(
+                            &repo.world,
+                            &repo.proj,
+                            &["op", "log", "--ignore-working-copy", "--no-graph", "-n1", "-T", "self.id()"],
+                        )
+                        .trim()
+                        .to_string();
+                        std::fs::write(ws_dir.join(format!("scratch-{step}.txt")), "scratch\n").unwrap();
+                        jj_in(&repo.world, &ws_dir, &["status"]);
+                        jj_in(&repo.world, &repo.proj, &["op", "restore", &op_before]);
+                        is_stale = true;
+                    }
+                }
+                DestroyOp::SaveBookmark => {
+                    if !is_stale {
+                        jj_in(
+                            &repo.world,
+                            &ws_dir,
+                            &["bookmark", "set", &format!("saved-{step}"), "-r", "@"],
+                        );
+                        jj_in(&repo.world, &ws_dir, &["new"]);
+                    }
+                }
+            }
+        }
+
+        let out = repo.world.workon(&repo.proj).args(["destroy", ws_dir.to_str().unwrap(), "--json"]).output().unwrap();
+        proptest::prop_assert!(
+            out.status.success(),
+            "destroy failed on ops={ops:?}\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert_removed_soon(&ws_dir);
+        let patch = jj_in(
+            &repo.world,
+            &repo.proj,
+            &[
+                "--ignore-working-copy",
+                "--no-pager",
+                "--color=never",
+                "log",
+                "--no-graph",
+                "-r",
+                &format!("ancestors(bookmarks() | remote_bookmarks()) ~ ::{initial_base}"),
+                "-T",
+                "\"\"",
+                "--git",
+            ],
+        );
+        for line in &expected_lines {
+            proptest::prop_assert!(
+                patch.contains(&format!("+{line}")),
+                "edited line `{line}` missing from reachable bookmarks after destroy.\nops={ops:?}\nstdout={}\nstderr={}\npatch=\n{patch}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+        }
+    }
 }

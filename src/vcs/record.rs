@@ -53,17 +53,39 @@ fn require_jj_dir(ws_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn jj_cmd(dir: &Path, subcmd: &[&str], args: &[&str], timeout: Option<Duration>) -> Result<RunOutput> {
+fn jj_cmd_raw(
+    dir: &Path,
+    subcmd: &[&str],
+    args: &[&str],
+    timeout: Option<Duration>,
+) -> std::result::Result<RunOutput, RunError> {
     let mut cmd = Cmd::new("jj").in_dir(dir).env_remove("JJ_PAGER").args(subcmd).args(JJ_CLEAN_FLAGS).args(args);
     if let Some(limit) = timeout {
         cmd = cmd.timeout(limit);
     }
-    cmd.run().map_err(|err| anyhow::anyhow!("{}", one_line_run_error(&err)))
+    cmd.run()
+}
+
+fn jj_cmd(dir: &Path, subcmd: &[&str], args: &[&str], timeout: Option<Duration>) -> Result<RunOutput> {
+    jj_cmd_raw(dir, subcmd, args, timeout).map_err(|err| anyhow::anyhow!("{}", one_line_run_error(&err)))
+}
+
+/// Whether a failed jj invocation aborted because the working copy is stale —
+/// recoverable with `jj workspace update-stale`.
+pub(crate) fn is_stale_working_copy(err: &RunError) -> bool {
+    err.stderr().is_some_and(stderr_reports_stale)
+}
+
+/// jj's stale-working-copy abort always carries this phrase, e.g.
+/// "Error: The working copy is stale (not updated since operation abc123)."
+pub(crate) fn stderr_reports_stale(stderr: &str) -> bool {
+    stderr.contains("working copy is stale")
 }
 
 /// Record `ws_dir`'s own jj working copy (never the primary checkout) so
 /// `--ignore-working-copy` checks see every unignored edit and new file.
-/// Returns what jj left unsnapshotted.
+/// When jj reports the working copy is stale, runs `jj workspace update-stale`
+/// once in `ws_dir` and retries `jj status`. Returns what jj left unsnapshotted.
 pub(crate) fn record_jj_working_copy(ws_dir: &Path) -> Result<Recording> {
     record_jj_working_copy_with_timeout(ws_dir, JJ_RECORD_TIMEOUT)
 }
@@ -79,8 +101,16 @@ pub(crate) fn record_jj_working_copy_with_timeout(ws_dir: &Path, timeout: Durati
     parse::check_full_sparse_tree(&sparse_stdout)?;
 
     require_working_copy_commit(ws_dir, timeout)?;
-    let output =
-        jj_cmd(ws_dir, &["status"], &[r#"--config=templates.commit_summary="self.commit_id()""#], Some(timeout))?;
+    let run_status =
+        || jj_cmd_raw(ws_dir, &["status"], &[r#"--config=templates.commit_summary="self.commit_id()""#], Some(timeout));
+    let output = match run_status() {
+        Ok(out) => out,
+        Err(err) if is_stale_working_copy(&err) => {
+            jj_cmd(ws_dir, &["workspace", "update-stale"], &[], Some(timeout))?;
+            run_status().map_err(|err2| anyhow::anyhow!("{}", one_line_run_error(&err2)))?
+        }
+        Err(err) => bail!("{}", one_line_run_error(&err)),
+    };
     let stdout = String::from_utf8(output.stdout).map_err(|_| anyhow::anyhow!("`jj status` output was not utf-8"))?;
     let recording = parse::check_jj_status(&stdout, &output.stderr)?;
     let _ = jj_working_copy_commit_id_with_timeout(ws_dir, timeout)?;
@@ -374,6 +404,16 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn stderr_reports_stale_matches_jj_message() {
+        assert!(stderr_reports_stale(
+            "Error: The working copy is stale (not updated since operation cd3e17046956).\n\
+             Hint: Run `jj workspace update-stale` to update it."
+        ));
+        assert!(!stderr_reports_stale("Error: Revision `main` doesn't exist"));
+        assert!(!stderr_reports_stale(""));
+    }
 
     #[test]
     fn flatten_stderr_handles_jj_error_chains_and_drops_hints() {

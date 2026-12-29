@@ -217,8 +217,19 @@ mod tests {
     }
 
     #[test]
-    fn a_backend_without_stranded_commits_says_nothing_about_saving_one() {
-        assert_eq!(JjBackend.save_stranded(Path::new("."), "ws-1", "abc").unwrap(), "");
+    fn a_pinned_base_delegates_stranded_work_to_its_backend() {
+        if !vcs_runner::jj_available() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = remoteless_repo(tmp.path());
+        let ws = tmp.path().join("ws");
+        let pinned = PinnedBase::new(Box::new(JjBackend), &repo, "@-").unwrap();
+        let base = pinned.detect_trunk(&repo).unwrap();
+        pinned.create_workspace(&repo, &ws, "ws-str", &base).unwrap();
+        assert!(pinned.stranded_work("ws-str", Some(&base), &repo, &ws).unwrap().is_empty());
+        let saved = pinned.save_stranded(&repo, "ws-str", &base[..8]).unwrap();
+        assert!(saved.contains(&format!("workon/ws-str-{}", &base[..8])), "{saved}");
     }
 
     #[test]

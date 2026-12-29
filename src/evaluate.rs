@@ -20,9 +20,9 @@ impl EvaluatedWorkspace {
 /// The single clean-vs-unsaved rule called by every workspace-removal path:
 /// a workspace is clean only when BOTH hold:
 /// 1. There is no commit between base and head that no branch or bookmark names,
-///    leaving out only jj's own undescribed single-parent non-conflicted
-///    working-copy commit when it changes nothing or only unmodified generated
-///    files (`is_unmodified`).
+///    leaving out only jj's own undescribed single-parent working-copy commit
+///    when it changes nothing or only unmodified generated files (`is_unmodified`),
+///    whether or not it inherits a conflict from its parent.
 /// 2. Git's or jj's own status lists no changed or untracked path, leaving out
 ///    only unmodified generated files (`is_unmodified`).
 pub(crate) fn evaluate_workspace<G>(facts: &WorkspaceFacts, is_unmodified: G) -> EvaluatedWorkspace

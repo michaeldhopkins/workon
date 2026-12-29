@@ -108,6 +108,9 @@ owed = []
   "untracked_paths_requires_question_line",
   "hex_id_parser_accepts_only_valid_ids",
   "git_stranded_tips_returns_only_maximal_commits_and_rejects_truncation",
+  "jj_merge_op_parents_round_trip_and_require_two_hex_ids",
+  "jj_commit_and_change_ids_round_trip_and_reject_truncation",
+  "jj_stranded_records_round_trip_and_reject_truncation",
 ]
 "src/zellij_reply.rs" = ["a_listing_finds_exactly_the_sessions_named_first_on_a_line"]
 

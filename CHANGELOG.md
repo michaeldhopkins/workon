@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.33.2] - 2026-12-29
+
+### Fixes
+
+- `workon destroy` refreshes a stale jj working copy with `jj workspace update-stale` before recording it, finds any recovery commit jj creates for differing files, and saves it under `workon/<ws_id>-<id>` instead of keeping the workspace.
+- `workon destroy` no longer treats an empty, undescribed single-parent `@` that only inherits a conflict from an already-saved parent commit as unsaved work. Partial conflict resolutions or file edits in `@` are still saved first.
+
 ## [0.33.1] - 2026-12-29
 
 ### Fixes

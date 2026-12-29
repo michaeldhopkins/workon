@@ -142,13 +142,13 @@ pub(crate) fn parse_jj_stack_commits(output: &str, ws_head_id: &str) -> Result<V
         let short_id: String = serde_json::from_str(quad[1]).map_err(|_| anyhow::anyhow!("unreadable jj short id"))?;
         validate_hex_id(&short_id, "jj short commit")?;
         let desc: String = serde_json::from_str(quad[2]).map_err(|_| anyhow::anyhow!("unreadable jj description"))?;
-        let single_parent_clean = match quad[3] {
+        let single_parent = match quad[3] {
             "1" => true,
             "0" => false,
             other => bail!("unexpected jj commit flag: {}", sanitize_single_line(other)),
         };
         let is_jj_working_copy = full_id == ws_head_id;
-        let can_leave_out_if_generated_only = is_jj_working_copy && single_parent_clean && desc.is_empty();
+        let can_leave_out_if_generated_only = is_jj_working_copy && single_parent && desc.is_empty();
         let summary = if desc.trim().is_empty() {
             "(no description set)".to_string()
         } else {
@@ -161,6 +161,70 @@ pub(crate) fn parse_jj_stack_commits(output: &str, ws_head_id: &str) -> Result<V
             can_leave_out_if_generated_only,
             wc_changed_paths: Vec::new(),
         });
+    }
+    Ok(commits)
+}
+
+/// Parse `jj op log -T` lines listing parent operation IDs of merge operations
+/// (`self.parents().len() > 1`), one comma-separated line per merge op.
+pub(crate) fn parse_jj_merge_op_parents(output: &str) -> Result<Vec<Vec<String>>> {
+    let mut groups = Vec::new();
+    for raw in output.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parents = Vec::new();
+        for piece in trimmed.split(',') {
+            let id = piece.trim();
+            validate_hex_id(id, "jj op")?;
+            parents.push(id.to_string());
+        }
+        if parents.len() < 2 {
+            bail!("expected at least two parent operations in jj op log: {}", sanitize_single_line(trimmed));
+        }
+        groups.push(parents);
+    }
+    Ok(groups)
+}
+
+/// Parse NUL-terminated `(commit_id, change_id)` pairs from `jj log -T`.
+pub(crate) fn parse_jj_commit_and_change_ids(output: &str) -> Result<Vec<(String, String)>> {
+    let fields = split_nul_terminated_str(output, "jj commit ids")?;
+    let (pairs, rem) = fields.as_chunks::<2>();
+    if !rem.is_empty() {
+        bail!("unpaired fields in jj commit ids output");
+    }
+    let mut out = Vec::with_capacity(pairs.len());
+    for pair in pairs {
+        validate_hex_id(pair[0], "jj commit")?;
+        if pair[1].len() < 4 || !pair[1].bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+            bail!("unexpected jj change id: {}", sanitize_single_line(pair[1]));
+        }
+        out.push((pair[0].to_string(), pair[1].to_string()));
+    }
+    Ok(out)
+}
+
+/// Parse `jj log -T` records for stranded recovery commits:
+/// `stringify(commit_id.shortest(8)).escape_json() ++ "\0" ++ description.escape_json() ++ "\0"`.
+pub(crate) fn parse_jj_stranded_records(output: &str) -> Result<Vec<StrandedCommit>> {
+    let fields = split_nul_terminated_str(output, "jj stranded log")?;
+    let (pairs, rem) = fields.as_chunks::<2>();
+    if !rem.is_empty() {
+        bail!("unpaired fields in jj stranded log output");
+    }
+    let mut commits = Vec::with_capacity(pairs.len());
+    for pair in pairs {
+        let short_id: String = serde_json::from_str(pair[0]).map_err(|_| anyhow::anyhow!("unreadable jj short id"))?;
+        validate_hex_id(&short_id, "jj short commit")?;
+        let desc: String = serde_json::from_str(pair[1]).map_err(|_| anyhow::anyhow!("unreadable jj description"))?;
+        let summary = if desc.trim().is_empty() {
+            "(no description set)".to_string()
+        } else {
+            desc.lines().next().unwrap_or("").to_string()
+        };
+        commits.push(StrandedCommit { id: short_id, summary });
     }
     Ok(commits)
 }
@@ -335,6 +399,27 @@ mod tests {
         assert_eq!(check_jj_status("", size).unwrap().oversized, vec!["new dir/a: b.sql"]);
         let mixed = "Warning: Refused to snapshot some files:\n  a: 2.0MiB; the maximum size allowed is 1.0MiB\n  b: unreadable\n";
         assert!(check_jj_status("", mixed).is_err());
+    }
+
+    #[test]
+    fn jj_commit_and_change_ids_rejects_unpaired_and_invalid_change_id() {
+        assert!(parse_jj_commit_and_change_ids("deadbeef\0").is_err());
+        assert!(parse_jj_commit_and_change_ids("deadbeef\0BAD!\0").is_err());
+        assert!(parse_jj_commit_and_change_ids("deadbeef\0abc\0").is_err());
+    }
+
+    #[test]
+    fn jj_stranded_records_rejects_unpaired_fields_and_formats_blank_or_multiline_descriptions() {
+        assert!(parse_jj_stranded_records("\"deadbeef\"\0").is_err());
+        let raw = "\"deadbeef\"\0\"   \"\0\"cafebabe\"\0\"first line\\nsecond line\"\0";
+        let got = parse_jj_stranded_records(raw).unwrap();
+        assert_eq!(
+            got,
+            vec![
+                StrandedCommit { id: "deadbeef".into(), summary: "(no description set)".into() },
+                StrandedCommit { id: "cafebabe".into(), summary: "first line".into() },
+            ]
+        );
     }
 
     #[test]
@@ -516,6 +601,66 @@ mod tests {
                 && !truncated.is_empty()
             {
                 prop_assert!(parse_git_stranded_tips(truncated).is_err());
+            }
+        }
+
+        #[test]
+        fn jj_merge_op_parents_round_trip_and_require_two_hex_ids(
+            groups in proptest::collection::vec(proptest::collection::vec("[0-9a-f]{4,16}", 2..4), 0..5),
+            single in "[0-9a-f]{4,16}",
+        ) {
+            let raw: String = groups.iter().map(|g| format!("{}\n", g.join(","))).collect();
+            prop_assert_eq!(parse_jj_merge_op_parents(&raw).unwrap(), groups);
+            let one = format!("{single}\n");
+            prop_assert!(parse_jj_merge_op_parents(&one).is_err());
+            prop_assert!(parse_jj_merge_op_parents("not-hex,deadbeef\n").is_err());
+        }
+
+        #[test]
+        fn jj_commit_and_change_ids_round_trip_and_reject_truncation(
+            items in proptest::collection::vec(("[0-9a-f]{4,16}", "[k-z0-9]{4,16}"), 0..5),
+        ) {
+            let mut raw = String::new();
+            for (commit_id, change_id) in &items {
+                raw.push_str(commit_id);
+                raw.push('\0');
+                raw.push_str(change_id);
+                raw.push('\0');
+            }
+            prop_assert_eq!(parse_jj_commit_and_change_ids(&raw).unwrap(), items);
+            if let Some(truncated) = raw.strip_suffix('\0')
+                && !truncated.is_empty()
+            {
+                prop_assert!(parse_jj_commit_and_change_ids(truncated).is_err());
+            }
+        }
+
+        #[test]
+        fn jj_stranded_records_round_trip_and_reject_truncation(
+            items in proptest::collection::vec(("[0-9a-f]{4,12}", "[a-zA-Z0-9 ._\n-]{0,24}"), 0..5),
+        ) {
+            let mut raw = String::new();
+            for (id, desc) in &items {
+                raw.push_str(&serde_json::to_string(id).unwrap());
+                raw.push('\0');
+                raw.push_str(&serde_json::to_string(desc).unwrap());
+                raw.push('\0');
+            }
+            let parsed = parse_jj_stranded_records(&raw).unwrap();
+            prop_assert_eq!(parsed.len(), items.len());
+            for (got, (id, desc)) in parsed.iter().zip(&items) {
+                prop_assert_eq!(&got.id, id);
+                let expected = if desc.trim().is_empty() {
+                    "(no description set)"
+                } else {
+                    desc.lines().next().unwrap_or("")
+                };
+                prop_assert_eq!(&got.summary, expected);
+            }
+            if let Some(truncated) = raw.strip_suffix('\0')
+                && !truncated.is_empty()
+            {
+                prop_assert!(parse_jj_stranded_records(truncated).is_err());
             }
         }
     }

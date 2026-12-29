@@ -4,7 +4,10 @@ use anyhow::{bail, Context, Result};
 use vcs_runner::{run_git, run_git_utf8, run_jj, run_jj_utf8, RunError};
 
 use super::git_link::setup as setup_git_worktree;
-use super::{detect_git_remote, git_link, jj_stack, path_str, record, trunk, Recording, Vcs, WorkspaceFacts};
+use super::record::is_stale_working_copy;
+use super::{
+    detect_git_remote, git_link, jj_stack, path_str, record, trunk, Recording, StrandedCommit, Vcs, WorkspaceFacts,
+};
 
 pub struct JjBackend;
 
@@ -293,6 +296,27 @@ impl Vcs for JjBackend {
         Ok(())
     }
 
+    fn stranded_work(
+        &self,
+        ws_id: &str,
+        _base: Option<&str>,
+        project_dir: &Path,
+        _ws_dir: &Path,
+    ) -> Result<Vec<StrandedCommit>> {
+        jj_stack::recovered_commits(ws_id, project_dir)
+    }
+
+    fn save_stranded(&self, project_dir: &Path, ws_id: &str, commit_id: &str) -> Result<String> {
+        let name = format!("workon/{ws_id}-{commit_id}");
+        let quoted_name = crate::divergence::quote_symbol(&name);
+        record::run_jj_clean(project_dir, &["bookmark", "set"], &["-r", commit_id, "--", &quoted_name])?;
+        Ok(format!(
+            "Saved stranded commit {} as {}",
+            record::sanitize_single_line(commit_id),
+            record::sanitize_single_line(&name)
+        ))
+    }
+
     fn ignore_generated_file(&self, project_dir: &Path, ws_dir: &Path, relpath: &str) {
         let file_spec = format!("file:{}", crate::divergence::quote_symbol(relpath));
         if run_jj_utf8(ws_dir, &["file", "list", "-r", "@-", "--ignore-working-copy", "--", &file_spec])
@@ -311,19 +335,6 @@ impl Vcs for JjBackend {
             eprintln!("Warning: could not untrack {relpath} in jj: {e}");
         }
     }
-}
-
-/// Whether a failed jj invocation aborted because the working copy is stale —
-/// recoverable with `jj workspace update-stale`. (Newer jj auto-recovers on
-/// access; older versions, like the one that surfaced this bug, hard-error.)
-fn is_stale_working_copy(err: &RunError) -> bool {
-    err.stderr().is_some_and(stderr_reports_stale)
-}
-
-/// jj's stale-working-copy abort always carries this phrase, e.g.
-/// "Error: The working copy is stale (not updated since operation abc123)."
-fn stderr_reports_stale(stderr: &str) -> bool {
-    stderr.contains("working copy is stale")
 }
 
 #[cfg(test)]
@@ -961,19 +972,6 @@ mod tests {
         assert!(!ws.exists(), "no workspace dir should be left behind, got one at {ws:?}");
     }
 
-    /// The stale-recovery trigger: detection keys off jj's stderr phrase. Newer
-    /// jj auto-recovers so the error can't be provoked end-to-end on every
-    /// machine; this pins the exact message we match against (and rejects others).
-    #[test]
-    fn stderr_reports_stale_matches_jj_message() {
-        assert!(stderr_reports_stale(
-            "Error: The working copy is stale (not updated since operation cd3e17046956).\n\
-             Hint: Run `jj workspace update-stale` to update it."
-        ));
-        assert!(!stderr_reports_stale("Error: Revision `main` doesn't exist"));
-        assert!(!stderr_reports_stale(""));
-    }
-
     /// Colocated jj repo with a few operations, so there's an older op to fork
     /// the log at when simulating a concurrent writer.
     fn setup_colocated(tmp: &Path) -> std::path::PathBuf {
@@ -1183,5 +1181,99 @@ mod tests {
         let missed = missed.to_string();
         assert_eq!(missed.lines().count(), 1, "{missed:?}");
         assert!(missed.starts_with("git does not work in this workspace"), "{missed}");
+    }
+
+    /// `stranded_work` returns only recovery commits created by a divergent op
+    /// reconciliation for *this* workspace, not ordinary orphans or another workspace's
+    /// recovery commits, and stops reporting a commit once `save_stranded` bookmarks it.
+    #[test]
+    fn stranded_work_scopes_stale_recovery_commits_to_their_own_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let Some(repo) = jj_repo(tmp.path()) else { return };
+
+        // Workspace B creates an ordinary orphan commit (not from update-stale).
+        let ws_b = tmp.path().join("ws-b");
+        run_jj(&repo, &["workspace", "add", &path_str(&ws_b), "--name", "ws-b", "-r", "main"]).unwrap();
+        std::fs::write(ws_b.join("orphan.txt"), "b orphan\n").unwrap();
+        run_jj(&ws_b, &["describe", "-m", "b orphan"]).unwrap();
+
+        // Workspace A becomes stale and recovers an edit into a recovery commit,
+        // creating a merge op in the op log while ws-b@ stays put on its commit.
+        let ws_a = tmp.path().join("ws-a");
+        run_jj(&repo, &["workspace", "add", &path_str(&ws_a), "--name", "ws-a", "-r", "main"]).unwrap();
+        let op_before =
+            run_jj_utf8(&repo, &["op", "log", "--ignore-working-copy", "--no-graph", "-n1", "-T", "self.id()"])
+                .unwrap();
+        std::fs::write(ws_a.join("before.txt"), "before\n").unwrap();
+        run_jj(&ws_a, &["status"]).unwrap();
+        run_jj(&repo, &["op", "restore", op_before.trim()]).unwrap();
+        std::fs::write(ws_a.join("stale.txt"), "from stale\n").unwrap();
+
+        JjBackend.record_working_copy(&ws_a).unwrap();
+
+        // Move ws-b off its commit so `b orphan` becomes an orphan in `all()` while
+        // having been `ws-b@` at both parents of ws-a's merge op (not diverged).
+        run_jj(&ws_b, &["new", "main"]).unwrap();
+
+        // Workspace C created *after* the merge op (so ws-c@ was absent at its parents).
+        let ws_c = tmp.path().join("ws-c");
+        run_jj(&repo, &["workspace", "add", &path_str(&ws_c), "--name", "ws-c", "-r", "main"]).unwrap();
+
+        let a_stranded = JjBackend.stranded_work("ws-a", None, &repo, &ws_a).unwrap();
+        assert_eq!(a_stranded.len(), 1, "ws-a should find its recovery commit: {a_stranded:?}");
+        assert!(
+            JjBackend.stranded_work("ws-b", None, &repo, &ws_b).unwrap().is_empty(),
+            "ws-b must not claim its ordinary orphan or ws-a's recovery commit"
+        );
+        assert!(
+            JjBackend.stranded_work("ws-c", None, &repo, &ws_c).unwrap().is_empty(),
+            "ws-c did not exist at the merge op and has no recovery commit"
+        );
+
+        let notice = JjBackend.save_stranded(&repo, "ws-a", &a_stranded[0].id).unwrap();
+        let expected_bm = format!("workon/ws-a-{}", a_stranded[0].id);
+        assert!(notice.contains(&expected_bm), "{notice}");
+        assert!(
+            JjBackend.stranded_work("ws-a", None, &repo, &ws_a).unwrap().is_empty(),
+            "once bookmarked, the recovery commit is no longer stranded"
+        );
+        let saved = run_jj_utf8(&repo, &["file", "show", "stale.txt", "-r", &expected_bm]).unwrap();
+        assert_eq!(saved, "from stale");
+    }
+
+    /// An empty `@` that inherits a conflict from a bookmarked merge is clean, while
+    /// a partial resolution in `@` is still reported as unsaved work.
+    #[test]
+    fn inspect_workspace_treats_empty_inherited_conflict_as_clean_and_partial_resolution_as_unsaved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let Some(repo) = jj_repo(tmp.path()) else { return };
+        let base = run_jj_utf8(&repo, &["log", "--ignore-working-copy", "--no-graph", "-r", "main", "-T", "commit_id"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        run_jj(&repo, &["new", "main", "-m", "side-a"]).unwrap();
+        std::fs::write(repo.join("README"), "side-a\n").unwrap();
+        run_jj(&repo, &["bookmark", "set", "side-a", "-r", "@"]).unwrap();
+        run_jj(&repo, &["new", "main", "-m", "side-b"]).unwrap();
+        std::fs::write(repo.join("README"), "side-b\n").unwrap();
+        run_jj(&repo, &["bookmark", "set", "side-b", "-r", "@"]).unwrap();
+
+        let ws = tmp.path().join("ws-conf");
+        run_jj(&repo, &["workspace", "add", &path_str(&ws), "--name", "ws-conf", "-r", "main"]).unwrap();
+        run_jj(&ws, &["new", "side-a", "side-b"]).unwrap();
+        run_jj(&ws, &["bookmark", "set", "workon/ws-conf", "-r", "@"]).unwrap();
+        run_jj(&ws, &["new"]).unwrap();
+
+        let clean_facts = JjBackend.inspect_workspace("ws-conf", Some(&base), &repo, &ws).unwrap();
+        let clean_eval = crate::save_prompt::evaluate_workspace(&clean_facts, |_| false);
+        assert!(clean_eval.is_clean(), "empty inherited conflict should be clean: {clean_eval:?}");
+
+        std::fs::write(ws.join("README"), "resolved\n").unwrap();
+        JjBackend.record_working_copy(&ws).unwrap();
+        let dirty_facts = JjBackend.inspect_workspace("ws-conf", Some(&base), &repo, &ws).unwrap();
+        let dirty_eval = crate::save_prompt::evaluate_workspace(&dirty_facts, |_| false);
+        assert!(!dirty_eval.is_clean(), "partial/full resolution must be unsaved: {dirty_eval:?}");
+        assert!(dirty_eval.changed_paths.contains(&"README".to_string()));
     }
 }

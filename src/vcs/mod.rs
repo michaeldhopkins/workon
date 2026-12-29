@@ -25,9 +25,9 @@ pub struct StackCommit {
     pub summary: String,
     /// True when this commit is jj's own working-copy commit (`<ws_id>@`).
     pub is_jj_working_copy: bool,
-    /// True when `is_jj_working_copy` is undescribed, has at most one parent,
-    /// and has no conflict, so the single rule may leave it out when it
-    /// changes nothing or only unmodified generated files.
+    /// True when `is_jj_working_copy` is undescribed and has at most one parent,
+    /// so the single rule may leave it out when it changes nothing or only
+    /// unmodified generated files (even if it inherits a conflict from its parent).
     pub can_leave_out_if_generated_only: bool,
     /// Changed paths in the working-copy commit (populated when
     /// `can_leave_out_if_generated_only` is true).
@@ -259,5 +259,6 @@ mod tests {
     fn stranded_work_defaults_to_none() {
         let dir = Path::new("/nonexistent");
         assert!(Minimal.stranded_work("ws", None, dir, dir).unwrap().is_empty());
+        assert_eq!(Minimal.save_stranded(dir, "ws", "abc").unwrap(), "");
     }
 }
