@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.33.0] - 2026-12-29
+
+### Features
+
+- New workspaces copy only installed dependency trees (`node_modules`, `vendor/bundle`, Composer/Go/Cargo `vendor`, `.venv`/`venv`, Mix `deps`, CocoaPods `Pods`) and small ignored configuration files (`.env*`, `config/*.key`, and local settings up to 64 KiB) instead of every gitignored file. Logs, databases, caches, temporary files and build output stay behind, and workon prints one line with the count and size of skipped ignored files.
+- A project that needs extra ignored files or directories lists them under `[projects."<path>"].copy` in `~/.config/workon/config.toml`. `--skip-copy-ignored` and `--skip-copy` work as before.
+- `workon destroy` accepts a workspace folder that was renamed or moved aside. It reads the workspace identity and original path from `.workon.json`, saves commits and unsaved edits under `workon/<ws_id>`, forgets the jj workspace or git worktree, and still refuses anything that is not a workspace of ours or a folder outside `~/.worktrees` unless its record names one inside.
+
 ## [0.32.1] - 2026-12-26
 
 ### Fixes

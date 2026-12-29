@@ -2,7 +2,7 @@
 
 workon creates jj and git workspaces: extra copies of your project, one per change, for you or a coding agent to work in.
 
-Each one starts with the files a new checkout is missing, such as `.env`, `node_modules` and `target`. Rails projects get their own development and test databases, and supported Django, Laravel, Phoenix, Prisma, Alembic and EF Core projects get their own test database.
+Each one starts with the files a new checkout is missing, such as `.env` and `node_modules`. Rails projects get their own development and test databases, and supported Django, Laravel, Phoenix, Prisma, Alembic and EF Core projects get their own test database.
 
 `workon destroy` saves your commits, drops those databases and deletes the copy.
 
@@ -60,9 +60,16 @@ Creates an ephemeral jj workspace in `~/.worktrees/` for running a second indepe
 What it does:
 1. Initializes jj (colocated) if the project only has git
 2. Creates a jj workspace branched from trunk (main/master)
-3. Clones gitignored files (build artifacts, `node_modules/`, `target/`, etc.) using APFS `clonefile(2)` on macOS for near-instant copy-on-write directory cloning, with cross-platform reflink fallback via [clonetree](https://crates.io/crates/clonetree)
+3. Clones installed dependency trees (`node_modules`, `vendor/bundle`, Composer/Go/Cargo `vendor`, `.venv`/`venv`, Mix `deps`, CocoaPods `Pods`) and copies small ignored configuration files (`.env*`, `config/*.key`, and local settings up to 64 KiB) using APFS `clonefile(2)` on macOS and reflink fallback via [clonetree](https://crates.io/crates/clonetree)
 
-   A workspace is a working copy of the project, so it gets everything the project has gitignored: build output, dependencies, `.env` files, keys and local or test databases. This is on purpose: projects need those files to build and test. `--skip-copy-ignored` leaves them all behind for a workspace with a specific reason to go without them, such as a clean-build check.
+   Logs, databases, caches, temporary files, build output and other large ignored files stay behind, and workon prints one line with the count and size of what it skipped. To copy extra ignored files or directories for one project, list them by project path in `~/.config/workon/config.toml`:
+
+   ```toml
+   [projects."~/projects/my-app"]
+   copy = ["target/debug", "data/seed.sqlite3"]
+   ```
+
+   `--skip-copy-ignored` leaves every gitignored file behind, including dependency trees, configuration files and any project `copy` entries.
 4. For Rails apps: creates isolated development and test databases and loads the schema into both
 5. If a setup step fails (a test database, schema load or migration, for any framework), says so and asks `Open it anyway? [Y/n]`; `n` removes the workspace
 6. Launches a Zellij session in the workspace
@@ -91,7 +98,7 @@ workon destroy fix-bug               # tear down, saving rescued work
 
 - `create` provisions the worktree (jj/git workspace, gitignored-file copy, Rails DB, mise) and prints its path to stdout. It does not start a session. `--json` prints `{ ws_id, path, dbs, failed_steps }`, and `skip_copy` (`{ entry, matched }` per path) when a skip list is set. A setup step that fails (a test database, schema load or migration) does not stop `create`: its error is printed, it is listed in `failed_steps`, and the last lines say the workspace is not ready and give the command that opens it anyway (`workon attach <ws_id>`). `create` then exits with status 3 and keeps the workspace.
 - `attach [REF]` opens an existing workspace and returns when the session quits — no teardown. `REF` is a ws_id, a `--name` nickname (given as stored or slugified), or a path; omit it to use the workspace the cwd is inside.
-- `destroy [REF]` bookmarks rescued work under `workon/<ws_id>` and removes the worktree. `--no-save` discards instead, and names the files that cannot be recovered afterwards. A new file too large to save is moved to `~/.worktrees/.kept/<ws_id>/` instead: in a jj workspace one over your `snapshot.max-new-file-size` (1 MiB by default), in a git worktree an untracked one over 1 MiB. workon never deletes that folder. When `destroy` keeps a workspace, the error says how to look at its files and how to delete it anyway. `--json` prints `{ ws_id, saved, dropped, kept }`. It refuses any path that isn't under `~/.worktrees`.
+- `destroy [REF]` bookmarks rescued work under `workon/<ws_id>` and removes the worktree. `--no-save` discards instead, and names the files that cannot be recovered afterwards. A new file too large to save is moved to `~/.worktrees/.kept/<ws_id>/` instead: in a jj workspace one over your `snapshot.max-new-file-size` (1 MiB by default), in a git worktree an untracked one over 1 MiB. workon never deletes that folder. When `destroy` keeps a workspace, the error says how to look at its files and how to delete it anyway. `--json` prints `{ ws_id, saved, dropped, kept }`. It accepts a workspace folder that was renamed or moved aside when its `.workon.json` records an original path under `~/.worktrees`, and refuses anything else outside `~/.worktrees`.
 - `list` shows workspaces whose project is at or under the cwd, plus any `stale` worktrees (a leaked `create` with no matching `destroy`), which are shown from anywhere. `--json` prints an array.
 - `exec [REF] -- COMMAND…` runs a command in a workspace, with the tool versions its session gets. Example: `workon exec fix-bug -- bin/rails console`.
 - `path [REF]` prints a workspace's directory. A process can't change its parent shell's directory, so to browse or hand-edit a workspace without a session, `cd` to the printed path:
@@ -146,7 +153,7 @@ Prefer not to keep a file around? Put `source <(COMPLETE=zsh workon)` directly i
 
 If a package manager installed `workon`'s shipped completion files into your shell's completion directory, subcommand and flag completion already works with no setup; the steps above add the live ws_id/nickname completion on top.
 
-Structure is inferred live from jj/git and the `~/.worktrees/<project>-<ws_id>` layout — there's no registry to go stale. The only persisted state is a small `.workon.json` inside each worktree recording what can't be inferred (the pinned base commit, the config, the nickname, the created DB); `rm -rf` on the worktree takes it with it.
+Structure is inferred live from jj/git and the `~/.worktrees/<project>-<ws_id>` layout — there's no registry to go stale. The only persisted state is a small `.workon.json` inside each worktree recording what can't be inferred (the workspace id and original path, the pinned base commit, the config, the nickname, the created DB); `rm -rf` on the worktree takes it with it.
 
 A workspace whose project directory has been deleted can't be removed with `destroy` (its structure is no longer inferable) — remove its `~/.worktrees/` directory by hand.
 
