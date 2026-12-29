@@ -117,12 +117,12 @@ fn provision(
     config: Option<&str>,
     vcs: &dyn Vcs,
 ) -> Result<Workspace> {
-    let entries = crate::copy_ignored::resolve(skip_copy_ignored, skip_copy)?;
+    let (entries, extra_copy) = crate::copy_ignored::resolve_for_project(skip_copy_ignored, skip_copy, project_dir)?;
     let ws = provision_copied(
         &discover::worktrees_dir()?,
         project_dir,
         project_name,
-        CopyIgnored { skip_all: skip_copy_ignored, entries: &entries },
+        CopyIgnored { skip_all: skip_copy_ignored, entries: &entries, extra_copy: &extra_copy },
         label,
         config,
         vcs,
@@ -154,7 +154,7 @@ fn provision_in(
         worktrees,
         project_dir,
         project_name,
-        CopyIgnored { skip_all: skip_copy_ignored, entries: &[] },
+        CopyIgnored { skip_all: skip_copy_ignored, entries: &[], extra_copy: &[] },
         label,
         config,
         vcs,
@@ -188,7 +188,7 @@ fn provision_copied(
 
         // The clone landed; check the cloned dependency trees against the
         // lockfiles the workspace's own commit holds (workon#6).
-        match crate::copy_ignored::copy_gitignored_files(project_dir, &ws_dir, copy.entries) {
+        match crate::copy_ignored::copy_gitignored_files(project_dir, &ws_dir, copy.entries, copy.extra_copy) {
             Ok(report) => {
                 skip_copy = report;
                 stale::warn_lockfile_drift(project_dir, &ws_dir);
@@ -1083,13 +1083,13 @@ mod tests {
     }
 
     /// For a SQLite Rails app (`adapter: sqlite3`), gitignored database files
-    /// under `storage/` are copied into the workspace by `copy_gitignored_files`
-    /// while `Rails::setup` returns an empty `Setup` (no server DB, no
-    /// `.env.test.local`). Migrations or server writes inside the workspace
-    /// touch `<ws_dir>/storage/development.sqlite3`, leaving the primary
-    /// checkout's `storage/development.sqlite3` untouched.
+    /// under `storage/` are skipped by default while `Rails::setup` returns an
+    /// empty `Setup` (no server DB, no `.env.test.local`). A project that opts
+    /// `storage` in via `[projects."<path>"].copy` gets isolated copies, and in
+    /// both cases writes inside the workspace leave the primary checkout's
+    /// `storage/development.sqlite3` untouched.
     #[test]
-    fn rails_sqlite_workspace_copies_db_files_and_isolates_workspace_writes() {
+    fn rails_sqlite_workspace_skips_db_files_by_default_and_isolates_workspace_writes() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = cloned_repo(tmp.path());
         std::fs::create_dir_all(repo.join("config")).unwrap();
@@ -1123,10 +1123,27 @@ mod tests {
 
         assert!(ws.resources.is_empty(), "sqlite3 creates no server DB resource");
         assert!(!ws.ws_dir.join(ENV_TEST_LOCAL).exists(), "sqlite3 writes no .env.test.local");
-        assert_eq!(std::fs::read_to_string(ws.ws_dir.join("storage/development.sqlite3")).unwrap(), "primary-dev-rows");
-        assert_eq!(std::fs::read_to_string(ws.ws_dir.join("storage/test.sqlite3")).unwrap(), "primary-test-rows");
+        assert!(!ws.ws_dir.join("storage/development.sqlite3").exists(), "sqlite DB is skipped by default");
+        assert!(!ws.ws_dir.join("storage/test.sqlite3").exists(), "sqlite test DB is skipped by default");
 
-        std::fs::write(ws.ws_dir.join("storage/development.sqlite3"), "workspace-migrated-rows").unwrap();
+        let opted = provision_copied(
+            &worktrees,
+            &repo,
+            "proj",
+            CopyIgnored { skip_all: false, entries: &[], extra_copy: &["storage".to_string()] },
+            None,
+            None,
+            &crate::vcs::GitBackend,
+            &provision::provisioners(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(opted.ws_dir.join("storage/development.sqlite3")).unwrap(),
+            "primary-dev-rows"
+        );
+        assert_eq!(std::fs::read_to_string(opted.ws_dir.join("storage/test.sqlite3")).unwrap(), "primary-test-rows");
+
+        std::fs::write(opted.ws_dir.join("storage/development.sqlite3"), "workspace-migrated-rows").unwrap();
         assert_eq!(
             std::fs::read_to_string(repo.join("storage/development.sqlite3")).unwrap(),
             "primary-dev-rows",
@@ -1688,12 +1705,12 @@ mod tests {
             .stderr(Stdio::null())
             .status()
             .unwrap();
-        std::fs::write(project.join(".gitignore"), "secret.key\nconfig/creds/\n").unwrap();
+        std::fs::write(project.join(".gitignore"), ".env\nconfig/credentials/\n").unwrap();
         std::fs::write(project.join("tracked.txt"), "hello").unwrap();
 
-        std::fs::write(project.join("secret.key"), "supersecret").unwrap();
-        std::fs::create_dir_all(project.join("config/creds")).unwrap();
-        std::fs::write(project.join("config/creds/master.key"), "key123").unwrap();
+        std::fs::write(project.join(".env"), "supersecret").unwrap();
+        std::fs::create_dir_all(project.join("config/credentials")).unwrap();
+        std::fs::write(project.join("config/credentials/master.key"), "key123").unwrap();
 
         Command::new("git")
             .args(["-C", &path_str(&project), "add", ".gitignore", "tracked.txt"])
@@ -1708,10 +1725,10 @@ mod tests {
             .status()
             .unwrap();
 
-        crate::copy_ignored::copy_gitignored_files(&project, &ws, &[]).unwrap();
+        crate::copy_ignored::copy_gitignored_files(&project, &ws, &[], &[]).unwrap();
 
-        assert_eq!(std::fs::read_to_string(ws.join("secret.key")).unwrap(), "supersecret");
-        assert_eq!(std::fs::read_to_string(ws.join("config/creds/master.key")).unwrap(), "key123");
+        assert_eq!(std::fs::read_to_string(ws.join(".env")).unwrap(), "supersecret");
+        assert_eq!(std::fs::read_to_string(ws.join("config/credentials/master.key")).unwrap(), "key123");
     }
 
     #[test]
@@ -1728,8 +1745,8 @@ mod tests {
             .stderr(Stdio::null())
             .status()
             .unwrap();
-        std::fs::write(project.join(".gitignore"), ".jj/\nsecret.key\n").unwrap();
-        std::fs::write(project.join("secret.key"), "keep").unwrap();
+        std::fs::write(project.join(".gitignore"), ".jj/\n.env\n").unwrap();
+        std::fs::write(project.join(".env"), "keep").unwrap();
         std::fs::create_dir_all(project.join(".jj/repo")).unwrap();
         std::fs::write(project.join(".jj/repo/store"), "corrupt").unwrap();
 
@@ -1746,9 +1763,9 @@ mod tests {
             .status()
             .unwrap();
 
-        crate::copy_ignored::copy_gitignored_files(&project, &ws, &[]).unwrap();
+        crate::copy_ignored::copy_gitignored_files(&project, &ws, &[], &[]).unwrap();
 
-        assert_eq!(std::fs::read_to_string(ws.join("secret.key")).unwrap(), "keep");
+        assert_eq!(std::fs::read_to_string(ws.join(".env")).unwrap(), "keep");
         assert!(!ws.join(".jj").exists(), ".jj/ should not be copied");
     }
 
@@ -1766,8 +1783,8 @@ mod tests {
             .stderr(Stdio::null())
             .status()
             .unwrap();
-        std::fs::write(project.join(".gitignore"), "*.key\n").unwrap();
-        std::fs::write(project.join("secret.key"), "from_project").unwrap();
+        std::fs::write(project.join(".gitignore"), ".env\n").unwrap();
+        std::fs::write(project.join(".env"), "from_project").unwrap();
 
         Command::new("git")
             .args(["-C", &path_str(&project), "add", ".gitignore"])
@@ -1782,11 +1799,11 @@ mod tests {
             .status()
             .unwrap();
 
-        std::fs::write(ws.join("secret.key"), "already_here").unwrap();
+        std::fs::write(ws.join(".env"), "already_here").unwrap();
 
-        crate::copy_ignored::copy_gitignored_files(&project, &ws, &[]).unwrap();
+        crate::copy_ignored::copy_gitignored_files(&project, &ws, &[], &[]).unwrap();
 
-        assert_eq!(std::fs::read_to_string(ws.join("secret.key")).unwrap(), "already_here");
+        assert_eq!(std::fs::read_to_string(ws.join(".env")).unwrap(), "already_here");
     }
 
     #[test]
@@ -1803,12 +1820,12 @@ mod tests {
             .stderr(Stdio::null())
             .status()
             .unwrap();
-        std::fs::write(project.join(".gitignore"), "build/\nsecret.key\n").unwrap();
+        std::fs::write(project.join(".gitignore"), "node_modules/\n.env\n").unwrap();
         std::fs::write(project.join("tracked.txt"), "hello").unwrap();
-        std::fs::write(project.join("secret.key"), "root_file").unwrap();
-        std::fs::create_dir_all(project.join("build/sub")).unwrap();
-        std::fs::write(project.join("build/out.o"), "compiled").unwrap();
-        std::fs::write(project.join("build/sub/lib.a"), "archive").unwrap();
+        std::fs::write(project.join(".env"), "root_file").unwrap();
+        std::fs::create_dir_all(project.join("node_modules/sub")).unwrap();
+        std::fs::write(project.join("node_modules/index.js"), "compiled").unwrap();
+        std::fs::write(project.join("node_modules/sub/lib.js"), "archive").unwrap();
 
         Command::new("git")
             .args(["-C", &path_str(&project), "add", ".gitignore", "tracked.txt"])
@@ -1823,17 +1840,16 @@ mod tests {
             .status()
             .unwrap();
 
-        crate::copy_ignored::copy_gitignored_files(&project, &ws, &[]).unwrap();
+        crate::copy_ignored::copy_gitignored_files(&project, &ws, &[], &[]).unwrap();
 
-        assert_eq!(std::fs::read_to_string(ws.join("secret.key")).unwrap(), "root_file");
-        assert_eq!(std::fs::read_to_string(ws.join("build/out.o")).unwrap(), "compiled");
-        assert_eq!(std::fs::read_to_string(ws.join("build/sub/lib.a")).unwrap(), "archive");
+        assert_eq!(std::fs::read_to_string(ws.join(".env")).unwrap(), "root_file");
+        assert_eq!(std::fs::read_to_string(ws.join("node_modules/index.js")).unwrap(), "compiled");
+        assert_eq!(std::fs::read_to_string(ws.join("node_modules/sub/lib.js")).unwrap(), "archive");
     }
 
     /// workon#6: generated build output (`public/packs-test`) is stale
     /// against the commit the workspace checked out and regenerated by the
-    /// next build, so the clone skips it; a lookalike directory name is still
-    /// cloned.
+    /// next build, so the clone skips it while cloning `node_modules`.
     #[test]
     fn copy_gitignored_files_skips_stale_build_output() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1870,10 +1886,10 @@ mod tests {
             .status()
             .unwrap();
 
-        crate::copy_ignored::copy_gitignored_files(&project, &ws, &[]).unwrap();
+        crate::copy_ignored::copy_gitignored_files(&project, &ws, &[], &[]).unwrap();
 
         assert_eq!(std::fs::read_to_string(ws.join("node_modules/leftpad/index.js")).unwrap(), "module.exports = {}\n");
-        assert_eq!(std::fs::read_to_string(ws.join("build-output/local.sh")).unwrap(), "echo hi\n");
+        assert!(!ws.join("build-output").exists(), "unlisted build output stays behind by default");
         assert!(!ws.join("public/packs-test").exists(), "stale build output must not be cloned");
     }
 
@@ -1891,10 +1907,10 @@ mod tests {
             .stderr(Stdio::null())
             .status()
             .unwrap();
-        std::fs::write(project.join(".gitignore"), "config/creds/\n").unwrap();
-        std::fs::create_dir_all(project.join("config/creds")).unwrap();
+        std::fs::write(project.join(".gitignore"), "config/credentials/\n").unwrap();
+        std::fs::create_dir_all(project.join("config/credentials")).unwrap();
         std::fs::write(project.join("config/settings.toml"), "tracked").unwrap();
-        std::fs::write(project.join("config/creds/secret.key"), "hidden").unwrap();
+        std::fs::write(project.join("config/credentials/secret.key"), "hidden").unwrap();
 
         Command::new("git")
             .args(["-C", &path_str(&project), "add", ".gitignore", "config/settings.toml"])
@@ -1912,9 +1928,9 @@ mod tests {
         std::fs::create_dir_all(ws.join("config")).unwrap();
         std::fs::write(ws.join("config/settings.toml"), "tracked").unwrap();
 
-        crate::copy_ignored::copy_gitignored_files(&project, &ws, &[]).unwrap();
+        crate::copy_ignored::copy_gitignored_files(&project, &ws, &[], &[]).unwrap();
 
-        assert_eq!(std::fs::read_to_string(ws.join("config/creds/secret.key")).unwrap(), "hidden");
+        assert_eq!(std::fs::read_to_string(ws.join("config/credentials/secret.key")).unwrap(), "hidden");
         assert_eq!(std::fs::read_to_string(ws.join("config/settings.toml")).unwrap(), "tracked");
     }
 
@@ -1974,7 +1990,7 @@ mod tests {
         std::fs::create_dir_all(ws.join("vendor")).unwrap();
         std::fs::write(ws.join("vendor/tracked.txt"), "tracked").unwrap();
 
-        crate::copy_ignored::copy_gitignored_files(&project, &ws, &[]).unwrap();
+        crate::copy_ignored::copy_gitignored_files(&project, &ws, &[], &[]).unwrap();
 
         assert!(
             ws.join("vendor/bundle/gems/some_gem-abc123/lib.rb").exists(),
@@ -2004,10 +2020,10 @@ mod tests {
             .stderr(Stdio::null())
             .status()
             .unwrap();
-        std::fs::write(project.join(".gitignore"), "a.key\nb.key\nc.key\n").unwrap();
-        std::fs::write(project.join("a.key"), "a").unwrap();
-        std::fs::write(project.join("b.key"), "b").unwrap();
-        std::fs::write(project.join("c.key"), "c").unwrap();
+        std::fs::write(project.join(".gitignore"), ".env\n.env.a\n.env.b\n").unwrap();
+        std::fs::write(project.join(".env"), "a").unwrap();
+        std::fs::write(project.join(".env.a"), "b").unwrap();
+        std::fs::write(project.join(".env.b"), "c").unwrap();
 
         Command::new("git")
             .args(["-C", &path_str(&project), "add", ".gitignore"])
@@ -2028,9 +2044,9 @@ mod tests {
         let files = crate::copy_ignored::enumerate_gitignored_files(&project).unwrap();
         crate::copy_ignored::do_copy_files(&project, &ws, &files, &cancelled, &silent, &[]);
 
-        assert!(!ws.join("a.key").exists(), "no files should be copied when cancelled");
-        assert!(!ws.join("b.key").exists());
-        assert!(!ws.join("c.key").exists());
+        assert!(!ws.join(".env").exists(), "no files should be copied when cancelled");
+        assert!(!ws.join(".env.a").exists());
+        assert!(!ws.join(".env.b").exists());
     }
 
     #[test]
@@ -2049,8 +2065,8 @@ mod tests {
             .stderr(Stdio::null())
             .status()
             .unwrap();
-        std::fs::write(project.join(".gitignore"), "secret.key\n").unwrap();
-        std::fs::write(project.join("secret.key"), "value").unwrap();
+        std::fs::write(project.join(".gitignore"), ".env\n").unwrap();
+        std::fs::write(project.join(".env"), "value").unwrap();
 
         Command::new("git")
             .args(["-C", &path_str(&project), "add", ".gitignore"])
@@ -2070,7 +2086,7 @@ mod tests {
         let files = crate::copy_ignored::enumerate_gitignored_files(&project).unwrap();
         crate::copy_ignored::do_copy_files(&project, &ws, &files, &cancelled, &silent, &[]);
 
-        assert_eq!(std::fs::read_to_string(ws.join("secret.key")).unwrap(), "value");
+        assert_eq!(std::fs::read_to_string(ws.join(".env")).unwrap(), "value");
     }
 
     #[test]
@@ -2114,9 +2130,9 @@ mod tests {
         std::fs::write(ws.join("src.txt"), "code").unwrap();
         std::fs::create_dir_all(ws.join(".jj/working_copy")).unwrap();
 
-        crate::copy_ignored::copy_gitignored_files(&project, &ws, &[]).unwrap();
+        crate::copy_ignored::copy_gitignored_files(&project, &ws, &[], &[]).unwrap();
 
-        assert_eq!(std::fs::read_to_string(ws.join("target/debug/app")).unwrap(), "binary");
+        assert!(!ws.join("target").exists(), "build output stays behind by default");
         assert_eq!(std::fs::read_to_string(ws.join(".env")).unwrap(), "SECRET=123");
     }
 }

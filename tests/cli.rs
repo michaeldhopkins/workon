@@ -197,7 +197,7 @@ fn create_trusts_the_worktree_in_claude_json() {
     assert_eq!(claude["projects"][path]["hasTrustDialogAccepted"], serde_json::Value::Bool(true), "{claude}");
 }
 
-/// `workon create` copies the project's gitignored files into the worktree and
+/// `workon create` copies the project's allowed gitignored files into the worktree and
 /// says what it did on stderr: the up-front notice (no time estimate for a
 /// handful of files), a warning per file or nested repo it could not copy, and
 /// a summary counting what was cloned whole and what was copied one by one.
@@ -210,6 +210,10 @@ fn create_reports_the_gitignored_files_it_copies() {
     let world = World::new();
     let proj = world
         .project(&[(".gitignore", ".env\nconfig/*.key\nconfig/gem/\nconfig/bad/\n"), ("config/app.yml", "tracked\n")]);
+    write_workon_config(
+        &world,
+        &format!("[projects.{:?}]\ncopy = [\"config/gem\", \"config/bad\"]\n", proj.display().to_string()),
+    );
 
     std::fs::write(proj.join(".env"), "SECRET=1\n").unwrap();
     std::fs::write(proj.join("config/master.key"), "key\n").unwrap();
@@ -238,7 +242,7 @@ fn create_reports_the_gitignored_files_it_copies() {
     if can_fail {
         assert!(stderr.contains("Warning: could not copy config/locked.key"), "{stderr}");
         assert!(stderr.contains("Warning: could not clone dir config/bad"), "{stderr}");
-        assert!(stderr.contains("Cloned 5 gitignored files (1 dirs cloned, 2 copied individually)"), "{stderr}");
+        assert!(stderr.contains("Cloned 5 gitignored files (0 dirs cloned, 3 copied individually)"), "{stderr}");
     }
 }
 
@@ -266,7 +270,13 @@ fn create_skip_copy_reports_flag_and_config_entries() {
     ignored_file(&proj, "target2/app", "yes");
     ignored_file(&proj, "build/out.o", "object");
     ignored_file(&proj, "build/sub/lib.a", "archive");
-    write_workon_config(&world, "skip_copy = [\"target\", \"also-missing\"]\n");
+    write_workon_config(
+        &world,
+        &format!(
+            "skip_copy = [\"target\", \"also-missing\"]\n\n[projects.{:?}]\ncopy = [\"secret.key\", \"target\", \"target2\", \"build\"]\n",
+            proj.display().to_string()
+        ),
+    );
 
     let output = world
         .workon(&proj)
@@ -388,25 +398,25 @@ fn create_skip_copy_ignored_still_skips_everything() {
     assert!(!stderr.contains("matched no gitignored file"), "{stderr}");
 }
 
-/// A missing skip list is an empty list: the copy runs and the gitignored file
+/// A missing skip list is an empty list: the copy runs and the gitignored config file
 /// arrives. An unreadable one is an error, and the copy does not start.
 #[test]
 fn an_unreadable_skip_list_stops_the_copy_and_a_missing_one_does_not() {
     let world = World::new();
-    let proj = world.project(&[(".gitignore", "secret.key\n")]);
-    ignored_file(&proj, "secret.key", "hidden");
+    let proj = world.project(&[(".gitignore", ".env\n")]);
+    ignored_file(&proj, ".env", "hidden");
     assert!(!world.home().join(".config/workon/config.toml").exists());
     let output = world.workon(&proj).args(["create", "--json"]).output().unwrap();
     assert!(output.status.success(), "{output:?}");
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let ws = PathBuf::from(report["path"].as_str().unwrap());
-    assert_eq!(std::fs::read_to_string(ws.join("secret.key")).unwrap(), "hidden");
+    assert_eq!(std::fs::read_to_string(ws.join(".env")).unwrap(), "hidden");
 
     use std::os::unix::fs::PermissionsExt;
     let world = World::new();
-    let proj = world.project(&[(".gitignore", "secret.key\n")]);
-    ignored_file(&proj, "secret.key", "hidden");
-    write_workon_config(&world, "skip_copy = [\"secret.key\"]\n");
+    let proj = world.project(&[(".gitignore", ".env\n")]);
+    ignored_file(&proj, ".env", "hidden");
+    write_workon_config(&world, "skip_copy = [\".env\"]\n");
     let config = world.home().join(".config/workon/config.toml");
     std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o000)).unwrap();
     let output = world.workon(&proj).args(["create", "--json"]).output().unwrap();
@@ -422,52 +432,52 @@ fn an_unreadable_skip_list_stops_the_copy_and_a_missing_one_does_not() {
 #[test]
 fn create_counts_only_the_gitignored_files_it_keeps() {
     let world = World::new();
-    let proj = world.project(&[(".gitignore", "secret.key\nother.key\nnotes.txt\n")]);
-    ignored_file(&proj, "secret.key", "hidden");
-    ignored_file(&proj, "other.key", "kept");
-    ignored_file(&proj, "notes.txt", "note");
+    let proj = world.project(&[(".gitignore", ".env.secret\n.env.local\n.env\n")]);
+    ignored_file(&proj, ".env.secret", "hidden");
+    ignored_file(&proj, ".env.local", "kept");
+    ignored_file(&proj, ".env", "note");
 
-    let output = world.workon(&proj).args(["create", "--json", "--skip-copy", "secret.key"]).output().unwrap();
+    let output = world.workon(&proj).args(["create", "--json", "--skip-copy", ".env.secret"]).output().unwrap();
     assert!(output.status.success(), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let ws = PathBuf::from(report["path"].as_str().unwrap());
-    assert!(!ws.join("secret.key").exists(), "the skipped file stays behind");
-    assert_eq!(std::fs::read_to_string(ws.join("other.key")).unwrap(), "kept");
-    assert_eq!(std::fs::read_to_string(ws.join("notes.txt")).unwrap(), "note");
+    assert!(!ws.join(".env.secret").exists(), "the skipped file stays behind");
+    assert_eq!(std::fs::read_to_string(ws.join(".env.local")).unwrap(), "kept");
+    assert_eq!(std::fs::read_to_string(ws.join(".env")).unwrap(), "note");
     assert!(stderr.contains("Cloning 2 gitignored files (skip with --skip-copy-ignored)..."), "{stderr}");
-    assert!(stderr.contains("Cloned 2 gitignored files (2 dirs cloned, 0 copied individually)"), "{stderr}");
+    assert!(stderr.contains("Cloned 2 gitignored files (0 dirs cloned, 2 copied individually)"), "{stderr}");
 }
 
 /// Skipping a whole ignored tree copies nothing, and the clone notice stays quiet.
 #[test]
 fn skipping_a_whole_tree_does_not_announce_a_clone() {
     let world = World::new();
-    let proj = world.project(&[(".gitignore", "cache/\n")]);
-    ignored_file(&proj, "cache/secret.txt", "no\n");
+    let proj = world.project(&[(".gitignore", "node_modules/\n")]);
+    ignored_file(&proj, "node_modules/pkg/index.js", "no\n");
 
-    let output = world.workon(&proj).args(["create", "--json", "--skip-copy", "cache"]).output().unwrap();
+    let output = world.workon(&proj).args(["create", "--json", "--skip-copy", "node_modules"]).output().unwrap();
     assert!(output.status.success(), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let ws = PathBuf::from(report["path"].as_str().unwrap());
-    assert!(!ws.join("cache").exists(), "the skipped tree stays behind: {stderr}");
+    assert!(!ws.join("node_modules").exists(), "the skipped tree stays behind: {stderr}");
     assert!(!stderr.contains("Cloning ") && !stderr.contains("Cloned "), "{stderr}");
-    assert_eq!(report["skip_copy"], serde_json::json!([{"entry": "cache", "matched": true}]));
+    assert_eq!(report["skip_copy"], serde_json::json!([{"entry": "node_modules", "matched": true}]));
 }
 
-/// workon#6: `workon create` used to clone build output (`public/packs-test`) that no longer matched the commit the workspace checked out. The
-/// clone now skips every Rails asset-output dir, while the sibling content a
-/// workspace does want (`public/uploads`, `node_modules`) still arrives.
+/// workon#6: `workon create` skips stale build output (`public/packs-test`), logs,
+/// caches, and non-config uploads, while copying dependency trees and small config files.
 #[test]
 fn create_skips_stale_build_output_and_keeps_its_siblings() {
     let world = World::new();
     let proj = world.project(&[
-        (".gitignore", "node_modules/\npublic/packs-test/\npublic/uploads/\nlog/*\ntmp/cache/\n"),
+        (".gitignore", "node_modules/\n.env\npublic/packs-test/\npublic/uploads/\nlog/*\ntmp/cache/\n"),
         ("public/robots.txt", "tracked\n"),
     ]);
     for (rel, body) in [
         ("node_modules/leftpad/index.js", "module.exports = {}\n"),
+        (".env", "APP_ENV=dev\n"),
         ("public/packs-test/js/manifest.js", "{}\n"),
         ("log/test.log.0", "old log\n"),
         ("tmp/cache/bootsnap/x.bin", "cache\n"),
@@ -488,32 +498,29 @@ fn create_skips_stale_build_output_and_keeps_its_siblings() {
     );
 
     assert!(ws.join("node_modules/leftpad/index.js").is_file(), "dependencies are cloned: {stderr}");
-    assert!(ws.join("public/uploads/avatar.png").is_file(), "sibling content is cloned: {stderr}");
+    assert!(ws.join(".env").is_file(), "small config is copied: {stderr}");
     assert!(!ws.join("public/packs-test").exists(), "stale build output must not be cloned");
     assert!(!ws.join("log/test.log.0").exists(), "log files must not be cloned");
     assert!(!ws.join("tmp/cache").exists(), "tmp/cache must not be cloned");
-    // Only the two kept files are counted, and only the dependency dir is
-    // cloned whole: `public` already exists in the workspace (it is tracked),
-    // so the upload is copied individually.
+    assert!(!ws.join("public/uploads/avatar.png").exists(), "uploads must not be cloned by default");
     assert!(stderr.contains("Cloning 2 gitignored files (skip with --skip-copy-ignored)..."), "{stderr}");
     assert!(stderr.contains("Cloned 2 gitignored files (1 dirs cloned, 1 copied individually)"), "{stderr}");
 }
 
-/// `.scratch/` holds local throwaway checkouts and scratch data (such as a nested repo
-/// under `.scratch/old-checkout`): never clone it into a new workspace, while
-/// keeping lookalike directories such as `.scratch-old/`.
+/// `.scratch/` holds local throwaway checkouts and scratch data (including a nested
+/// `node_modules` inside `.scratch/old-checkout`): never clone it into a new workspace.
 #[test]
 fn create_skips_scratch_dir_and_keeps_lookalikes() {
     let world = World::new();
-    let proj = world.project(&[(".gitignore", ".scratch/\n.scratch-old/\n")]);
+    let proj = world.project(&[(".gitignore", ".scratch/\nnode_modules/\n")]);
     let nested = proj.join(".scratch/old-checkout");
     std::fs::create_dir_all(&nested).unwrap();
     let status = std::process::Command::new("git").args(["init", "-q"]).current_dir(&nested).status().unwrap();
     assert!(status.success(), "git init in nested scratch repo");
     std::fs::write(nested.join("big.bin"), "stale\n").unwrap();
     std::fs::write(proj.join(".scratch/notes.txt"), "local\n").unwrap();
-    std::fs::create_dir_all(proj.join(".scratch-old")).unwrap();
-    std::fs::write(proj.join(".scratch-old/keep.txt"), "keep\n").unwrap();
+    ignored_file(&proj, ".scratch/sub/node_modules/pkg/index.js", "ignored\n");
+    ignored_file(&proj, "node_modules/pkg/index.js", "keep\n");
 
     let output = world.workon(&proj).args(["create", "--json"]).output().unwrap();
     assert!(output.status.success(), "{output:?}");
@@ -525,7 +532,7 @@ fn create_skips_scratch_dir_and_keeps_lookalikes() {
     );
 
     assert!(!ws.join(".scratch").exists(), ".scratch/ must not be cloned: {stderr}");
-    assert!(ws.join(".scratch-old/keep.txt").is_file(), "lookalike .scratch-old/ must still be cloned: {stderr}");
+    assert!(ws.join("node_modules/pkg/index.js").is_file(), "root node_modules must still be cloned: {stderr}");
 }
 
 /// workon#6: node_modules installed from the project's current lockfile are

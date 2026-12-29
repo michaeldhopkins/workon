@@ -1,22 +1,11 @@
-//! What a new workspace must not inherit from the project's gitignored files.
+//! Lockfile-drift checks for dependency trees cloned into a new workspace.
 //!
-//! `workon create` clones the project's ignored files into the fresh worktree
-//! so a workspace starts warm. Two kinds of that content (workon#6) go stale
-//! against the commit the workspace checked out: dependency trees installed
-//! from the project's *current* lockfile — `node_modules` — and the Rails
-//! asset build output — `public/packs-test` and its siblings — which the next
-//! build regenerates anyway. The trees are still cloned (that is usually the
-//! point), but a tree whose lockfile hash no longer matches the workspace's
-//! own gets one clear warning line naming the reinstall; the output is never
-//! cloned. Rails' `tmp/cache` (bootsnap's entries are keyed by path, so a
-//! copy never hits), `.scratch/` (local scratch checkouts and throwaway data),
-//! and the files under `log/` are never cloned either.
+//! `workon create` clones installed dependency trees (`node_modules`, …) from
+//! the project into the fresh worktree so a workspace starts warm. When the
+//! tree was installed from a lockfile that differs from the workspace's own
+//! commit (workon#6), workon prints one warning line naming the reinstall.
 
 use std::path::Path;
-
-/// Generated output and local scratch dirs that are never cloned into a new
-/// workspace. Matched on whole path components (see [`inside`]).
-const STALE_OUTPUT: &[&str] = &["public/assets", "public/packs", "public/packs-test", "tmp/cache", ".scratch"];
 
 /// The lockfiles whose dependency trees workon clones: the lockfile, the
 /// directory the installed tree lives in (a warning is worth giving only when
@@ -28,34 +17,6 @@ const LOCKFILES: &[(&str, &str, &str)] = &[
     ("yarn.lock", "node_modules", "yarn install"),
     ("pnpm-lock.yaml", "node_modules", "pnpm install"),
 ];
-
-/// Whether `path` is `dir` itself or something inside it, on whole path
-/// components: `public/packs-test` is not inside `public/packs`.
-fn inside(dir: &str, path: &str) -> bool {
-    path.strip_prefix(dir).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-}
-
-/// Whether `path` is a log file directly under `log/`: `development.log`,
-/// `test.log`, and rotated copies such as `test.log.0`. A new workspace's
-/// first run writes its own, and a Rails project's `test.log.0` alone is
-/// 100 MB per workspace (a few hundred workspaces held 33 GB of logs).
-fn is_log_file(path: &str) -> bool {
-    path.strip_prefix("log/")
-        .is_some_and(|name| !name.contains('/') && (name.ends_with(".log") || name.contains(".log.")))
-}
-
-/// Whether a gitignored path is generated output ([`STALE_OUTPUT`], or a log
-/// file): not something to clone into a workspace checked out at another
-/// commit.
-fn is_stale_output(path: &str) -> bool {
-    STALE_OUTPUT.iter().any(|dir| inside(dir, path)) || is_log_file(path)
-}
-
-/// The cloneable subset of the gitignored file list: generated build output
-/// dropped, everything else kept, order preserved.
-pub(crate) fn without_stale_output(files: &[String]) -> Vec<String> {
-    files.iter().filter(|f| !is_stale_output(f)).cloned().collect()
-}
 
 /// What the drift check says about one lockfile: the cloned dependency tree
 /// can no longer match what the workspace's build expects.
@@ -160,76 +121,6 @@ mod tests {
             std::fs::write(path, body).expect("the file");
         }
         root
-    }
-
-    /// The component match the skip is built on: a path is inside a dir, or is
-    /// the dir itself, but a name that merely starts the same is another dir.
-    #[test]
-    fn inside_matches_whole_components_only() {
-        for (dir, path, expected) in [
-            ("public/packs-test", "public/packs-test", true),
-            ("public/packs-test", "public/packs-test/js/manifest.js", true),
-            ("public/packs", "public/packs-old/x", false),
-            ("public/assets", "public/assets-old/x", false),
-            ("public/packs", "public/packs-test/x", false),
-        ] {
-            assert_eq!(inside(dir, path), expected, "inside({dir:?}, {path:?})");
-        }
-    }
-
-    /// The regression from workon#6: `public/packs-test` and its siblings are
-    /// dropped from the clone; lookalike directory names and content a
-    /// workspace wants to keep are not.
-    #[test]
-    fn without_stale_output_drops_generated_output_and_keeps_lookalikes() {
-        let files: Vec<String> = [
-            "node_modules/leftpad/index.js",
-            "public/packs-test/js/manifest.js",
-            "public/packs/js/manifest.js",
-            "public/assets/.sprockets-manifest.json",
-            "tmp/cache/bootsnap-test.bin",
-            "tmp/cache/assets/sprockets/x",
-            ".scratch",
-            ".scratch/old-checkout",
-            ".scratch/notes.txt",
-            "log/test.log",
-            "log/test.log.0",
-            "log/development.log",
-            "build/out.o",
-            "public/packs-old/keep.js",
-            "public/uploads/avatar.png",
-            "tmp/pids/server.pid",
-            "tmp/cache-old/keep.bin",
-            ".scratch-old/keep.txt",
-            "sub/.scratch/keep.txt",
-            "log/keep.txt",
-            "log/logic.rb",
-            "log/archive/old.log",
-            "src/log/test.log",
-            ".env",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        let expected: Vec<String> = [
-            "node_modules/leftpad/index.js",
-            "build/out.o",
-            "public/packs-old/keep.js",
-            "public/uploads/avatar.png",
-            "tmp/pids/server.pid",
-            "tmp/cache-old/keep.bin",
-            ".scratch-old/keep.txt",
-            "sub/.scratch/keep.txt",
-            "log/keep.txt",
-            "log/logic.rb",
-            "log/archive/old.log",
-            "src/log/test.log",
-            ".env",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        assert_eq!(without_stale_output(&files), expected);
     }
 
     const LOCK_A: &str = "{\"lockfileVersion\":3,\"packages\":\"a\"}";
@@ -345,56 +236,7 @@ mod tests {
         }
     }
 
-    /// Stale-output dirs, lookalikes that must be kept, and dirs whose
-    /// contents a workspace does want.
-    const POOL: &[&str] = &[
-        "build",
-        "dist",
-        "tmp",
-        "public/assets",
-        "public/packs",
-        "public/packs-test",
-        "public/packs-old",
-        "public/assets-old",
-        "public",
-        "public/uploads",
-        "tmp/cache",
-        "tmp/cache-old",
-        ".scratch",
-        ".scratch-old",
-        "log",
-        "src",
-        "app",
-        "node_modules",
-        "vendor",
-        "deps",
-        ".venv",
-        "target",
-    ];
-
     proptest::proptest! {
-        /// A path is dropped from the clone exactly when it sits inside one
-        /// of the stale-output dirs, on whole components — a lookalike
-        /// (`public/packs-old`) and anything else is kept. (Regression, workon#6:
-        /// `public/packs-test` used to be cloned into new workspaces, stale
-        /// against the workspace's own commit.)
-        #[test]
-        fn a_path_is_dropped_exactly_when_it_sits_inside_a_stale_output_dir(
-            i in 0..POOL.len(),
-            deeper in proptest::collection::vec("[a-z0-9-]{1,10}", 0..3),
-        ) {
-            let prefix = POOL[i];
-            let mut path = prefix.to_string();
-            for part in &deeper {
-                path.push('/');
-                path.push_str(part);
-            }
-            proptest::prop_assert_eq!(is_stale_output(&path), STALE_OUTPUT.contains(&prefix), "path: {}", path);
-            let all = vec![path.clone(), "node_modules/leftpad/index.js".to_string()];
-            let expected: Vec<String> = all.iter().filter(|f| !is_stale_output(f)).cloned().collect();
-            proptest::prop_assert_eq!(without_stale_output(&all), expected);
-        }
-
         /// The drift check fires exactly when the cloned tree cannot match the
         /// workspace: the lockfile hashes differ, or the workspace has no
         /// lockfile at all. (Regression, workon#6: node_modules installed from

@@ -69,6 +69,12 @@ owed = []
   "a_sqlite_file_needs_isolation_exactly_when_a_url_is_not_sqlite",
   "a_rails_gem_is_the_word_rails_in_quotes",
 ]
+"src/copy_policy.rs" = [
+  "config_files_above_the_size_limit_are_always_skipped",
+  "paths_under_excluded_ancestors_are_never_admitted_by_default",
+  "explicit_project_copy_admits_any_covered_path_unless_skipped",
+  "project_config_round_trips_valid_entries_and_rejects_relative_or_dotdot",
+]
 "src/skip_copy.rs" = [
   "an_entry_covers_its_path_and_children_not_a_longer_name",
   "cleaning_drops_dot_and_a_trailing_slash_and_refuses_dotdot",
@@ -76,7 +82,6 @@ owed = []
 ]
 "src/spawn_retry.rs" = ["only_etxtbusy_reads_as_a_busy_executable"]
 "src/stale.rs" = [
-  "a_path_is_dropped_exactly_when_it_sits_inside_a_stale_output_dir",
   "drift_fires_exactly_when_the_lockfiles_differ_or_the_workspace_lacks_one",
   "a_warning_needs_a_copied_tree_and_then_the_lockfile_drift",
 ]
@@ -130,7 +135,8 @@ owed = []
 "src/teardown_words.rs" = "prints what destroy says and reads the answer to the save prompt from stdin"
 "src/resolve.rs" = "reads the current directory and the repository root"
 "src/session.rs" = "drives zellij and ps; its parsers (parse_descendants, anchored_server_pattern) are fuzzed by ps_tree and encoders"
-"src/copy_ignored.rs" = "copies gitignored files into a workspace; which paths to leave out is decided in skip_copy"
+"src/copy_ignored.rs" = "copies gitignored files into a workspace; which paths to copy or skip is decided in copy_policy and skip_copy"
+"src/copy_ignored/plan.rs" = "builds the copy plan against the filesystem and measures skipped files"
 "src/copy_ignored/walk.rs" = "walks a directory that holds a skip entry and copies each remaining child"
 "src/trust.rs" = "reads and writes the trust manifest and the configs it hashes"
 "src/vcs/git.rs" = "runs git"

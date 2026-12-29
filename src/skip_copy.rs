@@ -71,6 +71,7 @@ pub(crate) fn combine(flag: &[String], config: &[String]) -> Result<Vec<Entry>> 
 }
 
 /// Files the copy keeps: those no entry covers. Order stays as given.
+#[cfg(test)]
 pub(crate) fn without_skipped(files: &[String], entries: &[Entry]) -> Vec<String> {
     files.iter().filter(|file| !entries.iter().any(|entry| covers(&entry.path, file))).cloned().collect()
 }
@@ -96,19 +97,9 @@ pub(crate) fn flag_warnings(entries: &[Entry], hits: &[SkipHit]) -> Vec<String> 
 }
 
 /// `skip_copy` from the global workon config. An empty file is an empty list.
+#[cfg(test)]
 pub(crate) fn parse_config(text: &str) -> Result<Vec<String>> {
-    if text.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    let file: ConfigFile = toml::from_str(text).map_err(|err| anyhow::anyhow!("workon config: {err}"))?;
-    Ok(file.skip_copy)
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConfigFile {
-    #[serde(default)]
-    skip_copy: Vec<String>,
+    Ok(crate::copy_policy::parse_config(text)?.skip_copy)
 }
 
 #[cfg(test)]

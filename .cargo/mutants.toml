@@ -50,7 +50,7 @@ exclude_re = [
     # symlink_file. Mutation runs build on Linux and macOS, where it is never
     # compiled, so replacing it with Ok(()) reads MISSED. The Unix body is
     # mutated and caught by the copy tests. Move the line if the function moves.
-    '^src/copy_ignored\.rs:385:.*replace place_symlink -> ',
+    '^src/copy_ignored\.rs:403:.*replace place_symlink -> ',
     # With `||` the staged diff is also hashed when nothing is staged, where it
     # is empty: a constant in a value only ever compared with itself. Move the
     # line if the function moves.

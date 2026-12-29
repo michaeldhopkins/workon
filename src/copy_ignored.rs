@@ -1,9 +1,13 @@
-//! Copy of a project's gitignored files into a new workspace.
+//! Copy of a project's needed gitignored files into a new workspace.
 //!
-//! Lines under `.jj/` are dropped before the skip list is applied, and a file
-//! that already exists in the workspace is left alone. That is what keeps the
-//! workspace's own `.jj` and `.git` as the VCS wrote them. The skip list only
-//! removes paths from what this copy would otherwise bring across.
+//! By default, only installed dependency trees and small configuration files
+//! (`copy_policy`) are copied; everything else is left behind and reported in
+//! one skipped line with a count and size. A project that needs more lists
+//! paths under `[projects."<path>"].copy` in `~/.config/workon/config.toml`.
+//!
+//! Lines under `.jj/` are dropped before classification, and a file or
+//! directory that already exists in the workspace is left alone (preserving
+//! `.jj`, `.git`, and tracked directories).
 //!
 //! A directory that holds a skip entry is walked once. Each child is left out
 //! when an entry names it, entered when it is a real directory with an entry
@@ -52,33 +56,50 @@ fn take_warnings() -> Vec<String> {
 use anyhow::{bail, Context, Result};
 use vcs_runner::run_git_utf8;
 
+use crate::copy_policy::{self, CopyConfig};
 use crate::skip_copy::{self, Entry, SkipHit};
 
+mod plan;
 mod walk;
 
 /// What `provision` asks the copy to do. `skip_all` is `--skip-copy-ignored`:
-/// the list is not applied, and nothing gitignored is copied.
+/// neither the allowlist nor the skip list runs, and nothing gitignored is copied.
 pub(crate) struct CopyIgnored<'a> {
     pub skip_all: bool,
     pub entries: &'a [Entry],
+    pub extra_copy: &'a [String],
 }
 
-/// Flag paths plus the global config, cleaned. With `skip_all`, flag paths are
-/// still checked and the list is then dropped, so the copy is unchanged.
-pub(crate) fn resolve(skip_all: bool, flag: &[String]) -> Result<Vec<Entry>> {
+/// Flag paths plus the global config, cleaned, together with any per-project
+/// extra copy paths for `project_dir`. With `skip_all`, flag paths are still
+/// checked and both lists are then dropped, so the copy is unchanged.
+pub(crate) fn resolve_for_project(
+    skip_all: bool,
+    flag: &[String],
+    project_dir: &Path,
+) -> Result<(Vec<Entry>, Vec<String>)> {
     if skip_all {
         skip_copy::combine(flag, &[])?;
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
-    skip_copy::combine(flag, &config_skip_paths()?)
+    let config = read_config_from_default()?;
+    let entries = skip_copy::combine(flag, &config.skip_copy)?;
+    let home = crate::home::home_dir().ok();
+    let extra = copy_policy::extra_copy_for_project(&config, project_dir, home.as_deref());
+    Ok((entries, extra))
 }
 
-/// Refuse a skip path that is empty, absolute, or contains `..`.
+/// Refuse a skip path or project copy path that is invalid.
 ///
 /// `create` and `-w` call this before version control is initialized, which
 /// would otherwise create `.jj` in a git-only repository.
 pub fn check_skip_copy(skip_all: bool, flag: &[String]) -> Result<()> {
-    resolve(skip_all, flag)?;
+    if skip_all {
+        skip_copy::combine(flag, &[])?;
+        return Ok(());
+    }
+    let config = read_config_from_default()?;
+    skip_copy::combine(flag, &config.skip_copy)?;
     Ok(())
 }
 
@@ -91,29 +112,46 @@ pub(crate) fn config_file_from(env: impl Fn(&str) -> Option<String>) -> Result<P
     Ok(base.join("workon").join("config.toml"))
 }
 
-fn config_skip_paths() -> Result<Vec<String>> {
+fn read_config_from_default() -> Result<CopyConfig> {
     let path = config_file_from(|name| std::env::var(name).ok())?;
-    read_skip_paths(&path)
+    read_config(&path)
 }
 
-pub(crate) fn read_skip_paths(path: &Path) -> Result<Vec<String>> {
+pub(crate) fn read_config(path: &Path) -> Result<CopyConfig> {
     match std::fs::read_to_string(path) {
-        Ok(text) => skip_copy::parse_config(&text).with_context(|| format!("could not read {}", path.display())),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Ok(text) => copy_policy::parse_config(&text).with_context(|| format!("could not read {}", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(CopyConfig::default()),
         Err(err) => bail!("could not read {}: {err}", path.display()),
     }
 }
 
-pub(crate) fn copy_gitignored_files(project_dir: &Path, ws_dir: &Path, entries: &[Entry]) -> Result<Vec<SkipHit>> {
+#[cfg(test)]
+pub(crate) fn read_skip_paths(path: &Path) -> Result<Vec<String>> {
+    Ok(read_config(path)?.skip_copy)
+}
+
+pub(crate) fn copy_gitignored_files(
+    project_dir: &Path,
+    ws_dir: &Path,
+    entries: &[Entry],
+    extra_copy: &[String],
+) -> Result<Vec<SkipHit>> {
     let listed = enumerate_gitignored_files(project_dir)?;
-    let files = crate::stale::without_stale_output(&listed);
-    if skip_copy::without_skipped(&files, entries).is_empty() && !needs_walk(&files, entries) {
-        return Ok(report(project_dir, &listed, entries));
+    let copy_plan = plan::build(project_dir, &listed, entries, extra_copy);
+    if !copy_plan.kept_files.is_empty() || !copy_plan.clone_dirs.is_empty() {
+        if !copy_plan.kept_files.is_empty() {
+            announce_copy(copy_plan.kept_files.len());
+        }
+        let cancelled = AtomicBool::new(false);
+        let silent = AtomicBool::new(false);
+        execute_plan(project_dir, ws_dir, &copy_plan, &cancelled, &silent, entries);
     }
-    announce_copy(copy_count(&files, entries));
-    let cancelled = AtomicBool::new(false);
-    let silent = AtomicBool::new(false);
-    do_copy_files(project_dir, ws_dir, &files, &cancelled, &silent, entries);
+    if !copy_plan.skipped.is_empty() {
+        let (count, bytes) = plan::measure_skipped(project_dir, &copy_plan.skipped);
+        if count > 0 {
+            eprintln!("{}", copy_policy::skipped_summary(count, bytes));
+        }
+    }
     Ok(report(project_dir, &listed, entries))
 }
 
@@ -128,24 +166,6 @@ fn report(project_dir: &Path, listed: &[String], entries: &[Entry]) -> Vec<SkipH
         eprintln!("{line}");
     }
     hits
-}
-
-/// How many paths the notice counts. With nothing kept, a walk may still copy
-/// an empty directory git did not list, so the notice uses the unfiltered list.
-fn copy_count(files: &[String], entries: &[Entry]) -> usize {
-    let kept = skip_copy::without_skipped(files, entries).len();
-    if kept == 0 {
-        files.len()
-    } else {
-        kept
-    }
-}
-
-fn needs_walk(files: &[String], entries: &[Entry]) -> bool {
-    files.iter().any(|path| {
-        let top = top_of(path);
-        !covered(top, entries) && entry_beneath(top, entries)
-    })
 }
 
 fn covered(path: &str, entries: &[Entry]) -> bool {
@@ -184,6 +204,7 @@ pub(crate) fn enumerate_gitignored_files(project_dir: &Path) -> Result<Vec<Strin
         .collect())
 }
 
+#[cfg(test)]
 pub(crate) fn do_copy_files(
     project_dir: &Path,
     ws_dir: &Path,
@@ -192,36 +213,45 @@ pub(crate) fn do_copy_files(
     silent: &AtomicBool,
     entries: &[Entry],
 ) {
-    let total = copy_count(files, entries);
+    let copy_plan = plan::build(project_dir, files, entries, &[]);
+    execute_plan(project_dir, ws_dir, &copy_plan, cancelled, silent, entries);
+}
+
+fn execute_plan(
+    project_dir: &Path,
+    ws_dir: &Path,
+    plan: &plan::CopyPlan,
+    cancelled: &AtomicBool,
+    silent: &AtomicBool,
+    entries: &[Entry],
+) {
+    let total = plan.kept_files.len();
     let mut ctx = CopyCtx { project_dir, ws_dir, entries, cancelled, silent, opts: clonetree::Options::new() };
-    let top_level = top_level_names(files);
     let mut cloned: HashSet<&str> = HashSet::new();
-    let mut done: HashSet<&str> = HashSet::new();
-    for name in &top_level {
+    let mut done: Vec<&str> = Vec::new();
+    for dir in &plan.clone_dirs {
         if ctx.cancelled.load(Ordering::Relaxed) {
             return;
         }
-        match copy_top(&mut ctx, name) {
+        match copy_dir_root(&mut ctx, dir) {
             TopCopy::Cloned => {
-                cloned.insert(name);
-                done.insert(name);
+                cloned.insert(dir.as_str());
+                done.push(dir.as_str());
             }
-            TopCopy::Done => {
-                done.insert(name);
-            }
+            TopCopy::Done => done.push(dir.as_str()),
             TopCopy::Open => {}
         }
     }
-    let Some(copied) = copy_stragglers(&mut ctx, files, &done) else {
+    let Some(copied) = copy_stragglers(&mut ctx, &plan.kept_files, &done) else {
         return;
     };
-    if !ctx.silent.load(Ordering::Relaxed) {
+    if !ctx.silent.load(Ordering::Relaxed) && total > 0 {
         eprintln!("Cloned {total} gitignored files ({} dirs cloned, {copied} copied individually)", cloned.len());
     }
 }
 
 /// `Cloned` counts in the summary. `Done` is a skip or a walk, and is not copied again.
-/// `Open` leaves the paths under this name to the per-file pass, as a directory that
+/// `Open` leaves the paths under this root to the per-file pass, as a directory that
 /// already exists in the workspace does.
 enum TopCopy {
     Cloned,
@@ -238,46 +268,28 @@ struct CopyCtx<'a> {
     opts: clonetree::Options,
 }
 
-fn top_level_names(files: &[String]) -> Vec<String> {
-    let mut top_level: Vec<String> = files
-        .iter()
-        .map(|line| match line.find('/') {
-            Some(i) => line[..i].to_string(),
-            None => line.clone(),
-        })
-        .collect();
-    top_level.sort_unstable();
-    top_level.dedup();
-    top_level
-}
-
-fn top_of(path: &str) -> &str {
-    match path.find('/') {
-        Some(i) => &path[..i],
-        None => path,
-    }
-}
-
-/// The entry check comes before any stat of `name`. An empty list, or a skip that
-/// lies under no listed path, then does what the copy did before the skip list:
-/// `exists`, then `is_dir` and a whole-directory clone, or `is_file` and a copy.
-fn copy_top(ctx: &mut CopyCtx<'_>, name: &str) -> TopCopy {
-    let src = ctx.project_dir.join(name);
-    let dst = ctx.ws_dir.join(name);
-    if covered(name, ctx.entries) {
+/// Clone or walk an admitted directory root (`node_modules`, `site/vendor`, or a
+/// project-configured directory). The entry check comes before any stat.
+fn copy_dir_root(ctx: &mut CopyCtx<'_>, dir: &str) -> TopCopy {
+    let src = ctx.project_dir.join(dir);
+    let dst = ctx.ws_dir.join(dir);
+    if covered(dir, ctx.entries) {
         return TopCopy::Done;
     }
     if dst.exists() {
         return TopCopy::Open;
     }
-    if !entry_beneath(name, ctx.entries) {
+    if !entry_beneath(dir, ctx.entries) {
         if src.is_dir() {
+            if let Some(parent) = dst.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
             return if clonetree::clone_tree(&src, &dst, &ctx.opts).is_ok() { TopCopy::Cloned } else { TopCopy::Open };
         }
-        return if src.is_file() && std::fs::copy(&src, &dst).is_ok() { TopCopy::Cloned } else { TopCopy::Open };
+        return TopCopy::Open;
     }
     note_listed_open();
-    if walk::copy_partial(ctx, name, &src, &dst) {
+    if walk::copy_partial(ctx, dir, &src, &dst) {
         TopCopy::Cloned
     } else {
         TopCopy::Done
@@ -285,13 +297,13 @@ fn copy_top(ctx: &mut CopyCtx<'_>, name: &str) -> TopCopy {
 }
 
 /// `None` when copying was cancelled before the summary line.
-fn copy_stragglers(ctx: &mut CopyCtx<'_>, files: &[String], done: &HashSet<&str>) -> Option<usize> {
+fn copy_stragglers(ctx: &mut CopyCtx<'_>, files: &[String], done: &[&str]) -> Option<usize> {
     let mut copied = 0usize;
     for rel_path in files {
         if ctx.cancelled.load(Ordering::Relaxed) {
             return None;
         }
-        if done.contains(top_of(rel_path)) {
+        if done.iter().any(|root| skip_copy::covers(root, rel_path)) {
             continue;
         }
         if copy_straggler(ctx, rel_path) {
@@ -307,8 +319,8 @@ fn copy_straggler(ctx: &mut CopyCtx<'_>, rel_path: &str) -> bool {
     }
     let dst = ctx.ws_dir.join(rel_path);
     let src = ctx.project_dir.join(rel_path);
-    // A nested repository git listed as one directory, whose parent already
-    // exists in the workspace. The entry check still comes before the stat.
+    // A nested repository git listed as one directory, or a symlink.
+    // The entry check still comes before the stat.
     if entry_beneath(rel_path, ctx.entries) {
         if dst.exists() {
             return false;
@@ -316,8 +328,16 @@ fn copy_straggler(ctx: &mut CopyCtx<'_>, rel_path: &str) -> bool {
         note_listed_open();
         return walk::copy_partial(ctx, rel_path, &src, &dst);
     }
-    if dst.exists() {
+    if std::fs::symlink_metadata(&dst).is_ok() {
         return false;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&src)
+        && meta.file_type().is_symlink()
+    {
+        if src.is_file() {
+            return copy_file_straggler(ctx, rel_path, &src, &dst);
+        }
+        return copied_file(ctx, rel_path, copy_symlink(&src, &dst));
     }
     if src.is_dir() {
         return clone_dir(ctx, rel_path, &src, &dst);
@@ -400,13 +420,16 @@ mod tests {
 
     #[test]
     fn a_walk_is_needed_only_for_a_folder_that_is_kept_with_something_skipped_inside() {
+        let tmp = tempfile::tempdir().unwrap();
         let entries = |paths: &[&str]| -> Vec<Entry> {
             paths.iter().map(|path| Entry { path: (*path).to_string(), from_flag: false }).collect()
         };
-        let files = vec!["target/debug/app".to_string()];
-        assert!(needs_walk(&files, &entries(&["target/debug"])));
-        assert!(!needs_walk(&files, &entries(&["target", "target/debug"])));
-        assert!(!needs_walk(&files, &entries(&["vendor/cache"])));
+        let files = vec!["node_modules/pkg/app".to_string()];
+        assert_eq!(plan::build(tmp.path(), &files, &entries(&["node_modules/pkg"]), &[]).clone_dirs, ["node_modules"]);
+        assert!(plan::build(tmp.path(), &files, &entries(&["node_modules", "node_modules/pkg"]), &[])
+            .clone_dirs
+            .is_empty());
+        assert_eq!(plan::build(tmp.path(), &files, &entries(&["vendor/cache"]), &[]).clone_dirs, ["node_modules"]);
     }
 
     fn git(dir: &Path, args: &[&str]) {
@@ -442,11 +465,16 @@ mod tests {
     }
 
     fn copied(project: &Path, entries: &[String]) -> (tempfile::TempDir, PathBuf) {
+        copied_extra(project, entries, &[])
+    }
+
+    fn copied_extra(project: &Path, entries: &[String], extra: &[&str]) -> (tempfile::TempDir, PathBuf) {
         let ws_tmp = tempfile::tempdir().unwrap();
         let ws = ws_tmp.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
         let list = skip_copy::combine(entries, &[]).unwrap();
-        copy_gitignored_files(project, &ws, &list).unwrap();
+        let extra: Vec<String> = extra.iter().map(|s| (*s).to_string()).collect();
+        copy_gitignored_files(project, &ws, &list, &extra).unwrap();
         (ws_tmp, ws)
     }
 
@@ -478,25 +506,25 @@ mod tests {
     #[test]
     fn a_skipped_file_is_left_behind_and_its_sibling_is_copied() {
         let tmp = tempfile::tempdir().unwrap();
-        let project = repo(tmp.path(), "secret.key\nother.key\n");
-        write(&project.join("secret.key"), "hidden");
-        write(&project.join("other.key"), "kept");
+        let project = repo(tmp.path(), "config/secret.key\nconfig/other.key\n");
+        write(&project.join("config/secret.key"), "hidden");
+        write(&project.join("config/other.key"), "kept");
 
-        let (_hold, ws) = copied(&project, &["./secret.key/".into()]);
-        assert!(!ws.join("secret.key").exists(), "the named file is not copied");
-        assert_eq!(std::fs::read_to_string(ws.join("other.key")).unwrap(), "kept");
+        let (_hold, ws) = copied(&project, &["./config/secret.key/".into()]);
+        assert!(!ws.join("config/secret.key").exists(), "the named file is not copied");
+        assert_eq!(std::fs::read_to_string(ws.join("config/other.key")).unwrap(), "kept");
     }
 
     #[test]
     fn a_skipped_directory_is_left_behind() {
         let tmp = tempfile::tempdir().unwrap();
-        let project = repo(tmp.path(), "target/\nnotes.txt\n");
-        write(&project.join("target/debug/app"), "binary");
-        write(&project.join("notes.txt"), "note");
+        let project = repo(tmp.path(), "node_modules/\n.env\n");
+        write(&project.join("node_modules/pkg/index.js"), "pkg");
+        write(&project.join(".env"), "KEY=1");
 
-        let (_hold, ws) = copied(&project, &["target".into()]);
-        assert!(!ws.join("target").exists(), "the directory and everything under it stay behind");
-        assert_eq!(std::fs::read_to_string(ws.join("notes.txt")).unwrap(), "note");
+        let (_hold, ws) = copied(&project, &["node_modules".into()]);
+        assert!(!ws.join("node_modules").exists(), "the directory and everything under it stay behind");
+        assert_eq!(std::fs::read_to_string(ws.join(".env")).unwrap(), "KEY=1");
     }
 
     #[test]
@@ -506,7 +534,7 @@ mod tests {
         write(&project.join("target/app"), "no");
         write(&project.join("target2/app"), "yes");
 
-        let (_hold, ws) = copied(&project, &["target".into()]);
+        let (_hold, ws) = copied_extra(&project, &["target".into()], &["target", "target2"]);
         assert!(!ws.join("target").exists());
         assert_eq!(std::fs::read_to_string(ws.join("target2/app")).unwrap(), "yes");
     }
@@ -518,7 +546,7 @@ mod tests {
         write(&project.join("build/out.o"), "object");
         write(&project.join("build/sub/lib.a"), "archive");
 
-        let (_hold, ws) = copied(&project, &["build/sub".into()]);
+        let (_hold, ws) = copied_extra(&project, &["build/sub".into()], &["build"]);
         assert_eq!(std::fs::read_to_string(ws.join("build/out.o")).unwrap(), "object");
         assert!(!ws.join("build/sub").exists(), "the nested directory must not ride along in a clone of build/");
     }
@@ -526,30 +554,30 @@ mod tests {
     #[test]
     fn a_symlink_is_matched_by_its_own_path() {
         let tmp = tempfile::tempdir().unwrap();
-        let project = repo(tmp.path(), "secret.key\nlink\n");
-        write(&project.join("secret.key"), "hidden");
-        symlink("secret.key", project.join("link")).unwrap();
+        let project = repo(tmp.path(), "config/secret.key\n.env\n");
+        write(&project.join("config/secret.key"), "hidden");
+        symlink("config/secret.key", project.join(".env")).unwrap();
 
-        let (_hold, ws) = copied(&project, &["secret.key".into()]);
-        assert!(!ws.join("secret.key").exists());
-        assert_eq!(std::fs::read_to_string(ws.join("link")).unwrap(), "hidden", "the link's path is not secret.key");
+        let (_hold, ws) = copied(&project, &["config/secret.key".into()]);
+        assert!(!ws.join("config/secret.key").exists());
+        assert_eq!(std::fs::read_to_string(ws.join(".env")).unwrap(), "hidden", "the link's path is not secret.key");
     }
 
     #[test]
     fn the_skip_list_does_not_copy_or_remove_jj() {
         let tmp = tempfile::tempdir().unwrap();
-        let project = repo(tmp.path(), ".jj/\nsecret.key\n");
+        let project = repo(tmp.path(), ".jj/\n.env\n");
         write(&project.join(".jj/repo/store"), "source");
-        write(&project.join("secret.key"), "hidden");
+        write(&project.join(".env"), "hidden");
         let ws_tmp = tempfile::tempdir().unwrap();
         let ws = ws_tmp.path().join("ws");
         std::fs::create_dir_all(ws.join(".jj/working_copy")).unwrap();
         write(&ws.join(".jj/working_copy/checkout"), "workspace");
 
-        let entries = skip_copy::combine(&["secret.key".into()], &[]).unwrap();
-        copy_gitignored_files(&project, &ws, &entries).unwrap();
+        let entries = skip_copy::combine(&[".env".into()], &[]).unwrap();
+        copy_gitignored_files(&project, &ws, &entries, &[]).unwrap();
 
-        assert!(!ws.join("secret.key").exists());
+        assert!(!ws.join(".env").exists());
         assert!(!ws.join(".jj/repo").exists(), ".jj from the project is not copied");
         assert_eq!(std::fs::read_to_string(ws.join(".jj/working_copy/checkout")).unwrap(), "workspace");
     }
@@ -562,9 +590,8 @@ mod tests {
         std::fs::write(&path, "skip_copy = [\"target\"]\n").unwrap();
         assert_eq!(read_skip_paths(&path).unwrap(), ["target"]);
         std::fs::write(&path, "skip_copy = [\"/tmp\"]\n").unwrap();
-        let entries = skip_copy::combine(&["notes.txt".into()], &read_skip_paths(&path).unwrap());
-        let err = entries.unwrap_err().to_string();
-        assert!(err.contains("absolute"), "{err}");
+        let err = read_skip_paths(&path).unwrap_err();
+        assert!(format!("{err:#}").contains("absolute"), "{err:#}");
     }
 
     /// A missing skip list is empty, so the copy runs. One that cannot be read is
@@ -609,14 +636,18 @@ mod tests {
 
     #[test]
     fn skip_all_checks_a_flag_and_then_drops_the_list() {
-        let err = resolve(true, &["../secret".into()]).unwrap_err().to_string();
+        let err = resolve_for_project(true, &["../secret".into()], Path::new("/tmp")).unwrap_err().to_string();
         assert!(err.contains(".."), "{err}");
-        assert!(resolve(true, &["target".into()]).unwrap().is_empty());
+        let (entries, extra) = resolve_for_project(true, &["target".into()], Path::new("/tmp")).unwrap();
+        assert!(entries.is_empty() && extra.is_empty());
     }
 
-    /// A nested git repository, which `git ls-files` names as one directory.
+    /// A nested git repository inside a Composer `vendor/` tree, which `git ls-files` names as one directory.
     fn nested_repo(root: &Path) -> PathBuf {
         let project = repo(root, "vendor/subrepo/\n");
+        write(&project.join("composer.json"), "{}\n");
+        git(&project, &["add", "composer.json"]);
+        git(&project, &["commit", "-q", "-m", "composer"]);
         let sub = project.join("vendor/subrepo");
         write(&sub.join("lib.rb"), "module Lib; end\n");
         write(&sub.join("extra.rb"), "kept\n");
@@ -627,11 +658,20 @@ mod tests {
     }
 
     fn copy_with(project: &Path, entries: &[String]) -> (tempfile::TempDir, PathBuf, Vec<SkipHit>) {
+        copy_with_extra(project, entries, &[])
+    }
+
+    fn copy_with_extra(
+        project: &Path,
+        entries: &[String],
+        extra: &[&str],
+    ) -> (tempfile::TempDir, PathBuf, Vec<SkipHit>) {
         let ws_tmp = tempfile::tempdir().unwrap();
         let ws = ws_tmp.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
         let list = skip_copy::combine(entries, &[]).unwrap();
-        let hits = copy_gitignored_files(project, &ws, &list).unwrap();
+        let extra: Vec<String> = extra.iter().map(|s| (*s).to_string()).collect();
+        let hits = copy_gitignored_files(project, &ws, &list, &extra).unwrap();
         (ws_tmp, ws, hits)
     }
 
@@ -701,6 +741,9 @@ mod tests {
     fn a_skip_two_repositories_down_leaves_only_that_path() {
         let tmp = tempfile::tempdir().unwrap();
         let project = repo(tmp.path(), "vendor/subrepo/\n");
+        write(&project.join("composer.json"), "{}\n");
+        git(&project, &["add", "composer.json"]);
+        git(&project, &["commit", "-q", "-m", "composer"]);
         let sub = project.join("vendor/subrepo");
         write(&sub.join("lib.rb"), "outer\n");
         let inner = sub.join("deeper");
@@ -738,7 +781,7 @@ mod tests {
         let listed = enumerate_gitignored_files(&project).unwrap();
         assert_eq!(listed, ["link"], "git lists the symlink, not the directory it points at: {listed:?}");
 
-        let (_hold, ws, hits) = copy_with(&project, &["link/inside.txt".into()]);
+        let (_hold, ws, hits) = copy_with_extra(&project, &["link/inside.txt".into()], &["link"]);
         assert_eq!(hits, vec![SkipHit { entry: "link/inside.txt".into(), matched: false }]);
         assert_link(&ws.join("link"), "real");
         assert!(!ws.join("link/inside.txt").exists(), "the link is not opened");
@@ -750,8 +793,8 @@ mod tests {
     #[test]
     fn an_empty_list_or_a_skip_elsewhere_does_not_stat_listed_paths() {
         let tmp = tempfile::tempdir().unwrap();
-        let project = repo(tmp.path(), "node_modules/\nnotes.txt\n");
-        write(&project.join("notes.txt"), "note");
+        let project = repo(tmp.path(), "node_modules/\n.env\n");
+        write(&project.join(".env"), "note");
         for i in 0..6 {
             write(&project.join(format!("node_modules/pkg{i}/index.js")), "module.exports = {}\n");
         }
@@ -764,12 +807,12 @@ mod tests {
         assert_eq!(std::fs::read_to_string(ws.join("node_modules/pkg0/index.js")).unwrap(), "module.exports = {}\n");
         assert_link(&ws.join("node_modules/pkg0/link"), "index.js");
         assert!(ws.join("node_modules/empty").is_dir());
-        assert_eq!(std::fs::read_to_string(ws.join("notes.txt")).unwrap(), "note");
+        assert_eq!(std::fs::read_to_string(ws.join(".env")).unwrap(), "note");
 
         reset_listed_opens();
-        let (_hold, ws) = copied(&project, &["notes.txt".into()]);
+        let (_hold, ws) = copied(&project, &[".env".into()]);
         assert_eq!(listed_opens(), 0, "a skip elsewhere still clones node_modules with no stat per file");
-        assert!(!ws.join("notes.txt").exists());
+        assert!(!ws.join(".env").exists());
         assert_eq!(std::fs::read_to_string(ws.join("node_modules/pkg3/index.js")).unwrap(), "module.exports = {}\n");
         assert_link(&ws.join("node_modules/pkg0/link"), "index.js");
         assert!(ws.join("node_modules/empty").is_dir());
@@ -791,21 +834,21 @@ mod tests {
         assert_eq!(std::fs::read_to_string(ws.join("node_modules/keep.txt")).unwrap(), "keep\n");
     }
 
-    /// Every listed file under `cache/` is skipped. Git does not list an empty
-    /// directory, so the copy still walks `cache/` and brings that directory across.
+    /// Every listed file under `node_modules/` is skipped. Git does not list an empty
+    /// directory, so the copy still walks `node_modules/` and brings that directory across.
     #[test]
     fn skipping_every_listed_file_still_copies_an_unlisted_empty_directory() {
         let tmp = tempfile::tempdir().unwrap();
-        let project = repo(tmp.path(), "cache/\n");
-        write(&project.join("cache/secret.txt"), "no\n");
-        std::fs::create_dir(project.join("cache/empty")).unwrap();
+        let project = repo(tmp.path(), "node_modules/\n");
+        write(&project.join("node_modules/secret.txt"), "no\n");
+        std::fs::create_dir(project.join("node_modules/empty")).unwrap();
         let listed = enumerate_gitignored_files(&project).unwrap();
-        assert_eq!(listed, ["cache/secret.txt"], "git does not list the empty directory: {listed:?}");
+        assert_eq!(listed, ["node_modules/secret.txt"], "git does not list the empty directory: {listed:?}");
 
-        let (_hold, ws, hits) = copy_with(&project, &["cache/secret.txt".into()]);
-        assert_eq!(hits, vec![SkipHit { entry: "cache/secret.txt".into(), matched: true }]);
-        assert!(!ws.join("cache/secret.txt").exists(), "the skipped file stays behind");
-        assert!(ws.join("cache/empty").is_dir(), "the empty directory git did not list is copied");
+        let (_hold, ws, hits) = copy_with(&project, &["node_modules/secret.txt".into()]);
+        assert_eq!(hits, vec![SkipHit { entry: "node_modules/secret.txt".into(), matched: true }]);
+        assert!(!ws.join("node_modules/secret.txt").exists(), "the skipped file stays behind");
+        assert!(ws.join("node_modules/empty").is_dir(), "the empty directory git did not list is copied");
     }
 
     /// The notice counts files the copy keeps. A skipped file is not one of them.
@@ -814,26 +857,26 @@ mod tests {
         const CHILD: &str = "WORKON_TEST_NOTICE_COUNT";
         if std::env::var_os(CHILD).is_some() {
             let (project, ws) = child_copy_paths();
-            let list = skip_copy::combine(&["secret.key".into()], &[]).unwrap();
-            copy_gitignored_files(&project, &ws, &list).unwrap();
+            let list = skip_copy::combine(&[".env.secret".into()], &[]).unwrap();
+            copy_gitignored_files(&project, &ws, &list, &[]).unwrap();
             return;
         }
 
         let tmp = tempfile::tempdir().unwrap();
-        let project = repo(tmp.path(), "secret.key\nother.key\nnotes.txt\n");
-        write(&project.join("secret.key"), "hidden");
-        write(&project.join("other.key"), "kept");
-        write(&project.join("notes.txt"), "note");
+        let project = repo(tmp.path(), ".env.secret\n.env.local\n.env\n");
+        write(&project.join(".env.secret"), "hidden");
+        write(&project.join(".env.local"), "kept");
+        write(&project.join(".env"), "note");
         let ws = tmp.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
 
         let stderr =
             captured_notice("copy_ignored::tests::the_notice_counts_the_files_the_copy_keeps", CHILD, &project, &ws);
-        assert!(!ws.join("secret.key").exists(), "the skipped file stays behind");
-        assert_eq!(std::fs::read_to_string(ws.join("other.key")).unwrap(), "kept");
-        assert_eq!(std::fs::read_to_string(ws.join("notes.txt")).unwrap(), "note");
+        assert!(!ws.join(".env.secret").exists(), "the skipped file stays behind");
+        assert_eq!(std::fs::read_to_string(ws.join(".env.local")).unwrap(), "kept");
+        assert_eq!(std::fs::read_to_string(ws.join(".env")).unwrap(), "note");
         assert!(stderr.contains("Cloning 2 gitignored files (skip with --skip-copy-ignored)..."), "{stderr}");
-        assert!(stderr.contains("Cloned 2 gitignored files (2 dirs cloned, 0 copied individually)"), "{stderr}");
+        assert!(stderr.contains("Cloned 2 gitignored files (0 dirs cloned, 2 copied individually)"), "{stderr}");
         assert!(!stderr.contains("Cloning 3") && !stderr.contains("Cloned 3"), "{stderr}");
     }
 
@@ -843,15 +886,15 @@ mod tests {
         const CHILD: &str = "WORKON_TEST_NOTICE_QUIET";
         if std::env::var_os(CHILD).is_some() {
             let (project, ws) = child_copy_paths();
-            let list = skip_copy::combine(&["cache".into()], &[]).unwrap();
-            let hits = copy_gitignored_files(&project, &ws, &list).unwrap();
-            assert_eq!(hits, vec![SkipHit { entry: "cache".into(), matched: true }]);
+            let list = skip_copy::combine(&["node_modules".into()], &[]).unwrap();
+            let hits = copy_gitignored_files(&project, &ws, &list, &[]).unwrap();
+            assert_eq!(hits, vec![SkipHit { entry: "node_modules".into(), matched: true }]);
             return;
         }
 
         let tmp = tempfile::tempdir().unwrap();
-        let project = repo(tmp.path(), "cache/\n");
-        write(&project.join("cache/secret.txt"), "no\n");
+        let project = repo(tmp.path(), "node_modules/\n");
+        write(&project.join("node_modules/pkg/index.js"), "no\n");
         let ws = tmp.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
 
@@ -861,7 +904,7 @@ mod tests {
             &project,
             &ws,
         );
-        assert!(!ws.join("cache").exists(), "the skipped tree stays behind: {stderr}");
+        assert!(!ws.join("node_modules").exists(), "the skipped tree stays behind: {stderr}");
         assert!(!stderr.contains("Cloning ") && !stderr.contains("Cloned "), "{stderr}");
     }
 
@@ -871,6 +914,9 @@ mod tests {
     fn a_path_written_through_a_dangling_symlink_still_copies_the_link() {
         let tmp = tempfile::tempdir().unwrap();
         let project = repo(tmp.path(), "vendor/\n");
+        write(&project.join("composer.json"), "{}\n");
+        git(&project, &["add", "composer.json"]);
+        git(&project, &["commit", "-q", "-m", "composer"]);
         write(&project.join("vendor/keep.txt"), "keep\n");
         symlink("missing", project.join("vendor/link")).unwrap();
 
@@ -970,7 +1016,7 @@ mod tests {
         write(&cache.join("pkg/mod.txt"), "module\n");
         std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o555)).unwrap();
 
-        let (_hold, ws, _) = copy_with(&project, &["cache/pkg/typo".into()]);
+        let (_hold, ws, _) = copy_with_extra(&project, &["cache/pkg/typo".into()], &["cache"]);
         let copied = std::fs::read_to_string(ws.join("cache/pkg/mod.txt"));
         let mode = std::fs::symlink_metadata(ws.join("cache")).map(|meta| meta.permissions().mode() & 0o777);
         std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -987,7 +1033,7 @@ mod tests {
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
         let cannot_read = std::fs::read_dir(&locked).is_err();
         clear_warnings();
-        let (_hold, ws, hits) = copy_with(&project, &["cache/locked/typo".into()]);
+        let (_hold, ws, hits) = copy_with_extra(&project, &["cache/locked/typo".into()], &["cache"]);
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _ = std::fs::set_permissions(ws.join("cache/locked"), std::fs::Permissions::from_mode(0o755));
         assert!(!hits[0].matched, "{hits:?}");
@@ -1017,7 +1063,7 @@ mod tests {
         let name = std::ffi::OsStr::from_bytes(b"caf\xff.txt");
         std::fs::write(cache.join(name), b"bytes\n").unwrap();
 
-        let (_hold, ws, _) = copy_with(&project, &["cache/typo".into()]);
+        let (_hold, ws, _) = copy_with_extra(&project, &["cache/typo".into()], &["cache"]);
         assert_eq!(std::fs::read(ws.join("cache").join(name)).unwrap(), b"bytes\n");
         assert_eq!(std::fs::read_to_string(ws.join("cache/keep.txt")).unwrap(), "keep\n");
     }
@@ -1031,7 +1077,7 @@ mod tests {
         write(&project.join("w/real/a"), "body\n");
         symlink("real", project.join("w/link")).unwrap();
 
-        let (_hold, ws, hits) = copy_with(&project, &["w/link".into(), "w/link/a".into()]);
+        let (_hold, ws, hits) = copy_with_extra(&project, &["w/link".into(), "w/link/a".into()], &["w"]);
         assert!(!ws.join("w/link").exists(), "the named link stays behind");
         assert_eq!(std::fs::read_to_string(ws.join("w/real/a")).unwrap(), "body\n");
         assert_eq!(
@@ -1067,7 +1113,7 @@ mod tests {
         let sub = project.join("subrepo");
         write(&sub.join("tmp/cache"), "temp\n");
         git(&sub, &["init", "-q"]);
-        let (_hold, ws, hits) = copy_with(&project, &["subrepo".into(), "subrepo/tmp".into()]);
+        let (_hold, ws, hits) = copy_with_extra(&project, &["subrepo".into(), "subrepo/tmp".into()], &["subrepo"]);
         assert!(!ws.join("subrepo").exists());
         assert!(hits.iter().all(|hit| hit.matched), "{hits:?}");
 
@@ -1077,7 +1123,7 @@ mod tests {
         let ws = ws_tmp.path().join("ws");
         std::fs::create_dir_all(ws.join("vendor")).unwrap();
         let list = skip_copy::combine(&["vendor/subrepo".into(), "vendor/subrepo/tmp".into()], &[]).unwrap();
-        let hits = copy_gitignored_files(&project, &ws, &list).unwrap();
+        let hits = copy_gitignored_files(&project, &ws, &list, &[]).unwrap();
         assert!(!ws.join("vendor/subrepo").exists());
         assert!(hits.iter().all(|hit| hit.matched), "{hits:?}");
     }
@@ -1227,8 +1273,8 @@ mod tests {
                 }
             }
             let entries = skip_copy::combine(&skips, &[]).unwrap();
-            let (_default_hold, default_ws) = copied(&project, &[]);
-            let (_skip_hold, skip_ws, _) = copy_with(&project, &skips);
+            let (_default_hold, default_ws) = copied_extra(&project, &[], &["w"]);
+            let (_skip_hold, skip_ws, _) = copy_with_extra(&project, &skips, &["w"]);
             let expected = without_entries(inventory(&default_ws), &entries);
             let got = inventory(&skip_ws);
             use std::os::unix::fs::PermissionsExt;
