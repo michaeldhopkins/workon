@@ -29,6 +29,7 @@ pub mod predestroy;
 pub mod provision;
 pub mod rails_launch;
 pub mod registered;
+mod renamed;
 pub mod resolve;
 mod save_prompt;
 pub mod session;

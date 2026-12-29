@@ -258,7 +258,12 @@ impl Vcs for GitBackend {
     }
 
     fn forget_workspace(&self, _ws_id: &str, project_dir: &Path, ws_dir: &Path) -> Result<()> {
-        let _ = run_git(project_dir, &["worktree", "remove", "--force", &path_str(ws_dir)]);
+        let admin_dir = crate::renamed::git_worktree_admin_dir(project_dir, ws_dir);
+        if run_git(project_dir, &["worktree", "remove", "--force", &path_str(ws_dir)]).is_err()
+            && let Some(admin) = admin_dir
+        {
+            let _ = std::fs::remove_dir_all(admin);
+        }
         eprintln!("Removed git worktree");
         Ok(())
     }

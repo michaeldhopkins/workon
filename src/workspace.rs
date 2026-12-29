@@ -1,15 +1,14 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::copy_ignored::CopyIgnored;
-
 use anyhow::{bail, Context, Result};
 use clap_complete::engine::CompletionCandidate;
 use rand::Rng;
 
 use crate::claude_trust;
+use crate::copy_ignored::CopyIgnored;
 use crate::discover::{self, WsRef};
-use crate::generated::{read_meta, write_meta, WorkspaceMeta, ENV_TEST_LOCAL, WORKON_JSON};
+use crate::generated::{read_meta, write_meta_for, WorkspaceMeta, ENV_TEST_LOCAL, WORKON_JSON};
 use crate::layout::{self, Config, ResolvedLayout};
 use crate::mux;
 use crate::not_ready;
@@ -247,11 +246,10 @@ fn provision_copied(
         resources: resources.clone(),
         env: env.into_iter().collect(),
         session_env: session_env.into_iter().collect(),
-        created_db: None,
         generated_hashes,
-        meta_sha256: None,
+        ..Default::default()
     };
-    match write_meta(&ws_dir, &meta) {
+    match write_meta_for(&ws_dir, &ws_id, meta) {
         Ok(()) => vcs.ignore_generated_file(project_dir, &ws_dir, WORKON_JSON),
         Err(e) => eprintln!("Warning: failed to write {WORKON_JSON}: {e}"),
     }
@@ -379,7 +377,7 @@ fn teardown(
 /// the worktree and reading provenance from `.workon.json`.
 fn load_workspace(reference: Option<&str>) -> Result<Workspace> {
     let ws_dir = resolve_ws_dir(reference)?;
-    let project_dir = crate::registered::project_of(&ws_dir)?;
+    let project_dir = crate::renamed::project_of_dir(&ws_dir)?;
     let project_name =
         project_dir.file_name().map(|n| n.to_string_lossy().into_owned()).context("project directory has no name")?;
     let ws_id = crate::registered::identity(&project_dir, &project_name, &ws_dir)?;
@@ -557,7 +555,7 @@ pub fn cmd_path(reference: Option<&str>) -> Result<()> {
 /// `--no-save` discards it.
 pub fn cmd_destroy(reference: Option<&str>, no_save: bool, json: bool) -> Result<()> {
     let ws = load_workspace(reference)?;
-    discover::assert_under_worktrees(&ws.ws_dir)?;
+    crate::renamed::prepare_destroy(&ws.project_dir, &ws.ws_dir)?;
     let gate = Gate::load()?;
     let vcs = crate::vcs::detect(&ws.project_dir)?;
     let save = if no_save { SaveMode::NoSave } else { SaveMode::Save };
@@ -657,6 +655,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use super::*;
+    use crate::generated::write_meta;
 
     #[test]
     fn workon_json_round_trips_through_write_meta() {

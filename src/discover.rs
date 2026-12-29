@@ -158,7 +158,7 @@ fn resolve_against(base: &Path, target: &str) -> PathBuf {
 
 /// Parse a `.git` file's single-line `gitdir: <path>` directive without stripping
 /// significant trailing spaces from the path.
-fn parse_gitdir_file(contents: &str) -> Option<&str> {
+pub(crate) fn parse_gitdir_file(contents: &str) -> Option<&str> {
     let line = contents.trim_end_matches(['\r', '\n']);
     if line.contains(['\r', '\n']) {
         return None;

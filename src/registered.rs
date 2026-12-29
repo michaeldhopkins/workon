@@ -21,12 +21,12 @@ use crate::{discover, forget_hint};
 const LIST_TEMPLATE: &str =
     "name.escape_json() ++ \"\\0\" ++ if(root, stringify(root).escape_json(), \"null\") ++ \"\\0\"";
 
-struct Registered {
-    name: String,
-    root: Option<PathBuf>,
+pub(crate) struct Registered {
+    pub(crate) name: String,
+    pub(crate) root: Option<PathBuf>,
     /// Both fields re-encode to the bytes jj emitted. A field that does not
     /// is never a directory we delete.
-    exact: bool,
+    pub(crate) exact: bool,
 }
 
 struct Known {
@@ -69,31 +69,42 @@ pub(crate) struct Unmanaged {
 /// `<project>-<ws_id>` spelling when the project is not a jj repo. `None` becomes
 /// the caller's existing "is not named" error; a jj failure is not turned into that.
 pub(crate) fn identity(project_dir: &Path, project_name: &str, ws_dir: &Path) -> Result<String> {
-    let found = if project_dir.join(".jj").is_dir() {
-        name_at_root(project_dir, ws_dir)?
-    } else {
-        discover::ws_id_of(ws_dir, project_name)
-    };
-    if let Some(name) = found {
-        return Ok(name);
-    }
-    // No registration left: only a direct child of ~/.worktrees keeps its own name.
-    if project_dir.join(".jj").is_dir()
-        && discover::is_worktree_dir(ws_dir)
-        && let Some(name) = ws_dir.file_name().and_then(|n| n.to_str()).filter(|n| !n.is_empty())
+    if project_dir.join(".jj").is_dir() {
+        let regs = list_registered(project_dir)?;
+        if let Some(name) = name_from(&regs, ws_dir)? {
+            return Ok(name);
+        }
+        if let Some(resolved) = crate::renamed::resolve_jj_identity(&regs, project_name, ws_dir)? {
+            return Ok(resolved.ws_id);
+        }
+        // No registration left: only a direct child of ~/.worktrees keeps its own name.
+        if discover::is_worktree_dir(ws_dir)
+            && let Some(name) = ws_dir.file_name().and_then(|n| n.to_str()).filter(|n| !n.is_empty())
+        {
+            return Ok(name.to_string());
+        }
+    } else if let Some(name) =
+        discover::ws_id_of(ws_dir, project_name).or_else(|| crate::renamed::resolve_git_identity(project_name, ws_dir))
     {
-        return Ok(name.to_string());
+        return Ok(name);
     }
     bail!("{} is not named <project>-<ws_id> for project {project_name}", ws_dir.display())
 }
 
 /// Jj's name at `ws_dir`, or `None` for an unregistered direct child of `~/.worktrees`.
 pub(crate) fn name_to_forget(project_dir: &Path, ws_dir: &Path) -> Result<Option<String>> {
-    let name = name_at_root(project_dir, ws_dir)?;
-    if name.is_some() || discover::is_worktree_dir(ws_dir) {
-        return Ok(name);
+    let regs = list_registered(project_dir)?;
+    if let Some(name) = name_from(&regs, ws_dir)? {
+        return Ok(Some(name));
     }
-    identity(project_dir, project_dir.file_name().and_then(|n| n.to_str()).unwrap_or(""), ws_dir).map(Some)
+    let project_name = project_dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if let Some(resolved) = crate::renamed::resolve_jj_identity(&regs, project_name, ws_dir)? {
+        return Ok(resolved.forget_name);
+    }
+    if discover::is_worktree_dir(ws_dir) {
+        return Ok(None);
+    }
+    identity(project_dir, project_name, ws_dir).map(Some)
 }
 
 /// The single workspace `token` names: a jj registration, or a git-only worktree's
@@ -217,12 +228,12 @@ fn parse_root_field(raw: &str) -> Option<(Option<PathBuf>, bool)> {
     }
 }
 
-fn name_at_root(project_dir: &Path, ws_dir: &Path) -> Result<Option<String>> {
-    name_from(list_registered(project_dir)?, ws_dir)
+pub(crate) fn name_at_root(project_dir: &Path, ws_dir: &Path) -> Result<Option<String>> {
+    name_from(&list_registered(project_dir)?, ws_dir)
 }
 
 /// The one exact registration at `ws_dir`. Inexact or several names are a refusal.
-fn name_from(regs: Vec<Registered>, ws_dir: &Path) -> Result<Option<String>> {
+fn name_from(regs: &[Registered], ws_dir: &Path) -> Result<Option<String>> {
     let wanted = canonical(ws_dir);
     let hits: Vec<&Registered> = regs
         .iter()
@@ -346,7 +357,7 @@ fn detail_of(root: Option<&Path>) -> String {
     root.map(|path| canonical(path).display().to_string()).unwrap_or_else(|| "no root".to_string())
 }
 
-fn canonical(path: &Path) -> PathBuf {
+pub(crate) fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
@@ -367,7 +378,7 @@ fn asked_matches(known: &Known, asked: &Asked<'_>) -> bool {
 }
 
 /// Component equality, so a shared string prefix (`/wt` vs `/wt-evil`) is not a match.
-fn same_path(left: &Path, right: &Path) -> bool {
+pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
     left.components().eq(right.components())
 }
 
@@ -450,9 +461,9 @@ mod tests {
         let dir = std::fs::canonicalize(tmp.path()).unwrap().join("ws");
         std::fs::create_dir(&dir).unwrap();
         let exact = Registered { name: "kept".into(), root: Some(dir.clone()), exact: true };
-        assert_eq!(name_from(vec![exact], &dir).unwrap().as_deref(), Some("kept"));
+        assert_eq!(name_from(&[exact], &dir).unwrap().as_deref(), Some("kept"));
         let inexact = Registered { name: "bad".into(), root: Some(dir.clone()), exact: false };
-        let err = name_from(vec![inexact], &dir).unwrap_err().to_string();
+        let err = name_from(&[inexact], &dir).unwrap_err().to_string();
         assert_eq!(
             err,
             format!(
@@ -470,7 +481,7 @@ mod tests {
             Registered { name: "beta".into(), root: Some(dir.clone()), exact: true },
             Registered { name: "alpha".into(), root: Some(dir.clone()), exact: true },
         ];
-        let err = name_from(regs, &dir).unwrap_err().to_string();
+        let err = name_from(&regs, &dir).unwrap_err().to_string();
         assert_eq!(
             err,
             "/worktrees/same is registered as more than one jj workspace (alpha, beta). \
@@ -586,7 +597,7 @@ mod tests {
                 Registered { name: a.clone(), root: Some(root.clone()), exact: true },
                 Registered { name: b.clone(), root: Some(root.clone()), exact: true },
             ];
-            let err = name_from(regs, &root).unwrap_err().to_string();
+            let err = name_from(&regs, &root).unwrap_err().to_string();
             let mut names = [a.as_str(), b.as_str()];
             names.sort_unstable();
             let want = format!(

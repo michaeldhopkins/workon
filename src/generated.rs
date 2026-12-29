@@ -39,6 +39,12 @@ pub(crate) struct WorkspaceMeta {
     pub config: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
+    /// Workspace identifier minted when workon created the workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_id: Option<String>,
+    /// Canonical path where workon created the workspace under `~/.worktrees`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_dir: Option<String>,
     #[serde(default)]
     pub resources: Vec<Resource>,
     #[serde(default)]
@@ -85,6 +91,10 @@ struct StrictMeta {
     config: Option<String>,
     #[serde(default)]
     name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ws_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ws_dir: Option<String>,
     #[serde(default)]
     resources: Vec<Resource>,
     #[serde(default)]
@@ -123,6 +133,15 @@ pub(crate) fn verified_generated_hashes(raw: &[u8]) -> Option<BTreeMap<String, S
     (reencoded.as_bytes() == raw).then_some(strict.generated_hashes)
 }
 
+/// Stamp `ws_id` and canonical `ws_dir` onto `meta` and atomically write
+/// `.workon.json` into the worktree.
+pub(crate) fn write_meta_for(ws_dir: &Path, ws_id: &str, mut meta: WorkspaceMeta) -> Result<()> {
+    let canonical = std::fs::canonicalize(ws_dir).unwrap_or_else(|_| ws_dir.to_path_buf());
+    meta.ws_id = Some(ws_id.to_string());
+    meta.ws_dir = Some(crate::workspace::path_str(&canonical));
+    write_meta(ws_dir, &meta)
+}
+
 /// Atomically write `.workon.json` into the worktree (temp file + rename, the
 /// same recipe `claude_trust` uses) so a crash can't leave a torn file.
 pub(crate) fn write_meta(ws_dir: &Path, meta: &WorkspaceMeta) -> Result<()> {
@@ -132,6 +151,14 @@ pub(crate) fn write_meta(ws_dir: &Path, meta: &WorkspaceMeta) -> Result<()> {
     std::fs::write(tmp.path(), json.as_bytes())?;
     tmp.persist(&path)?;
     Ok(())
+}
+
+/// True when `ws_dir/.workon.json` is a regular (non-symlink) JSON object file.
+pub(crate) fn has_regular_meta(ws_dir: &Path) -> bool {
+    let Some(bytes) = read_regular_file(&ws_dir.join(WORKON_JSON)) else {
+        return false;
+    };
+    matches!(serde_json::from_slice::<serde_json::Value>(&bytes), Ok(serde_json::Value::Object(_)))
 }
 
 /// Read `.workon.json` back. A missing file, directory, symlink, or malformed
