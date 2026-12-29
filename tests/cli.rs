@@ -4816,3 +4816,362 @@ fn destroy_no_save_in_a_git_worktree_does_not_point_at_jj() {
     assert!(stderr.contains(line), "{stderr}");
     assert!(!stderr.contains("jj log"), "{stderr}");
 }
+
+/// Default copy admits only installed dependency trees and small configuration files (<= 64 KiB).
+/// Logs, databases, caches, temporary files, build output, oversized files, and unrelated ignored
+/// directories stay behind, and stderr prints one skipped line with their count and size.
+#[test]
+fn create_copies_only_dependency_trees_and_small_config_files_by_default() {
+    let world = World::new();
+    let proj = world.project(&[
+        (
+            ".gitignore",
+            concat!(
+                "node_modules/\n",
+                "vendor/bundle/\n",
+                ".venv/\n",
+                "sub/vendor/\n",
+                "public/vendor/\n",
+                ".env\n",
+                ".env.huge\n",
+                "config/master.key\n",
+                ".tool/\n",
+                "mise.local.toml\n",
+                "deploy/terraform.tfvars\n",
+                "log/\n",
+                "web/log/\n",
+                "app.db\n",
+                "storage/\n",
+                ".phpunit.cache/\n",
+                "tmp/\n",
+                ".scratch/\n",
+                "target/\n",
+                "dist/\n",
+                "build/\n",
+                ".build/\n",
+                "dumps/\n",
+                "feedback/\n",
+            ),
+        ),
+        ("sub/composer.json", "{}\n"),
+        ("public/robots.txt", "tracked\n"),
+        ("config/app.yml", "tracked\n"),
+        ("deploy/main.tf", "tracked\n"),
+        ("web/app.rb", "tracked\n"),
+    ]);
+
+    // Kept: dependency trees and small config files.
+    ignored_file(&proj, "node_modules/pkg/index.js", "module.exports = {}\n");
+    ignored_file(&proj, "vendor/bundle/ruby/gem.rb", "module Gem; end\n");
+    ignored_file(&proj, ".venv/pyvenv.cfg", "home = /usr/bin\n");
+    ignored_file(&proj, ".venv/bin/activate", "VIRTUAL_ENV=\"/tmp/p/.venv\"\n");
+    ignored_file(&proj, "sub/vendor/autoload.php", "<?php\n");
+    ignored_file(&proj, ".env", "APP_ENV=dev\n");
+    ignored_file(&proj, "config/master.key", "placeholder, not a key");
+    ignored_file(&proj, ".tool/settings.local.json", "{\"permissions\":{}}\n");
+    ignored_file(&proj, "mise.local.toml", "[env]\nFOO = \"bar\"\n");
+    ignored_file(&proj, "deploy/terraform.tfvars", "region = \"us-east-1\"\n");
+
+    // Skipped: logs, databases, caches, temp files, build output, oversized config, session logs, data.
+    let big = "x".repeat(70 * 1024);
+    let skipped = [
+        ("log/development.log", "log line\n"),
+        ("web/log/server.log", "server log\n"),
+        ("app.db", "sqlite bytes"),
+        ("storage/dev.sqlite3", "sqlite bytes"),
+        ("storage/dev.sqlite3-wal", "wal bytes"),
+        (".phpunit.cache/result", "cache"),
+        ("tmp/cache/bootsnap.bin", "cache"),
+        ("tmp/restart.txt", "1"),
+        (".scratch/notes.txt", "scratch"),
+        ("target/debug/app", "binary"),
+        ("dist/bundle.js", "bundle"),
+        ("build/out.o", "object"),
+        (".build/swift.o", "swift"),
+        ("dumps/backup.sql", "CREATE TABLE t (id INT);"),
+        ("feedback/shot.png", "png"),
+        ("public/vendor/asset.js", "published asset"),
+        (".env.huge", big.as_str()),
+        (".tool/sessions/session.jsonl", big.as_str()),
+        (".tool/sessions/small.jsonl", "{\"msg\":\"hi\"}\n"),
+    ];
+    for (rel, body) in skipped {
+        ignored_file(&proj, rel, body);
+    }
+
+    let output = world.workon(&proj).args(["create", "--json"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let ws = PathBuf::from(report["path"].as_str().unwrap());
+
+    for rel in [
+        "node_modules/pkg/index.js",
+        "vendor/bundle/ruby/gem.rb",
+        ".venv/pyvenv.cfg",
+        "sub/vendor/autoload.php",
+        ".env",
+        "config/master.key",
+        ".tool/settings.local.json",
+        "mise.local.toml",
+        "deploy/terraform.tfvars",
+    ] {
+        assert!(ws.join(rel).is_file(), "expected {rel} to be copied; stderr:\n{stderr}");
+    }
+    for (rel, _) in skipped {
+        assert!(!ws.join(rel).exists(), "expected {rel} to be skipped; stderr:\n{stderr}");
+    }
+    let skipped_lines: Vec<&str> = stderr.lines().filter(|l| l.starts_with("Skipped ")).collect();
+    assert_eq!(skipped_lines.len(), 1, "expected exactly one Skipped summary line; stderr:\n{stderr}");
+    assert!(
+        skipped_lines[0].contains(&format!("{} ignored files", skipped.len())) && skipped_lines[0].contains("KiB"),
+        "expected skipped count and size, got: {}",
+        skipped_lines[0]
+    );
+}
+
+/// Even when nothing ignored is on the default list, create skips it cleanly, omits Cloning/Cloned,
+/// and prints the one-line skipped summary with count and size.
+#[test]
+fn create_reports_skipped_ignored_files_even_when_nothing_is_copied() {
+    let world = World::new();
+    let proj = world.project(&[(".gitignore", "target/\n")]);
+    ignored_file(&proj, "target/debug/app", &"a".repeat(4096));
+
+    let output = world.workon(&proj).args(["create", "--json"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let ws = PathBuf::from(report["path"].as_str().unwrap());
+
+    assert!(!ws.join("target").exists(), "target/ must not be copied");
+    assert!(!stderr.contains("Cloning ") && !stderr.contains("Cloned "), "{stderr}");
+    assert!(stderr.contains("Skipped 1 ignored file (4.0 KiB)"), "{stderr}");
+}
+
+/// A project that needs more ignored paths says so in `~/.config/workon/config.toml` under
+/// `[projects."<path>"] copy = [...]`. It applies only to that project, allows large files and
+/// directories, and `--skip-copy-ignored` still copies nothing.
+#[test]
+fn create_copies_project_configured_extra_paths_from_config_toml() {
+    let world = World::new();
+    let proj_a = world.project(&[(".gitignore", "data/\nbuild/\nlog/\n.env\n")]);
+    let proj_b = world.path().join("proj-b");
+    std::fs::create_dir_all(&proj_b).unwrap();
+    world.git(&proj_b, &["init", "-q", "-b", "main"]);
+    std::fs::write(proj_b.join(".gitignore"), "data/\nbuild/\nlog/\n.env\n").unwrap();
+    world.git(&proj_b, &["add", "-A"]);
+    world.git(&proj_b, &["commit", "-q", "-m", "init"]);
+    let origin_b = world.path().join("origin-b.git");
+    world.git(&world.path(), &["init", "-q", "--bare", origin_b.to_str().unwrap()]);
+    world.git(&proj_b, &["remote", "add", "origin", origin_b.to_str().unwrap()]);
+    world.git(&proj_b, &["push", "-q", "origin", "main"]);
+
+    let large_seed = "s".repeat(100 * 1024);
+    for proj in [&proj_a, &proj_b] {
+        ignored_file(proj, "data/seed.sqlite3", &large_seed);
+        ignored_file(proj, "build/out.o", "object");
+        ignored_file(proj, "log/app.log", "log");
+        ignored_file(proj, ".env", "KEY=1\n");
+    }
+
+    write_workon_config(
+        &world,
+        &format!("[projects.{:?}]\ncopy = [\"data/seed.sqlite3\", \"build\"]\n", proj_a.display().to_string()),
+    );
+
+    let out_a = world.workon(&proj_a).args(["create", "--json"]).output().unwrap();
+    assert!(out_a.status.success(), "{out_a:?}");
+    let stderr_a = String::from_utf8_lossy(&out_a.stderr);
+    let ws_a =
+        PathBuf::from(serde_json::from_slice::<serde_json::Value>(&out_a.stdout).unwrap()["path"].as_str().unwrap());
+    assert_eq!(std::fs::read_to_string(ws_a.join("data/seed.sqlite3")).unwrap().len(), large_seed.len());
+    assert_eq!(std::fs::read_to_string(ws_a.join("build/out.o")).unwrap(), "object");
+    assert_eq!(std::fs::read_to_string(ws_a.join(".env")).unwrap(), "KEY=1\n");
+    assert!(!ws_a.join("log/app.log").exists());
+    assert!(stderr_a.contains("Skipped 1 ignored file (3 B)"), "{stderr_a}");
+
+    let out_b = world.workon(&proj_b).args(["create", "--json"]).output().unwrap();
+    assert!(out_b.status.success(), "{out_b:?}");
+    let ws_b =
+        PathBuf::from(serde_json::from_slice::<serde_json::Value>(&out_b.stdout).unwrap()["path"].as_str().unwrap());
+    assert!(!ws_b.join("data/seed.sqlite3").exists(), "config for proj_a must not apply to proj_b");
+    assert!(!ws_b.join("build").exists(), "config for proj_a must not apply to proj_b");
+    assert_eq!(std::fs::read_to_string(ws_b.join(".env")).unwrap(), "KEY=1\n");
+
+    let out_skip = world.workon(&proj_a).args(["create", "--json", "--skip-copy-ignored"]).output().unwrap();
+    assert!(out_skip.status.success(), "{out_skip:?}");
+    let ws_skip =
+        PathBuf::from(serde_json::from_slice::<serde_json::Value>(&out_skip.stdout).unwrap()["path"].as_str().unwrap());
+    assert!(!ws_skip.join("data/seed.sqlite3").exists());
+    assert!(!ws_skip.join("build").exists());
+    assert!(!ws_skip.join(".env").exists());
+}
+
+/// Invalid paths in `[projects."..."].copy` (relative project key, `..` or absolute copy entry)
+/// are refused before creating a workspace or initializing jj.
+#[test]
+fn create_refuses_invalid_project_copy_config_before_jj_init() {
+    let starts_jj = "case \"$1\" in --version) echo 'jj 0.38.0' ;; git) /bin/mkdir -p .jj ;; esac";
+    for (body, needle) in [
+        ("[projects.\"relative/proj\"]\ncopy = [\"build\"]\n", "absolute"),
+        ("[projects.\"/tmp/proj\"]\ncopy = [\"../escape\"]\n", ".."),
+        ("[projects.\"/tmp/proj\"]\ncopy = [\"/etc/passwd\"]\n", "absolute"),
+    ] {
+        let world = World::new();
+        world.stubs.set("jj", starts_jj);
+        write_workon_config(&world, body);
+        let proj = world.project(&[]);
+        let output = world.workon(&proj).args(["create"]).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{body}: should fail");
+        assert!(stderr.contains(needle), "{body}: expected {needle:?} in {stderr}");
+        assert!(!proj.join(".jj").exists(), "{body}: initialized jj before refusing config");
+    }
+}
+
+/// `workon destroy` accepts a jj workspace folder that was renamed aside — both inside `~/.worktrees`
+/// and moved outside `~/.worktrees` at a different directory depth — saves both commits and unsaved
+/// edits under `workon/<ws_id>`, forgets the jj workspace by its recorded identity, and removes the folder.
+#[test]
+fn destroy_accepts_renamed_jj_workspace_inside_and_outside_worktrees_and_saves_work() {
+    let Some(repo) = JjRepo::new() else { return };
+
+    // Case 1: renamed aside inside ~/.worktrees
+    let (ws_id_in, ws_dir_in) = jj_create_named(&repo, "aside-in", Some("main"));
+    std::fs::write(ws_dir_in.join("committed.txt"), "committed work\n").unwrap();
+    jj_in(&repo.world, &ws_dir_in, &["commit", "-m", "committed inside"]);
+    std::fs::write(ws_dir_in.join("unsaved.txt"), "unsaved edit\n").unwrap();
+
+    let renamed_in = repo.world.worktrees().join(".reaping-aside-in");
+    std::fs::rename(&ws_dir_in, &renamed_in).unwrap();
+
+    let out_in =
+        repo.world.workon(&repo.proj).args(["destroy", "--json", renamed_in.to_str().unwrap()]).output().unwrap();
+    assert!(out_in.status.success(), "stderr: {}", String::from_utf8_lossy(&out_in.stderr));
+    let report_in: serde_json::Value = serde_json::from_slice(&out_in.stdout).unwrap();
+    assert_eq!(report_in["ws_id"].as_str(), Some(ws_id_in.as_str()), "{report_in}");
+    let bm_in = format!("workon/{ws_id_in}");
+    assert_eq!(report_in["saved"], serde_json::json!([bm_in]), "{report_in}");
+    assert!(!jj_names(&repo.world, &repo.proj).iter().any(|n| n == &ws_id_in));
+    assert_removed_soon(&renamed_in);
+    let saved_commit =
+        jj_in(&repo.world, &repo.proj, &["log", "--no-graph", "-r", &format!("{bm_in}-"), "-T", "description"]);
+    assert!(saved_commit.contains("committed inside"), "{saved_commit}");
+    let saved_unsaved = jj_in(&repo.world, &repo.proj, &["file", "show", "-r", &bm_in, "unsaved.txt"]);
+    assert_eq!(saved_unsaved, "unsaved edit\n");
+
+    // Case 2: moved outside ~/.worktrees to a deeper staging directory
+    let (ws_id_out, ws_dir_out) = jj_create_named(&repo, "aside-out", Some("main"));
+    std::fs::write(ws_dir_out.join("committed2.txt"), "committed outside\n").unwrap();
+    jj_in(&repo.world, &ws_dir_out, &["commit", "-m", "committed outside"]);
+    std::fs::write(ws_dir_out.join("unsaved2.txt"), "unsaved outside\n").unwrap();
+
+    let staging = repo.world.path().join("staging/deeper");
+    std::fs::create_dir_all(&staging).unwrap();
+    let moved_out = staging.join("moved-aside-ws");
+    std::fs::rename(&ws_dir_out, &moved_out).unwrap();
+
+    let out_out =
+        repo.world.workon(&repo.proj).args(["destroy", "--json", moved_out.to_str().unwrap()]).output().unwrap();
+    assert!(out_out.status.success(), "stderr: {}", String::from_utf8_lossy(&out_out.stderr));
+    let report_out: serde_json::Value = serde_json::from_slice(&out_out.stdout).unwrap();
+    assert_eq!(report_out["ws_id"].as_str(), Some(ws_id_out.as_str()), "{report_out}");
+    let bm_out = format!("workon/{ws_id_out}");
+    assert_eq!(report_out["saved"], serde_json::json!([bm_out]), "{report_out}");
+    assert!(!jj_names(&repo.world, &repo.proj).iter().any(|n| n == &ws_id_out));
+    assert_removed_soon(&moved_out);
+    let saved_commit2 =
+        jj_in(&repo.world, &repo.proj, &["log", "--no-graph", "-r", &format!("{bm_out}-"), "-T", "description"]);
+    assert!(saved_commit2.contains("committed outside"), "{saved_commit2}");
+    let saved_unsaved2 = jj_in(&repo.world, &repo.proj, &["file", "show", "-r", &bm_out, "unsaved2.txt"]);
+    assert_eq!(saved_unsaved2, "unsaved outside\n");
+}
+
+/// `workon destroy` accepts a git-only worktree moved outside `~/.worktrees`, saves commits and
+/// unsaved edits under `workon/<ws_id>`, prunes the worktree registration, and removes the folder.
+#[test]
+fn destroy_accepts_renamed_git_worktree_outside_worktrees_and_saves_work() {
+    let world = World::new();
+    let proj = world.project(&[("app.txt", "v1\n")]);
+    let report = create_json(&world, &proj, "git-aside");
+    let ws_id = report["ws_id"].as_str().unwrap().to_string();
+    let ws_dir = PathBuf::from(report["path"].as_str().unwrap());
+
+    std::fs::write(ws_dir.join("app.txt"), "v2\n").unwrap();
+    world.git(&ws_dir, &["add", "app.txt"]);
+    world.git(&ws_dir, &["commit", "-q", "-m", "git commit"]);
+    std::fs::write(ws_dir.join("unsaved.txt"), "wip\n").unwrap();
+
+    let staging = world.path().join("staging");
+    std::fs::create_dir_all(&staging).unwrap();
+    let moved = staging.join("moved-git-ws");
+    std::fs::rename(&ws_dir, &moved).unwrap();
+
+    let out = world.workon(&proj).args(["destroy", "--json", moved.to_str().unwrap()]).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let destroyed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let branch = format!("workon/{ws_id}");
+    assert_eq!(destroyed["ws_id"].as_str(), Some(ws_id.as_str()), "{destroyed}");
+    assert_eq!(destroyed["saved"], serde_json::json!([branch]), "{destroyed}");
+    assert_removed_soon(&moved);
+
+    assert_eq!(world.git(&proj, &["show", &format!("{branch}:unsaved.txt")]), "wip\n");
+    assert_eq!(world.git(&proj, &["show", &format!("{branch}:app.txt")]), "v2\n");
+    let wt_list = world.git(&proj, &["worktree", "list", "--porcelain"]);
+    assert!(!wt_list.contains(&ws_id), "stale worktree entry remained:\n{wt_list}");
+}
+
+/// `workon destroy` still refuses: a plain folder with a fake `.workon.json`, an outside jj
+/// workspace with no record or a record pointing outside `~/.worktrees`, the main project
+/// checkout even with a `.workon.json`, and a subdirectory inside a renamed workspace.
+#[test]
+fn destroy_refuses_non_workspace_and_outside_folder_without_worktrees_record() {
+    let Some(repo) = JjRepo::new() else { return };
+    std::fs::create_dir_all(repo.world.worktrees()).unwrap();
+
+    // 1. Plain directory outside ~/.worktrees with a forged .workon.json pointing inside ~/.worktrees.
+    let plain = repo.world.path().join("plain-dir");
+    std::fs::create_dir_all(&plain).unwrap();
+    let fake_origin = repo.world.worktrees().join("proj-ws-fake");
+    std::fs::write(
+        plain.join(".workon.json"),
+        serde_json::json!({"ws_id": "ws-fake", "ws_dir": fake_origin.display().to_string()}).to_string(),
+    )
+    .unwrap();
+    repo.world.workon(&repo.proj).args(["destroy", "--no-save", plain.to_str().unwrap()]).assert().failure();
+    assert!(plain.exists(), "plain directory must not be removed");
+
+    // 2. Real jj workspace created outside ~/.worktrees, with a record pointing outside ~/.worktrees.
+    let outside_ws = repo.world.path().join("outside-ws");
+    repo.add(&outside_ws, "outside-ws");
+    std::fs::write(
+        outside_ws.join(".workon.json"),
+        serde_json::json!({"ws_id": "outside-ws", "ws_dir": outside_ws.display().to_string()}).to_string(),
+    )
+    .unwrap();
+    repo.world.workon(&repo.proj).args(["destroy", "--no-save", outside_ws.to_str().unwrap()]).assert().failure();
+    assert!(outside_ws.exists(), "outside workspace must not be removed");
+    assert!(jj_names(&repo.world, &repo.proj).iter().any(|n| n == "outside-ws"));
+
+    // 3. Main project checkout even if it holds a .workon.json naming a path inside ~/.worktrees.
+    std::fs::write(
+        repo.proj.join(".workon.json"),
+        serde_json::json!({"ws_id": "ws-main", "ws_dir": fake_origin.display().to_string()}).to_string(),
+    )
+    .unwrap();
+    repo.world.workon(&repo.proj).args(["destroy", "--no-save", repo.proj.to_str().unwrap()]).assert().failure();
+    assert!(repo.proj.exists(), "main project checkout must not be removed");
+    std::fs::remove_file(repo.proj.join(".workon.json")).unwrap();
+
+    // 4. A subdirectory inside a renamed workspace is still refused.
+    let (ws_id, ws_dir) = jj_create_named(&repo, "sub-guard", Some("main"));
+    let renamed = repo.world.path().join("renamed-sub-guard");
+    std::fs::rename(&ws_dir, &renamed).unwrap();
+    let nested = renamed.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    repo.world.workon(&repo.proj).args(["destroy", "--no-save", nested.to_str().unwrap()]).assert().failure();
+    assert!(nested.exists(), "subdirectory inside renamed workspace must not be removed");
+    assert!(renamed.exists(), "renamed workspace must stay when destroy was given a subdirectory");
+    assert!(jj_names(&repo.world, &repo.proj).iter().any(|n| n == &ws_id));
+}
