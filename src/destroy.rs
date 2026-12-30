@@ -275,7 +275,7 @@ fn missing_worktree_child(worktrees: &Path, cwd: &Path, path: &Path) -> Option<S
     let abs = if path.is_absolute() { path.to_path_buf() } else { cwd.join(path) };
     let parent = abs.parent()?;
     let name = abs.file_name()?.to_str()?;
-    if name.is_empty() || name == "." || name == discover::KEPT_DIR {
+    if name == discover::KEPT_DIR {
         return None;
     }
     let root_canon = canonicalize_dir_or_parent(worktrees)?;

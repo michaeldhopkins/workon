@@ -6331,3 +6331,52 @@ fn a_linked_venv_is_not_repaired_in_place() {
 fn a_linked_pth_file_is_not_repaired_through() {
     assert_venv_link_is_not_repaired(".venv/\n", ".venv/lib/python3/site-packages/shared.pth", "envs/shared.pth");
 }
+
+#[test]
+fn for_edits_a_workspace_that_was_moved_outside_the_worktrees_folder() {
+    let world = World::new();
+    let proj = world.project(&[("app.txt", "v1\n")]);
+    let report = create_json(&world, &proj, "moved");
+    let staging = world.path().join("staging");
+    std::fs::create_dir_all(&staging).unwrap();
+    let moved = staging.join("moved-ws");
+    std::fs::rename(report["path"].as_str().unwrap(), &moved).unwrap();
+    let moved = moved.to_str().unwrap();
+
+    world.workon(&proj).args(["for", moved, "--add", "kept"]).assert().success();
+    world.workon(&proj).args(["for", moved]).assert().success().stdout("kept\n");
+}
+
+#[test]
+fn create_says_how_many_listed_files_it_copies() {
+    let world = World::new();
+    let proj = world.project(&[(".gitignore", ".env\nother\n")]);
+    ignored_file(&proj, ".env", "A=1\n");
+    ignored_file(&proj, "other", "x\n");
+    ignored_file(&proj, ".worktreeinclude", ".env\n");
+
+    let output = world.workon(&proj).args(["create", "--json"]).output().unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("Cloning 1 gitignored files"), "{stderr}");
+    assert!(!stderr.contains("Skipped"), "{stderr}");
+}
+
+/// Git is told to ignore case and workon's own matcher is not, so git lists a
+/// file the patterns do not select. It stays behind and is counted.
+#[test]
+fn create_counts_a_file_git_matches_and_the_patterns_do_not_select() {
+    let world = World::new();
+    let proj = world.project(&[(".gitignore", "other\n")]);
+    world.git(&proj, &["config", "core.ignorecase", "true"]);
+    ignored_file(&proj, "other", "x\n");
+    ignored_file(&proj, ".worktreeinclude", "OTHER\n");
+
+    let output = world.workon(&proj).args(["create", "--json"]).output().unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("Skipped 1 ignored file"), "{stderr}");
+    assert!(!stderr.contains("Cloning"), "{stderr}");
+}

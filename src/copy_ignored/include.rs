@@ -64,9 +64,7 @@ pub(super) fn copy_listed(
     let matched = list_matched(project_dir, rules.patterns())?;
     let chosen = choose(project_dir, &ignored, &matched, rules);
     let mut copy_plan = plan::build_included(&chosen, entries);
-    if !copy_plan.kept_files.is_empty() || !copy_plan.clone_dirs.is_empty() {
-        copy_into(project_dir, ws_dir, entries, &mut copy_plan);
-    }
+    copy_into(project_dir, ws_dir, entries, &mut copy_plan);
     report_skipped(project_dir, &copy_plan);
     let listed: Vec<String> = ignored.into_iter().map(|entry| entry.path).collect();
     Ok(report(project_dir, &listed, entries))
@@ -111,9 +109,6 @@ fn report_skipped(project_dir: &Path, copy_plan: &CopyPlan) {
         })
         .cloned()
         .collect();
-    if files.is_empty() {
-        return;
-    }
     let (count, bytes) = plan::measure_skipped(project_dir, &files);
     if count > 0 {
         eprintln!("{}", copy_policy::skipped_summary(count, bytes));
@@ -228,16 +223,14 @@ fn stays_relative(rel: &str) -> bool {
 
 fn longest_ancestor<'a>(path: &str, dirs: &'a HashSet<String>) -> Option<&'a str> {
     let mut cursor = path;
-    let mut best: Option<&str> = None;
+    // Walking up from the path, the first folder found is the longest.
     while let Some((parent, _)) = cursor.rsplit_once('/') {
-        if let Some(found) = dirs.get(parent)
-            && best.is_none_or(|current| found.len() > current.len())
-        {
-            best = Some(found.as_str());
+        if let Some(found) = dirs.get(parent) {
+            return Some(found);
         }
         cursor = parent;
     }
-    best
+    None
 }
 
 fn sits_in_nested_repo(project_dir: &Path, rel: &str, is_dir: bool) -> bool {
@@ -262,4 +255,41 @@ fn sits_in_nested_repo(project_dir: &Path, rel: &str, is_dir: bool) -> bool {
 fn dir_is_nested(project_dir: &Path, rel: &str) -> bool {
     let dir = project_dir.join(rel);
     [".git", ".jj"].iter().any(|name| std::fs::symlink_metadata(dir.join(name)).is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_include_file_is_absent_and_one_that_cannot_be_looked_at_is_unusable() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(matches!(load(tmp.path()), Load::Absent));
+        let file = tmp.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        assert!(matches!(load(&file), Load::Unusable(message) if message == UNREADABLE));
+    }
+
+    #[test]
+    fn repository_metadata_is_never_listed() {
+        let listed = parse_listed(".git\0.jj\0.git/config\0.jj/repo\0/\0\0cache/\0.env\0.gitmodules\0");
+        let listed: Vec<(&str, bool)> = listed.iter().map(|entry| (entry.path.as_str(), entry.is_dir)).collect();
+        assert_eq!(listed, [("cache", true), (".env", false), (".gitmodules", false)]);
+    }
+
+    #[test]
+    fn only_a_path_that_stays_in_the_checkout_is_chosen() {
+        assert!(stays_relative("a/b"));
+        assert!(!stays_relative("/a"));
+        assert!(!stays_relative("a/../../b"));
+        assert!(!stays_relative("../b"));
+    }
+
+    #[test]
+    fn the_longest_listed_folder_above_a_path_is_its_ancestor() {
+        let dirs: HashSet<String> = ["a", "a/b"].map(String::from).into();
+        assert_eq!(longest_ancestor("a/b/c/d", &dirs), Some("a/b"));
+        assert_eq!(longest_ancestor("a/x", &dirs), Some("a"));
+        assert_eq!(longest_ancestor("a", &dirs), None);
+    }
 }

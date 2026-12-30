@@ -215,8 +215,7 @@ fn finish_dir(ctx: &CopyCtx<'_>, dir: &Path) {
         if meta.file_type().is_symlink() {
             respell(ctx, &path);
         } else if meta.is_dir() {
-            let name = entry.file_name();
-            if name == ".git" || name == ".jj" || contains_vcs_marker(&path) {
+            if contains_vcs_marker(&path) {
                 remove_repository(ctx, &path);
             } else {
                 finish_dir(ctx, &path);
@@ -252,4 +251,69 @@ fn contains_vcs_marker(dir: &Path) -> bool {
         return false;
     };
     read.flatten().any(|entry| entry.file_name() == ".git" || entry.file_name() == ".jj")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    #[test]
+    fn a_path_may_pass_through_so_many_links_and_no_more() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        for hop in 0..=LINK_HOPS {
+            symlink(format!("l{}", hop + 1), root.join(format!("l{hop}"))).unwrap();
+        }
+        let end = root.join(format!("l{}", LINK_HOPS + 1));
+        assert_eq!(resolve(root.clone(), Path::new("l1")), Some(end));
+        assert_eq!(resolve(root.clone(), Path::new("l0")), None);
+        symlink("loop", root.join("loop")).unwrap();
+        assert_eq!(resolve(root, Path::new("loop")), None);
+    }
+
+    #[test]
+    fn a_folder_link_is_written_through_only_when_it_is_a_folder_in_the_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (ws, outside) = (tmp.path().join("ws"), tmp.path().join("outside"));
+        std::fs::create_dir_all(ws.join("real")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(ws.join("file"), "x").unwrap();
+        symlink("real", ws.join("in")).unwrap();
+        symlink("file", ws.join("to-file")).unwrap();
+        symlink(&outside, ws.join("out")).unwrap();
+
+        assert!(lands_inside(&ws, "in/new"));
+        assert!(!lands_inside(&ws, "to-file/new"));
+        assert!(!lands_inside(&ws, "out/new"));
+    }
+
+    #[test]
+    fn a_folder_left_out_is_named_once_and_not_its_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (ws, outside) = (tmp.path().join("ws"), tmp.path().join("outside"));
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        symlink(&outside, ws.join("a")).unwrap();
+        symlink(&outside, ws.join("b")).unwrap();
+        let strings = |paths: &[&str]| paths.iter().map(|path| (*path).to_string()).collect::<Vec<_>>();
+        let mut plan = CopyPlan {
+            clone_dirs: strings(&["a/dir"]),
+            kept_files: strings(&["a/dir/file", "b/file", "kept"]),
+            skipped: Vec::new(),
+            seal_links: true,
+        };
+        super::super::take_warnings();
+
+        keep_inside(&ws, &mut plan);
+
+        assert!(plan.clone_dirs.is_empty());
+        assert_eq!(plan.kept_files, ["kept"]);
+        let warnings = super::super::take_warnings().join("\n");
+        for named in ["copy a/dir:", "copy b/file:"] {
+            assert!(warnings.contains(named), "{named}: {warnings}");
+        }
+        assert!(!warnings.contains("a/dir/file"), "{warnings}");
+    }
 }

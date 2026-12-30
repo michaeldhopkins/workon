@@ -58,10 +58,8 @@ impl Rules {
             }
             acc.push_str(part);
             let last = idx + 1 == parts.len();
-            match self.gitignore.matched(Path::new(&acc), !last || is_dir) {
-                ignore::Match::Ignore(_) => return true,
-                ignore::Match::Whitelist(_) if last => return false,
-                ignore::Match::Whitelist(_) | ignore::Match::None => {}
+            if matches!(self.gitignore.matched(Path::new(&acc), !last || is_dir), ignore::Match::Ignore(_)) {
+                return true;
             }
         }
         false
@@ -102,7 +100,7 @@ pub(crate) fn parse(text: &str) -> Result<Rules, Fault> {
 }
 
 fn is_negation(line: &str) -> bool {
-    line.starts_with('!') && !line.starts_with("\\!")
+    line.starts_with('!')
 }
 
 fn pattern_body(line: &str) -> &str {
@@ -198,6 +196,13 @@ mod tests {
         assert!(hidden.reaches_into(".tool"));
         assert!(hidden.reaches_into("pkg/.tool"));
         assert!(!hidden.reaches_into("vendor"));
+    }
+
+    #[test]
+    fn a_folder_pattern_does_not_select_a_file_of_that_name() {
+        let rules = parse("pkg/cache/\n").unwrap();
+        assert!(rules.is_selected("pkg/cache", true));
+        assert!(!rules.is_selected("pkg/cache", false));
     }
 
     #[test]

@@ -173,19 +173,17 @@ where
     Ok(meta)
 }
 
-#[cfg(unix)]
 fn lock_workspace(ws_dir: &Path) -> Result<std::fs::File> {
-    let dir = std::fs::File::open(ws_dir)?;
-    dir.lock()?;
-    Ok(dir)
-}
-
-#[cfg(not(unix))]
-fn lock_workspace(ws_dir: &Path) -> Result<std::fs::File> {
-    let canonical = std::fs::canonicalize(ws_dir).unwrap_or_else(|_| ws_dir.to_path_buf());
-    let digest = sha256_hex(canonical.to_string_lossy().as_bytes());
-    let lock_path = std::env::temp_dir().join(format!("workon-meta-{digest}.lock"));
-    let file = std::fs::OpenOptions::new().create(true).write(true).open(lock_path)?;
+    #[cfg(unix)]
+    let file = std::fs::File::open(ws_dir)?;
+    // A directory cannot be opened as a file here, so the lock lives in the temp folder.
+    #[cfg(not(unix))]
+    let file = {
+        let canonical = std::fs::canonicalize(ws_dir).unwrap_or_else(|_| ws_dir.to_path_buf());
+        let digest = sha256_hex(canonical.to_string_lossy().as_bytes());
+        let lock_path = std::env::temp_dir().join(format!("workon-meta-{digest}.lock"));
+        std::fs::OpenOptions::new().create(true).write(true).open(lock_path)?
+    };
     file.lock()?;
     Ok(file)
 }
@@ -265,6 +263,15 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn a_missing_record_can_be_started_and_an_unreachable_one_cannot() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(read_modifiable_meta(tmp.path()).is_ok());
+        let file = tmp.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        assert!(read_modifiable_meta(&file).is_err());
+    }
 
     #[test]
     fn unmodified_checks_generated_files_by_content() {

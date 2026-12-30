@@ -1680,6 +1680,34 @@ mod tests {
     }
 
     #[test]
+    fn filling_a_folder_leaves_what_is_there_and_takes_no_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "payload/\n");
+        for file in ["payload/linked/a", "payload/was-file", "payload/sub/new", "payload/sub/.jj/x"] {
+            write(&project.join(file), "from source");
+        }
+        write(&project.join("payload/nested/.git/config"), "x");
+        include_file(&project, "payload/\n");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        reset_copy_counts();
+
+        let (_hold, ws) = ws_with(&project, |ws| {
+            std::fs::create_dir_all(ws.join("payload/sub")).unwrap();
+            std::fs::create_dir_all(ws.join("payload/was-file")).unwrap();
+            symlink(&outside, ws.join("payload/linked")).unwrap();
+        });
+
+        assert!(!outside.join("a").exists(), "written through a link");
+        assert_eq!(std::fs::read_to_string(ws.join("payload/sub/new")).unwrap(), "from source");
+        assert!(!ws.join("payload/sub/.jj").exists());
+        assert!(!ws.join("payload/nested").exists());
+        assert_eq!(clone_calls(), 0, "a repository is not cloned and then removed");
+        let warnings = take_warnings();
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
     fn a_name_does_not_copy_a_longer_sibling() {
         let tmp = tempfile::tempdir().unwrap();
         let project = repo(tmp.path(), "cache/\ncache2/\n");
