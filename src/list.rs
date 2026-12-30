@@ -18,12 +18,13 @@ pub(crate) struct WorkspaceRow {
     pub(crate) project: Option<String>,
     pub(crate) ws_dir: PathBuf,
     pub(crate) status: &'static str,
+    pub(crate) for_labels: Vec<String>,
 }
 
 /// `workon list`: workspaces whose project is at or under cwd, plus any stale
 /// (unresolvable) worktrees, which are surfaced from anywhere so leaks are
-/// visible.
-pub fn cmd_list(json: bool) -> Result<()> {
+/// visible. When `for_label` is given, keeps only exact matches.
+pub fn cmd_list(for_label: Option<&str>, json: bool) -> Result<()> {
     let cwd = std::env::current_dir()?;
     let cwd_c = std::fs::canonicalize(&cwd).unwrap_or(cwd);
     let scan = discover::scan_worktrees(&discover::worktrees_dir()?, &cwd_c);
@@ -43,6 +44,7 @@ pub fn cmd_list(json: bool) -> Result<()> {
             let project_dir = census.projects.get(ws_dir).map(PathBuf::as_path);
             describe_workspace(ws_dir, project_dir, &cwd_c, &census.names, &divergence)
         })
+        .filter(|row| crate::labels::matches_for_filter(&row.for_labels, for_label))
         .collect();
     // Before every return, including JSON and the empty table: the registrations
     // jj has that this list does not manage.
@@ -59,6 +61,7 @@ pub fn cmd_list(json: bool) -> Result<()> {
                     "project": r.project,
                     "ws_dir": path_str(&r.ws_dir),
                     "status": r.status,
+                    "for": r.for_labels,
                 })
             })
             .collect();
@@ -103,13 +106,15 @@ pub(crate) fn describe_workspace(
     let dir_basename = || ws_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
 
     let Some(project_dir) = project_dir else {
+        let meta = read_meta(ws_dir);
         return Some(WorkspaceRow {
             ws_id: dir_basename(),
-            name: read_meta(ws_dir).name,
+            name: meta.name,
             age_seconds: workspace_age_seconds(ws_dir),
             project: None,
             ws_dir: ws_dir.to_path_buf(),
             status: "stale",
+            for_labels: meta.for_labels,
         });
     };
     let project_dir_c = std::fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
@@ -117,12 +122,20 @@ pub(crate) fn describe_workspace(
         return None;
     }
     let age_seconds = workspace_age_seconds(ws_dir);
-    let name = read_meta(ws_dir).name;
+    let meta = read_meta(ws_dir);
     let project_name = project_dir.file_name().map(|n| n.to_string_lossy().into_owned());
     let listed = crate::registered::listed_name(names, ws_dir, project_dir, project_name.as_deref());
     let status = divergence.get(&project_dir_c).map_or("active", |d| d.status(listed.as_deref()));
     let ws_id = listed.unwrap_or_else(dir_basename);
-    Some(WorkspaceRow { ws_id, name, age_seconds, project: project_name, ws_dir: ws_dir.to_path_buf(), status })
+    Some(WorkspaceRow {
+        ws_id,
+        name: meta.name,
+        age_seconds,
+        project: project_name,
+        ws_dir: ws_dir.to_path_buf(),
+        status,
+        for_labels: meta.for_labels,
+    })
 }
 
 fn workspace_age_seconds(ws_dir: &Path) -> u64 {

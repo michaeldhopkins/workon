@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.34.0] - 2026-12-29
+
+### Features
+
+- `workon create --for TEXT` (repeatable) stores short opaque labels in `.workon.json` under `for` (up to 20 labels per workspace, up to 200 characters each, no control characters; duplicates are stored once). Older `.workon.json` files without `for` keep working, and older versions of workon can read the new files.
+- `workon for [WORKSPACE]` prints a workspace's `for` labels one per line. `--add TEXT` and `--remove TEXT` edit them under a lock while keeping `meta_sha256` valid.
+- `workon list --json` includes `for` for every workspace (an empty array when unset), and `workon list --for TEXT` keeps only exact matches (with or without `--json`).
+- `workon destroy WORKSPACE --json` prints one JSON object on every outcome (`ws_id`, `removed`, `already_gone`, `bookmark`, `reason`, `saved`, `dropped`, `kept`) while keeping exit codes unchanged and listing them in `workon destroy --help`. Destroying a workspace that is already gone now exits 0 and says so.
+
 ## [0.33.2] - 2026-12-29
 
 ### Fixes

@@ -107,17 +107,32 @@ pub(crate) fn name_to_forget(project_dir: &Path, ws_dir: &Path) -> Result<Option
     identity(project_dir, project_name, ws_dir).map(Some)
 }
 
-/// The single workspace `token` names: a jj registration, or a git-only worktree's
-/// ws_id / nickname. Same miss and ambiguity errors as before.
-pub(crate) fn root_for_token(token: &str) -> Result<PathBuf> {
+pub(crate) enum TokenLookup {
+    Found(PathBuf),
+    NotFound,
+}
+
+/// Look up `token` among known workspaces, distinguishing "not found" from an
+/// ambiguity or lookup error so `destroy` can treat missing workspaces as
+/// already gone without masking real failures.
+pub(crate) fn lookup_token(token: &str) -> Result<TokenLookup> {
     match find(&collect_known()?, &Asked::Token(token)) {
-        Found::One(hit) => Ok(hit.root.clone()),
-        Found::None => bail!("no workspace matches '{token}' (see: workon list)"),
+        Found::One(hit) => Ok(TokenLookup::Found(hit.root.clone())),
+        Found::None => Ok(TokenLookup::NotFound),
         Found::Many(hits) => {
             let listed =
                 hits.iter().map(|hit| hit.root.to_string_lossy().into_owned()).collect::<Vec<_>>().join("\n  ");
             bail!("'{token}' is ambiguous; matches:\n  {listed}")
         }
+    }
+}
+
+/// The single workspace `token` names: a jj registration, or a git-only worktree's
+/// ws_id / nickname. Same miss and ambiguity errors as before.
+pub(crate) fn root_for_token(token: &str) -> Result<PathBuf> {
+    match lookup_token(token)? {
+        TokenLookup::Found(root) => Ok(root),
+        TokenLookup::NotFound => bail!("no workspace matches '{token}' (see: workon list)"),
     }
 }
 

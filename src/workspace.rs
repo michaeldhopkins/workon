@@ -7,6 +7,7 @@ use rand::Rng;
 
 use crate::claude_trust;
 use crate::copy_ignored::CopyIgnored;
+use crate::destroy::teardown;
 use crate::discover::{self, WsRef};
 use crate::generated::{read_meta, write_meta_for, WorkspaceMeta, ENV_TEST_LOCAL, WORKON_JSON};
 use crate::layout::{self, Config, ResolvedLayout};
@@ -14,7 +15,7 @@ use crate::mux;
 use crate::not_ready;
 use crate::predestroy::Gate;
 use crate::provision::{self, Provisioner, Resource};
-use crate::save_prompt::{resolve_unsaved_work, SaveMode, TeardownTarget};
+use crate::save_prompt::SaveMode;
 use crate::session;
 use crate::stale;
 use crate::vcs::Vcs;
@@ -40,27 +41,29 @@ pub struct WorkspaceOptions<'a> {
 /// provision → attach → teardown phases. Constructed by `provision`; in a
 /// fresh process (headless `destroy`) it will be rebuilt by `load_workspace`
 /// with the provenance fields sourced from `.workon.json`.
-struct Workspace {
-    ws_id: String,
+pub(crate) struct Workspace {
+    pub(crate) ws_id: String,
     /// Original (un-slugified) label, if the workspace was named.
-    name: Option<String>,
-    project_dir: PathBuf,
-    project_name: String,
-    ws_dir: PathBuf,
+    pub(crate) name: Option<String>,
+    pub(crate) project_dir: PathBuf,
+    pub(crate) project_name: String,
+    pub(crate) ws_dir: PathBuf,
     /// The commit `create_workspace` pinned as the branch point. Teardown diffs
     /// against this in jj when available; `None` only means the base is not
     /// known (the VCS is still checked).
-    base: Option<String>,
+    pub(crate) base: Option<String>,
     /// Layout the workspace was created with; `attach` falls back to it when no
     /// `-c` is passed.
-    config: Option<String>,
+    pub(crate) config: Option<String>,
     /// External resources provisioners created (test DBs, …) — teardown undoes
     /// each. Empty when nothing was provisioned.
-    resources: Vec<Resource>,
+    pub(crate) resources: Vec<Resource>,
     /// Setup steps that failed during this process's `provision`; never read back from disk.
-    failed_steps: Vec<String>,
+    pub(crate) failed_steps: Vec<String>,
     /// Skip-list rows for `create --json`. Empty when the list was not applied.
-    skip_copy: Vec<crate::skip_copy::SkipHit>,
+    pub(crate) skip_copy: Vec<crate::skip_copy::SkipHit>,
+    /// Short opaque `for` labels recorded in `.workon.json`.
+    pub(crate) for_labels: Vec<String>,
 }
 
 pub(crate) fn recorded_name(ws_dir: &Path) -> Option<String> {
@@ -79,7 +82,8 @@ pub fn run_workspace(
 ) -> Result<bool> {
     let WorkspaceOptions { skip_copy_ignored, skip_copy, label, resume, config, cfg } = opts;
     Gate::load()?; // fail early; each teardown reads the gate afresh (see `Gate::load`)
-    let ws = provision(project_dir, project_name, skip_copy_ignored, skip_copy, label, config, vcs)?;
+    let meta = ProvisionMeta { label, config, for_labels: &[] };
+    let ws = provision(project_dir, project_name, skip_copy_ignored, skip_copy, meta, vcs)?;
     // The stdin lock is released at the end of this statement; teardown's save prompt reads stdin too.
     let open = not_ready::ask_open_anyway(&ws.failed_steps, &mut std::io::stdin().lock(), &mut std::io::stderr());
     if !open {
@@ -93,14 +97,11 @@ pub fn run_workspace(
     Ok(true)
 }
 
-/// What teardown did, for `destroy --json` and tests.
-struct TeardownOutcome {
-    /// Bookmark/branch names created to rescue work (`workon/<ws_id>[-<id>]`).
-    saved: Vec<String>,
-    /// Test databases (and other resources) dropped.
-    dropped: Vec<String>,
-    /// Where files too large to save were moved.
-    kept: Vec<String>,
+#[derive(Clone, Copy, Default)]
+struct ProvisionMeta<'a> {
+    label: Option<&'a str>,
+    config: Option<&'a str>,
+    for_labels: &'a [String],
 }
 
 /// Everything up to (but not including) the interactive session: create the
@@ -112,8 +113,7 @@ fn provision(
     project_name: &str,
     skip_copy_ignored: bool,
     skip_copy: &[String],
-    label: Option<&str>,
-    config: Option<&str>,
+    meta: ProvisionMeta<'_>,
     vcs: &dyn Vcs,
 ) -> Result<Workspace> {
     let (entries, extra_copy) = crate::copy_ignored::resolve_for_project(skip_copy_ignored, skip_copy, project_dir)?;
@@ -122,8 +122,7 @@ fn provision(
         project_dir,
         project_name,
         CopyIgnored { skip_all: skip_copy_ignored, entries: &entries, extra_copy: &extra_copy },
-        label,
-        config,
+        meta,
         vcs,
         &provision::provisioners(),
     )?;
@@ -154,8 +153,7 @@ fn provision_in(
         project_dir,
         project_name,
         CopyIgnored { skip_all: skip_copy_ignored, entries: &[], extra_copy: &[] },
-        label,
-        config,
+        ProvisionMeta { label, config, for_labels: &[] },
         vcs,
         provisioners,
     )
@@ -166,11 +164,11 @@ fn provision_copied(
     project_dir: &Path,
     project_name: &str,
     copy: CopyIgnored<'_>,
-    label: Option<&str>,
-    config: Option<&str>,
+    spec: ProvisionMeta<'_>,
     vcs: &dyn Vcs,
     provisioners: &[Box<dyn Provisioner>],
 ) -> Result<Workspace> {
+    let ProvisionMeta { label, config, for_labels } = spec;
     let ws_id = match label {
         Some(l) => format!("{}-{}", generate_ws_id(), slugify(l)),
         None => generate_ws_id(),
@@ -247,6 +245,7 @@ fn provision_copied(
         env: env.into_iter().collect(),
         session_env: session_env.into_iter().collect(),
         generated_hashes,
+        for_labels: for_labels.to_vec(),
         ..Default::default()
     };
     match write_meta_for(&ws_dir, &ws_id, meta) {
@@ -265,6 +264,7 @@ fn provision_copied(
         resources,
         failed_steps,
         skip_copy,
+        for_labels: for_labels.to_vec(),
     })
 }
 
@@ -327,56 +327,13 @@ fn session_layout(cfg: &Config, ws_dir: &Path, resume: Option<&str>) -> Result<(
     }
 }
 
-/// Final phase: record, inspect, run the hook, save unsaved work, then forget
-/// the workspace, drop its test DB, and remove the directory last. `session_id`
-/// is `Some` only for the ephemeral flow, and only when workon knows the
-/// agent's session id — it drives the resume hint.
-fn teardown(
-    ws: &Workspace,
-    session_id: Option<&str>,
-    save: SaveMode,
-    vcs: &dyn Vcs,
-    gate: &Gate,
-) -> Result<TeardownOutcome> {
-    let ws_dir = std::fs::canonicalize(&ws.ws_dir).unwrap_or_else(|_| ws.ws_dir.clone());
-    let target =
-        TeardownTarget { ws_id: &ws.ws_id, base: ws.base.as_deref(), project_dir: &ws.project_dir, ws_dir: &ws_dir };
-    let (saved, kept) = resolve_unsaved_work(&target, &save, vcs, gate).into_saved_and_moved(&target)?;
-    eprintln!();
-    eprintln!("Cleaning up workspace {}...", crate::vcs::record::sanitize_single_line(&ws.ws_id));
-    if let Some(sid) = session_id {
-        eprintln!("Agent session: {sid}");
-        eprintln!("  Resume with: {}", mux::current().command(&format!("workon -w --resume {sid}")));
-    }
-
-    let meta_resources = read_meta(&ws_dir).resources_or_legacy();
-    let resources = if meta_resources.is_empty() { &ws.resources } else { &meta_resources };
-
-    vcs.forget_workspace(&ws.ws_id, &ws.project_dir, &ws_dir)?;
-
-    let mut dropped = Vec::new();
-    for resource in resources {
-        resource.teardown();
-        dropped.push(resource.db_name().to_string());
-    }
-
-    // Spawn rm -rf in the background so the user gets their shell back
-    // immediately. The OS will finish the deletion asynchronously.
-    match crate::background::remove_dir_in_background(&ws_dir) {
-        Ok(_) => eprintln!("Removing workspace directory in background"),
-        Err(_) => {
-            let _ = std::fs::remove_dir_all(&ws_dir);
-            eprintln!("Removed workspace directory");
-        }
-    }
-
-    Ok(TeardownOutcome { saved, dropped, kept })
-}
-
 /// Rebuild a `Workspace` handle in a fresh process by inferring structure from
 /// the worktree and reading provenance from `.workon.json`.
 fn load_workspace(reference: Option<&str>) -> Result<Workspace> {
-    let ws_dir = resolve_ws_dir(reference)?;
+    load_workspace_at(resolve_ws_dir(reference)?)
+}
+
+pub(crate) fn load_workspace_at(ws_dir: PathBuf) -> Result<Workspace> {
     let project_dir = crate::renamed::project_of_dir(&ws_dir)?;
     let project_name =
         project_dir.file_name().map(|n| n.to_string_lossy().into_owned()).context("project directory has no name")?;
@@ -395,6 +352,7 @@ fn load_workspace(reference: Option<&str>) -> Result<Workspace> {
         resources,
         failed_steps: Vec::new(),
         skip_copy: Vec::new(),
+        for_labels: meta.for_labels,
     })
 }
 
@@ -412,7 +370,7 @@ pub(crate) fn resolve_ws_dir(reference: Option<&str>) -> Result<PathBuf> {
 
 /// Walk cwd's ancestors for the one that sits directly under `~/.worktrees` —
 /// that's the workspace you're standing in.
-fn find_enclosing_workspace() -> Result<PathBuf> {
+pub(crate) fn find_enclosing_workspace() -> Result<PathBuf> {
     let cwd = std::env::current_dir()?;
     let root = std::fs::canonicalize(discover::worktrees_dir()?).ok();
     for ancestor in cwd.ancestors() {
@@ -443,6 +401,7 @@ pub struct CreateArgs<'a> {
     pub skip_copy: &'a [String],
     pub name: Option<&'a str>,
     pub config: Option<&'a str>,
+    pub for_labels: &'a [String],
     pub json: bool,
 }
 
@@ -450,7 +409,9 @@ pub struct CreateArgs<'a> {
 /// stdout (so `WS=$(workon create)` works). No session, no teardown. Returns
 /// `false` when a setup step failed; the workspace is kept either way.
 pub fn cmd_create(project_dir: &Path, project_name: &str, args: CreateArgs<'_>, vcs: &dyn Vcs) -> Result<bool> {
-    let ws = provision(project_dir, project_name, args.skip_copy_ignored, args.skip_copy, args.name, args.config, vcs)?;
+    let for_labels = crate::labels::normalize_labels(args.for_labels)?;
+    let meta = ProvisionMeta { label: args.name, config: args.config, for_labels: &for_labels };
+    let ws = provision(project_dir, project_name, args.skip_copy_ignored, args.skip_copy, meta, vcs)?;
     if args.json {
         let dbs: Vec<&str> = ws.resources.iter().map(Resource::db_name).collect();
         let mut obj = serde_json::json!({
@@ -458,6 +419,7 @@ pub fn cmd_create(project_dir: &Path, project_name: &str, args: CreateArgs<'_>, 
             "path": path_str(&ws.ws_dir),
             "dbs": dbs,
             "failed_steps": ws.failed_steps,
+            "for": ws.for_labels,
         });
         if !ws.skip_copy.is_empty() {
             obj["skip_copy"] = serde_json::to_value(&ws.skip_copy)?;
@@ -551,27 +513,8 @@ pub fn cmd_path(reference: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// `workon destroy [REF]`: tear down a workspace. Saves rescued work by default;
-/// `--no-save` discards it.
-pub fn cmd_destroy(reference: Option<&str>, no_save: bool, json: bool) -> Result<()> {
-    let ws = load_workspace(reference)?;
-    crate::renamed::prepare_destroy(&ws.project_dir, &ws.ws_dir)?;
-    let gate = Gate::load()?;
-    let vcs = crate::vcs::detect(&ws.project_dir)?;
-    let save = if no_save { SaveMode::NoSave } else { SaveMode::Save };
-    let outcome = teardown(&ws, None, save, &*vcs, &gate)?;
-    if json {
-        let obj = serde_json::json!({
-            "ws_id": ws.ws_id,
-            "saved": outcome.saved,
-            "dropped": outcome.dropped,
-            "kept": outcome.kept,
-        });
-        println!("{obj}");
-    }
-    Ok(())
-}
-
+pub use crate::destroy::cmd_destroy;
+pub use crate::for_cmd::cmd_for;
 pub use crate::list::cmd_list;
 
 /// Copy a Claude session file from wherever it was originally stored to the new
@@ -1130,8 +1073,7 @@ mod tests {
             &repo,
             "proj",
             CopyIgnored { skip_all: false, entries: &[], extra_copy: &["storage".to_string()] },
-            None,
-            None,
+            ProvisionMeta::default(),
             &crate::vcs::GitBackend,
             &provision::provisioners(),
         )

@@ -31,7 +31,7 @@ fn exit_code(ready: bool) -> ExitCode {
 
 fn run_subcommand(command: cli::Command) -> Result<ExitCode> {
     match command {
-        cli::Command::Create { name, config, skip_copy_ignored, skip_copy, base, json } => {
+        cli::Command::Create { name, config, skip_copy_ignored, skip_copy, base, for_labels, json } => {
             let project = resolve::resolve()?;
             workon::check_skip_copy(skip_copy_ignored, &skip_copy)?;
             let mut vcs = vcs::detect(&project.dir)?;
@@ -43,9 +43,13 @@ fn run_subcommand(command: cli::Command) -> Result<ExitCode> {
                 skip_copy: &skip_copy,
                 name: cli::given_name(name.as_deref()),
                 config: config.as_deref(),
+                for_labels: &for_labels,
                 json,
             };
             workspace::cmd_create(&project.dir, &project.name, args, &*vcs).map(exit_code)
+        }
+        cli::Command::For { reference, add, remove } => {
+            workspace::cmd_for(reference.as_deref(), &add, &remove).map(|()| ExitCode::SUCCESS)
         }
         cli::Command::Attach { reference, config } => {
             workspace::cmd_attach(reference.as_deref(), config.as_deref()).map(|()| ExitCode::SUCCESS)
@@ -53,7 +57,9 @@ fn run_subcommand(command: cli::Command) -> Result<ExitCode> {
         cli::Command::Destroy { reference, no_save, json } => {
             workspace::cmd_destroy(reference.as_deref(), no_save, json).map(|()| ExitCode::SUCCESS)
         }
-        cli::Command::List { json } => workspace::cmd_list(json).map(|()| ExitCode::SUCCESS),
+        cli::Command::List { for_label, json } => {
+            workspace::cmd_list(for_label.as_deref(), json).map(|()| ExitCode::SUCCESS)
+        }
         cli::Command::Path { reference } => workspace::cmd_path(reference.as_deref()).map(|()| ExitCode::SUCCESS),
         cli::Command::Exec { reference, command } => workon::exec::cmd_exec(reference.as_deref(), &command),
         cli::Command::Run { name, config, command } => run_in_background(name, config, command),

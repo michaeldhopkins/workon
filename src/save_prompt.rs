@@ -54,14 +54,25 @@ pub(crate) enum SaveVerdict {
 }
 
 impl SaveVerdict {
-    /// The bookmarks made and the files moved out, or why the workspace is kept.
-    pub(crate) fn into_saved_and_moved(self, target: &TeardownTarget<'_>) -> Result<(Vec<String>, Vec<String>)> {
+    /// The bookmarks made and the files moved out, or `(reason, error)` when
+    /// the workspace was kept so `destroy --json` carries a clean `reason`
+    /// while stderr keeps the full footer.
+    pub(crate) fn into_saved_and_moved_or_reason(
+        self,
+        target: &TeardownTarget<'_>,
+    ) -> std::result::Result<(Vec<String>, Vec<String>), (String, anyhow::Error)> {
         match self {
             Self::Saved(names) => Ok((names, Vec::new())),
             Self::SavedAndMoved(names, moved) => Ok((names, moved)),
             Self::NothingToLose => Ok((Vec::new(), Vec::new())),
-            Self::Unknown(reason) => anyhow::bail!("{reason}\n{}", kept_footer(target.ws_id, target.ws_dir)),
-            Self::Refused(reason) => anyhow::bail!("{reason}"),
+            Self::Unknown(reason) => {
+                let err = anyhow::anyhow!("{reason}\n{}", kept_footer(target.ws_id, target.ws_dir));
+                Err((reason, err))
+            }
+            Self::Refused(reason) => {
+                let err = anyhow::anyhow!("{reason}");
+                Err((reason, err))
+            }
         }
     }
 }

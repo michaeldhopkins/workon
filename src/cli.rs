@@ -90,9 +90,25 @@ pub enum Command {
         /// Branch from this jj revision instead of the detected trunk, e.g. `default@-`
         #[arg(long, value_name = "REV")]
         base: Option<String>,
-        /// Print `{ ws_id, path, dbs, failed_steps }` as JSON on stdout. A skip list adds `skip_copy`: `{ entry, matched }`.
+        /// Record what the workspace is for as a short opaque label. Use the option more than once
+        /// to add several labels.
+        #[arg(long = "for", value_name = "TEXT")]
+        for_labels: Vec<String>,
+        /// Print `{ ws_id, path, dbs, failed_steps, for }` as JSON on stdout. A skip list adds `skip_copy`: `{ entry, matched }`.
         #[arg(long)]
         json: bool,
+    },
+    /// Show or edit the `for` labels recorded on a workspace
+    For {
+        /// Workspace id, --name nickname, or path; omit for the cwd's workspace
+        #[arg(add = ArgValueCandidates::new(workspace::ref_candidates))]
+        reference: Option<String>,
+        /// Add a label to the workspace. Use the option more than once to add several labels.
+        #[arg(long, value_name = "TEXT")]
+        add: Vec<String>,
+        /// Remove a matching label from the workspace. Use the option more than once to remove several labels.
+        #[arg(long, value_name = "TEXT")]
+        remove: Vec<String>,
     },
     /// Open an existing workspace in a session (workspace survives on quit)
     Attach {
@@ -105,7 +121,7 @@ pub enum Command {
     },
     /// Tear down a workspace, saving rescued work unless --no-save
     #[command(
-        after_help = "Runs the default config's before-destroy command first, if it names one. A non-zero exit refuses the removal and keeps the workspace."
+        after_help = "Runs the default config's before-destroy command first, if it names one. A non-zero exit refuses the removal and keeps the workspace.\n\nExit codes:\n  0  Workspace removed, or already gone\n  1  Workspace kept or removal failed\n  2  Invalid arguments"
     )]
     Destroy {
         /// Workspace id, --name nickname, or path; omit for the cwd's workspace
@@ -114,12 +130,15 @@ pub enum Command {
         /// Discard unsaved work instead of bookmarking it
         #[arg(long)]
         no_save: bool,
-        /// Print `{ ws_id, saved, dropped }` as JSON on stdout
+        /// Print `{ ws_id, removed, already_gone, bookmark, reason, saved, dropped, kept }` as JSON on stdout
         #[arg(long)]
         json: bool,
     },
     /// List workspaces at or under the current directory
     List {
+        /// Show only workspaces whose `for` labels match TEXT exactly
+        #[arg(long = "for", value_name = "TEXT")]
+        for_label: Option<String>,
         /// Print an array of workspace objects as JSON on stdout
         #[arg(long)]
         json: bool,
@@ -276,6 +295,8 @@ mod tests {
             (&["attach"], &["--", "-demo"]),
             (&["path"], &["--", "-demo"]),
             (&["destroy"], &["--", "-demo"]),
+            (&["for"], &["--add", "task-1", "--", "-demo"]),
+            (&["list"], &["--for", "task-1"]),
             (&["exec"], &["demo", "--", "-n"]),
         ];
         for (command, rest) in cases {

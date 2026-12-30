@@ -105,12 +105,14 @@ fn destroy_help_lists_no_save() {
     workon(&["destroy", "--help"]).success().stdout(predicate::str::contains("--no-save"));
 }
 
-/// A bare token (no slash) is a ws_id/nickname; with no matching workspace it
-/// should fail cleanly rather than be misread as a flag or path. Proves the
-/// subcommand + positional parse and reaches lookup.
+/// A bare token (no slash) is a ws_id/nickname; with no matching workspace
+/// destroy treats it as already gone, exits 0, and says so.
 #[test]
-fn destroy_unknown_reference_fails_cleanly() {
-    workon(&["destroy", "definitely-no-such-ws"]).failure().stderr(predicate::str::contains("definitely-no-such-ws"));
+fn destroy_unknown_reference_succeeds_as_already_gone() {
+    workon(&["destroy", "definitely-no-such-ws"])
+        .success()
+        .stderr(predicate::str::contains("definitely-no-such-ws"))
+        .stderr(predicate::str::contains("already gone"));
 }
 
 /// `--resume` is workspace-only. Guards the `requires = "workspace"` constraint
@@ -2174,12 +2176,23 @@ fn destroy_is_refused_when_the_command_exits_non_zero_and_shows_its_output() {
     assert!(world.git(&proj, &["worktree", "list"]).contains(ws.file_name().unwrap().to_str().unwrap()));
 }
 
+fn assert_kept_destroy_json(stdout: &[u8], expected_reason: &str, ctx: &str) {
+    let report: serde_json::Value = serde_json::from_slice(stdout).unwrap_or_else(|e| {
+        panic!("{ctx}: expected JSON on kept destroy: {e}; stdout={:?}", String::from_utf8_lossy(stdout))
+    });
+    assert_eq!(report["removed"], false, "{ctx}: {report}");
+    assert_eq!(report["already_gone"], false, "{ctx}: {report}");
+    assert_eq!(report["bookmark"], serde_json::Value::Null, "{ctx}: {report}");
+    let reason = report["reason"].as_str().unwrap_or_else(|| panic!("{ctx}: missing reason in {report}"));
+    assert!(reason.contains(expected_reason), "{ctx}: expected {expected_reason:?} in reason {reason:?}");
+}
+
 #[test]
 fn destroy_no_save_and_json_are_gated_the_same_way() {
     let (world, proj, ws) = world_with_a_workspace("before-destroy \"gate\"", "exit 3");
     let out =
         world.workon(&proj).args(destroy_args(&ws, &["--no-save", "--json"])).assert().code(1).get_output().clone();
-    assert!(out.stdout.is_empty(), "no JSON for a refused removal");
+    assert_kept_destroy_json(&out.stdout, "exited with status 3", "refused removal");
     assert!(String::from_utf8_lossy(&out.stderr).contains("exited with status 3"));
     assert!(!String::from_utf8_lossy(&out.stderr).contains("--no-save"), "--no-save is refused too");
     assert!(ws.is_dir());
@@ -2640,7 +2653,7 @@ fn destroy_keeps_jj_workspace_when_update_stale_fails_unless_no_save() {
         .failure()
         .get_output()
         .clone();
-    assert!(out.stdout.is_empty(), "no JSON on failure: {}", String::from_utf8_lossy(&out.stdout));
+    assert_kept_destroy_json(&out.stdout, "update-stale refused", "update-stale failure");
     let line = single_error_line(&out.stderr);
     assert!(line.contains("update-stale refused"), "expected failure reason in one line: {line}");
     assert!(ws_dir.join("second.txt").is_file(), "workspace and unsaved file must stay");
@@ -2831,7 +2844,7 @@ fn destroy_keeps_jj_workspace_on_jj_missing_failing_full_disk_lock_and_save_erro
             .failure()
             .get_output()
             .clone();
-        assert!(out.stdout.is_empty(), "{label}: no JSON on failure");
+        assert_kept_destroy_json(&out.stdout, needle, label);
         let line = single_error_line(&out.stderr);
         assert!(line.contains(needle), "{label}: expected {needle:?} in {line:?}");
         assert!(ws_dir.join("new.txt").is_file(), "{label}: folder must stay");
@@ -2862,7 +2875,7 @@ fn destroy_keeps_jj_workspace_on_jj_missing_failing_full_disk_lock_and_save_erro
             .failure()
             .get_output()
             .clone();
-        assert!(out.stdout.is_empty(), "no JSON when save fails");
+        assert_kept_destroy_json(&out.stdout, "No space left on device", "save fails");
         assert!(
             String::from_utf8_lossy(&out.stderr).contains("No space left on device"),
             "{}",
@@ -2920,7 +2933,7 @@ fn destroy_keeps_git_worktree_when_uncommitted_file_cannot_be_saved() {
         .failure()
         .get_output()
         .clone();
-    assert!(out.stdout.is_empty(), "no JSON on failure");
+    assert_kept_destroy_json(&out.stdout, "index.lock", "git index lock");
     assert!(ws_dir.join("new.txt").is_file(), "worktree and uncommitted file must stay");
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("index.lock"),
@@ -2952,7 +2965,7 @@ fn destroy_keeps_jj_workspace_when_auto_track_excludes_new_file() {
         .failure()
         .get_output()
         .clone();
-    assert!(out.stdout.is_empty(), "no JSON on failure: {}", String::from_utf8_lossy(&out.stdout));
+    assert_kept_destroy_json(&out.stdout, "new2.txt", "auto-track excludes new file");
     let line = single_error_line(&out.stderr);
     assert!(line.contains("new2.txt"), "expected untracked path in error: {line}");
     assert!(ws_dir.join("new2.txt").is_file(), "untracked new2.txt must stay on disk");
@@ -2980,7 +2993,7 @@ fn destroy_keeps_sparse_jj_workspace() {
         .failure()
         .get_output()
         .clone();
-    assert!(out.stdout.is_empty(), "no JSON on failure: {}", String::from_utf8_lossy(&out.stdout));
+    assert_kept_destroy_json(&out.stdout, "sparse", "sparse jj workspace");
     let line = single_error_line(&out.stderr);
     assert!(line.to_ascii_lowercase().contains("sparse"), "expected sparse reason: {line}");
     assert!(ws_dir.join("sub/unsaved.txt").is_file(), "file outside sparse pattern must stay");
@@ -3142,7 +3155,7 @@ fn destroy_save_failure_emits_one_sanitized_line_without_banners() {
         .failure()
         .get_output()
         .clone();
-    assert!(out.stdout.is_empty(), "no JSON when save fails");
+    assert_kept_destroy_json(&out.stdout, "No space left on device", "sanitized save failure");
     let line = single_error_line(&out.stderr);
     assert!(line.contains("No space left on device"), "{line}");
     assert!(!line.contains('\x1b'), "raw escape in stderr: {line:?}");
@@ -3423,7 +3436,7 @@ fn assert_matrix_cell(backend: MatrixBackend, cfg: MatrixConfig, kind: MatrixWor
 
     if kind == MatrixWorkKind::StaleWorkingCopy && backend == MatrixBackend::Git {
         assert!(!out.status.success(), "{ctx}: corrupt git index must fail, stdout={stdout:?} stderr={stderr:?}");
-        assert!(out.stdout.is_empty(), "{ctx}: unexpected stdout on corrupt index: {stdout:?}");
+        assert_kept_destroy_json(&out.stdout, ws_dir.to_str().unwrap(), &ctx);
         let line = single_error_line(&out.stderr);
         assert!(line.contains(ws_dir.to_str().unwrap()), "{ctx}: error must name workspace path: {line}");
         assert_eq!(
@@ -3671,7 +3684,7 @@ fn destroy_non_colocated_jj_clean_and_edited_workon_json() {
             .failure()
             .get_output()
             .clone();
-        assert!(out.stdout.is_empty());
+        assert_kept_destroy_json(&out.stdout, ".workon.json", "edited workon.json");
         let line = single_error_line(&out.stderr);
         assert!(line.contains(".workon.json"), "{line}");
         assert!(std::fs::read_to_string(ws_dir.join(".workon.json")).unwrap().contains("\"keep\""));
@@ -3685,7 +3698,7 @@ fn destroy_non_colocated_jj_clean_and_edited_workon_json() {
             .failure()
             .get_output()
             .clone();
-        assert!(out_raw.stdout.is_empty());
+        assert_kept_destroy_json(&out_raw.stdout, ".workon.json", "non-JSON workon.json");
         let stderr_raw = String::from_utf8_lossy(&out_raw.stderr);
         assert!(stderr_raw.contains(".workon.json") && stderr_raw.contains("untracked files"), "{stderr_raw}");
         assert!(std::fs::read_to_string(ws_dir.join(".workon.json")).unwrap().contains("// user note"));
@@ -3993,7 +4006,7 @@ fn destroy_keeps_workspace_when_state_cannot_be_computed() {
             .failure()
             .get_output()
             .clone();
-        assert!(res.stdout.is_empty());
+        assert_kept_destroy_json(&res.stdout, "the workspace was kept", "state computation failure");
         assert!(ws_dir.join("notes.txt").is_file());
     }
 }
@@ -5698,4 +5711,418 @@ proptest::proptest! {
             );
         }
     }
+}
+
+#[test]
+fn create_for_stores_deduplicated_labels_and_keeps_meta_sealed() {
+    let world = World::new();
+    let proj = world.project(&[]);
+    let out = world
+        .workon(&proj)
+        .args([
+            "create",
+            "--name",
+            "labelled",
+            "--for",
+            "alpha",
+            "--for",
+            "bug #42: café / v2",
+            "--for",
+            "alpha",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let created: serde_json::Value = serde_json::from_slice(&out).expect("create --json");
+    assert_eq!(created["for"], serde_json::json!(["alpha", "bug #42: café / v2"]), "{created}");
+
+    let ws_dir = PathBuf::from(created["path"].as_str().expect("path"));
+    let meta: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(ws_dir.join(".workon.json")).unwrap()).unwrap();
+    assert_eq!(meta["for"], serde_json::json!(["alpha", "bug #42: café / v2"]), "{meta}");
+    assert!(meta["meta_sha256"].as_str().is_some_and(|s| s.len() == 64), "{meta}");
+
+    // Clean destroy must succeed without treating `.workon.json` as user-edited.
+    let destroyed = world
+        .workon(&proj)
+        .args(["destroy", ws_dir.to_str().unwrap(), "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let report: serde_json::Value = serde_json::from_slice(&destroyed).expect("destroy --json");
+    assert_eq!(report["removed"], true, "{report}");
+    assert_eq!(report["saved"], serde_json::json!([]), "{report}");
+    assert_removed_soon(&ws_dir);
+}
+
+#[test]
+fn create_for_enforces_bounds_before_creating_workspace() {
+    let world = World::new();
+    let proj = world.project(&[]);
+
+    // Empty, control characters, and > 200 characters are rejected before creating a worktree.
+    let too_long = "a".repeat(201);
+    for bad in ["", "has\nnewline", "has\ttab", "has\x1besc", "has\x7fdel", too_long.as_str()] {
+        world.workon(&proj).args(["create", "--for", bad]).assert().failure();
+    }
+    assert!(
+        !world.worktrees().exists() || std::fs::read_dir(world.worktrees()).unwrap().next().is_none(),
+        "invalid --for must fail before creating any worktree"
+    );
+
+    // 21 distinct labels are rejected before creating a worktree.
+    let mut args = vec!["create".to_string()];
+    for i in 0..21 {
+        args.push("--for".to_string());
+        args.push(format!("label-{i}"));
+    }
+    world.workon(&proj).args(&args).assert().failure();
+    assert!(
+        !world.worktrees().exists() || std::fs::read_dir(world.worktrees()).unwrap().next().is_none(),
+        "21 distinct labels must fail before creating any worktree"
+    );
+
+    // 200 chars and 20 distinct labels (even with duplicates) succeed.
+    let exact_200 = "é".repeat(200);
+    let mut ok_args = vec!["create".to_string(), "--json".to_string(), "--for".to_string(), exact_200.clone()];
+    for i in 1..20 {
+        ok_args.push("--for".to_string());
+        ok_args.push(format!("label-{i}"));
+    }
+    ok_args.push("--for".to_string());
+    ok_args.push(exact_200.clone());
+    let out = world.workon(&proj).args(&ok_args).assert().success().get_output().stdout.clone();
+    let created: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(created["for"].as_array().unwrap().len(), 20);
+}
+
+#[test]
+fn for_subcommand_lists_adds_removes_and_preserves_meta_sha256() {
+    let world = World::new();
+    let proj = world.project(&[]);
+    let created = create_json(&world, &proj, "for-edit");
+    let ws_id = created["ws_id"].as_str().unwrap().to_string();
+    let ws_dir = PathBuf::from(created["path"].as_str().unwrap());
+
+    // Initially empty.
+    world.workon(&proj).args(["for", &ws_id]).assert().success().stdout("");
+
+    // Add labels (with duplicate) and read back one per line.
+    world.workon(&proj).args(["for", &ws_id, "--add", "first", "--add", "second", "--add", "first"]).assert().success();
+    world.workon(&proj).args(["for", &ws_id]).assert().success().stdout("first\nsecond\n");
+
+    // Remove existing and absent labels.
+    world.workon(&proj).args(["for", &ws_id, "--remove", "first", "--remove", "absent"]).assert().success();
+    world.workon(&proj).args(["for", &ws_id]).assert().success().stdout("second\n");
+
+    // Invalid add fails without altering stored labels.
+    world.workon(&proj).args(["for", &ws_id, "--add", "bad\nline"]).assert().failure();
+    world.workon(&proj).args(["for", &ws_id]).assert().success().stdout("second\n");
+
+    // Non-workspace directory is refused.
+    let plain = world.path().join("plain-dir");
+    std::fs::create_dir(&plain).unwrap();
+    world.workon(&proj).args(["for", plain.to_str().unwrap(), "--add", "x"]).assert().failure();
+    assert!(!plain.join(".workon.json").exists());
+
+    // Clean destroy proves `meta_sha256` stayed valid across `workon for` edits.
+    let destroyed =
+        world.workon(&proj).args(["destroy", &ws_id, "--json"]).assert().success().get_output().stdout.clone();
+    let report: serde_json::Value = serde_json::from_slice(&destroyed).unwrap();
+    assert_eq!(report["removed"], true, "{report}");
+    assert_eq!(report["saved"], serde_json::json!([]), "{report}");
+    assert_removed_soon(&ws_dir);
+}
+
+#[test]
+fn for_subcommand_refuses_tampered_workon_json() {
+    let world = World::new();
+    let proj = world.project(&[]);
+    let created = create_json(&world, &proj, "tampered");
+    let ws_id = created["ws_id"].as_str().unwrap().to_string();
+    let ws_dir = PathBuf::from(created["path"].as_str().unwrap());
+
+    let meta_path = ws_dir.join(".workon.json");
+    let orig = std::fs::read_to_string(&meta_path).unwrap();
+    let mut parsed: serde_json::Value = serde_json::from_str(&orig).unwrap();
+    parsed["user_note"] = serde_json::json!("do not erase");
+    let edited = serde_json::to_string_pretty(&parsed).unwrap();
+    std::fs::write(&meta_path, &edited).unwrap();
+
+    world
+        .workon(&proj)
+        .args(["for", &ws_id, "--add", "task-1"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(".workon.json"));
+    assert_eq!(std::fs::read_to_string(&meta_path).unwrap(), edited, "user edit must remain untouched");
+}
+
+#[test]
+fn for_subcommand_concurrent_writes_lose_no_labels() {
+    let world = World::new();
+    let proj = world.project(&[]);
+    let created = create_json(&world, &proj, "concurrent");
+    let ws_id = created["ws_id"].as_str().unwrap().to_string();
+    let ws_dir = PathBuf::from(created["path"].as_str().unwrap());
+
+    let mut commands = Vec::new();
+    for i in 0..12 {
+        let mut cmd = world.workon(&proj);
+        cmd.args(["for", &ws_id, "--add", &format!("item-{i:02}")]);
+        commands.push(cmd);
+    }
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for mut cmd in commands {
+            handles.push(scope.spawn(move || {
+                cmd.assert().success();
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("worker panicked");
+        }
+    });
+
+    let out = world.workon(&proj).args(["for", &ws_id]).assert().success().get_output().stdout.clone();
+    let mut got: Vec<String> = String::from_utf8(out).unwrap().lines().map(String::from).collect();
+    got.sort();
+    let expected: Vec<String> = (0..12).map(|i| format!("item-{i:02}")).collect();
+    assert_eq!(got, expected, "every concurrent --add must survive");
+
+    // Clean destroy verifies `.workon.json` is still validly sealed.
+    let destroyed =
+        world.workon(&proj).args(["destroy", &ws_id, "--json"]).assert().success().get_output().stdout.clone();
+    let report: serde_json::Value = serde_json::from_slice(&destroyed).unwrap();
+    assert_eq!(report["removed"], true, "{report}");
+    assert_eq!(report["saved"], serde_json::json!([]), "{report}");
+    assert_removed_soon(&ws_dir);
+}
+
+#[test]
+fn list_json_includes_for_and_list_for_filters_exact_matches() {
+    let world = World::new();
+    let proj = world.project(&[]);
+
+    let unset = create_json(&world, &proj, "unset");
+    let unset_id = unset["ws_id"].as_str().unwrap().to_string();
+
+    let out1 = world
+        .workon(&proj)
+        .args(["create", "--name", "one", "--for", "task-1", "--for", "shared", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let one_id = serde_json::from_slice::<serde_json::Value>(&out1).unwrap()["ws_id"].as_str().unwrap().to_string();
+
+    let out2 = world
+        .workon(&proj)
+        .args(["create", "--name", "ten", "--for", "task-10", "--for", "shared", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let ten_id = serde_json::from_slice::<serde_json::Value>(&out2).unwrap()["ws_id"].as_str().unwrap().to_string();
+
+    let all: Vec<serde_json::Value> =
+        serde_json::from_slice(&world.workon(&proj).args(["list", "--json"]).assert().success().get_output().stdout)
+            .unwrap();
+    let for_of = |id: &str| {
+        all.iter().find(|r| r["ws_id"].as_str() == Some(id)).unwrap_or_else(|| panic!("missing {id}"))["for"].clone()
+    };
+    assert_eq!(for_of(&unset_id), serde_json::json!([]));
+    assert_eq!(for_of(&one_id), serde_json::json!(["task-1", "shared"]));
+    assert_eq!(for_of(&ten_id), serde_json::json!(["task-10", "shared"]));
+
+    // Exact match: "task-1" matches only `one`, never `ten` ("task-10").
+    let exact: Vec<serde_json::Value> = serde_json::from_slice(
+        &world.workon(&proj).args(["list", "--for", "task-1", "--json"]).assert().success().get_output().stdout,
+    )
+    .unwrap();
+    assert_eq!(exact.len(), 1, "{exact:?}");
+    assert_eq!(exact[0]["ws_id"].as_str(), Some(one_id.as_str()));
+
+    // Shared label matches both.
+    let shared: Vec<serde_json::Value> = serde_json::from_slice(
+        &world.workon(&proj).args(["list", "--for", "shared", "--json"]).assert().success().get_output().stdout,
+    )
+    .unwrap();
+    let mut shared_ids: Vec<&str> = shared.iter().filter_map(|r| r["ws_id"].as_str()).collect();
+    shared_ids.sort();
+    let mut want = vec![one_id.as_str(), ten_id.as_str()];
+    want.sort();
+    assert_eq!(shared_ids, want);
+
+    // Case-sensitive and substring non-matches return empty.
+    for miss in ["TASK-1", "task", "missing"] {
+        let empty: Vec<serde_json::Value> = serde_json::from_slice(
+            &world.workon(&proj).args(["list", "--for", miss, "--json"]).assert().success().get_output().stdout,
+        )
+        .unwrap();
+        assert!(empty.is_empty(), "{miss}: {empty:?}");
+    }
+
+    // Human table mode filters too.
+    let human = String::from_utf8(
+        world.workon(&proj).args(["list", "--for", "task-1"]).assert().success().get_output().stdout.clone(),
+    )
+    .unwrap();
+    assert!(human.contains(&one_id) && !human.contains(&ten_id) && !human.contains(&unset_id), "{human}");
+    world
+        .workon(&proj)
+        .args(["list", "--for", "missing"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("No workspaces."));
+}
+
+#[test]
+fn destroy_help_lists_exit_codes() {
+    workon(&["destroy", "--help"])
+        .success()
+        .stdout(predicate::str::contains("Exit codes"))
+        .stdout(predicate::str::contains("0"))
+        .stdout(predicate::str::contains("1"))
+        .stdout(predicate::str::contains("2"));
+}
+
+#[test]
+fn destroy_json_reports_removed_bookmark_reason_and_already_gone() {
+    // 1. Clean remove -> removed: true, bookmark: null, reason: null.
+    let world = World::new();
+    let proj = world.project(&[]);
+    let clean = create_json(&world, &proj, "clean-json");
+    let clean_id = clean["ws_id"].as_str().unwrap().to_string();
+    let clean_dir = PathBuf::from(clean["path"].as_str().unwrap());
+
+    let out = world.workon(&proj).args(["destroy", &clean_id, "--json"]).assert().success().get_output().clone();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("clean destroy --json");
+    assert_eq!(report["ws_id"], clean_id, "{report}");
+    assert_eq!(report["removed"], true, "{report}");
+    assert_eq!(report["already_gone"], false, "{report}");
+    assert_eq!(report["bookmark"], serde_json::Value::Null, "{report}");
+    assert_eq!(report["reason"], serde_json::Value::Null, "{report}");
+    assert_removed_soon(&clean_dir);
+
+    // 2. Destroying the same workspace again (by token and by its ~/.worktrees path) is a success that says so.
+    let again_token =
+        world.workon(&proj).args(["destroy", &clean_id, "--json"]).assert().success().get_output().clone();
+    let report_token: serde_json::Value = serde_json::from_slice(&again_token.stdout).expect("already gone token");
+    assert_eq!(report_token["ws_id"], clean_id, "{report_token}");
+    assert_eq!(report_token["removed"], false, "{report_token}");
+    assert_eq!(report_token["already_gone"], true, "{report_token}");
+    assert_eq!(report_token["bookmark"], serde_json::Value::Null, "{report_token}");
+    assert_eq!(report_token["reason"], serde_json::Value::Null, "{report_token}");
+
+    let again_path = world
+        .workon(&proj)
+        .args(["destroy", clean_dir.to_str().unwrap(), "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let report_path: serde_json::Value = serde_json::from_slice(&again_path.stdout).expect("already gone path");
+    assert_eq!(report_path["removed"], false, "{report_path}");
+    assert_eq!(report_path["already_gone"], true, "{report_path}");
+    assert_eq!(report_path["reason"], serde_json::Value::Null, "{report_path}");
+
+    // Without --json, destroying an already-gone workspace still exits 0 and says so.
+    world
+        .workon(&proj)
+        .args(["destroy", &clean_id])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("already gone"));
+
+    // 3. Dirty remove -> removed: true, bookmark: "workon/<ws_id>", reason: null.
+    let dirty = create_json(&world, &proj, "dirty-json");
+    let dirty_id = dirty["ws_id"].as_str().unwrap().to_string();
+    let dirty_dir = PathBuf::from(dirty["path"].as_str().unwrap());
+    std::fs::write(dirty_dir.join("notes.txt"), "save me\n").unwrap();
+
+    let out_dirty = world.workon(&proj).args(["destroy", &dirty_id, "--json"]).assert().success().get_output().clone();
+    let report_dirty: serde_json::Value = serde_json::from_slice(&out_dirty.stdout).expect("dirty destroy --json");
+    let want_bookmark = format!("workon/{dirty_id}");
+    assert_eq!(report_dirty["ws_id"], dirty_id, "{report_dirty}");
+    assert_eq!(report_dirty["removed"], true, "{report_dirty}");
+    assert_eq!(report_dirty["already_gone"], false, "{report_dirty}");
+    assert_eq!(report_dirty["bookmark"], want_bookmark, "{report_dirty}");
+    assert_eq!(report_dirty["saved"], serde_json::json!([want_bookmark]), "{report_dirty}");
+    assert_eq!(report_dirty["reason"], serde_json::Value::Null, "{report_dirty}");
+    assert_removed_soon(&dirty_dir);
+
+    // 4. Kept workspace (refused by before-destroy) -> exit 1 + JSON object with removed: false and reason.
+    let (gate_world, gate_proj, gate_ws) = world_with_a_workspace("before-destroy \"gate\"", "echo busy; exit 4");
+    let out_kept = gate_world
+        .workon(&gate_proj)
+        .args(["destroy", gate_ws.to_str().unwrap(), "--json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let report_kept: serde_json::Value = serde_json::from_slice(&out_kept.stdout).expect("kept destroy --json");
+    assert_eq!(report_kept["removed"], false, "{report_kept}");
+    assert_eq!(report_kept["already_gone"], false, "{report_kept}");
+    assert_eq!(report_kept["bookmark"], serde_json::Value::Null, "{report_kept}");
+    assert!(
+        report_kept["reason"].as_str().is_some_and(|r| r.contains("exited with status 4")),
+        "reason should explain why it was kept: {report_kept}"
+    );
+    assert!(gate_ws.is_dir(), "refused workspace must remain on disk");
+
+    // 5. Missing path outside ~/.worktrees (e.g. a typo) is NOT treated as already gone: exit 1 + JSON reason.
+    let out_typo =
+        world.workon(&proj).args(["destroy", "./no-such-ws", "--json"]).assert().code(1).get_output().clone();
+    let report_typo: serde_json::Value = serde_json::from_slice(&out_typo.stdout).expect("typo destroy --json");
+    assert_eq!(report_typo["removed"], false, "{report_typo}");
+    assert_eq!(report_typo["already_gone"], false, "{report_typo}");
+    assert!(report_typo["reason"].as_str().is_some_and(|r| r.contains("does not exist")), "{report_typo}");
+}
+
+#[test]
+fn old_workon_json_without_for_keeps_working() {
+    let world = World::new();
+    let proj = world.project(&[]);
+    let created = create_json(&world, &proj, "legacy");
+    let ws_id = created["ws_id"].as_str().unwrap().to_string();
+    let ws_dir = PathBuf::from(created["path"].as_str().unwrap());
+
+    // Simulate an older workon's `.workon.json` (no `for` key, no `meta_sha256`).
+    let old_json = serde_json::json!({
+        "base": "deadbeef",
+        "config": null,
+        "name": "legacy",
+        "ws_id": ws_id,
+        "ws_dir": ws_dir.to_string_lossy(),
+        "resources": [],
+        "env": {},
+        "session_env": {}
+    });
+    std::fs::write(ws_dir.join(".workon.json"), serde_json::to_string_pretty(&old_json).unwrap()).unwrap();
+
+    // `list --json` and `for` read empty labels.
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_slice(&world.workon(&proj).args(["list", "--json"]).assert().success().get_output().stdout)
+            .unwrap();
+    let row = rows.iter().find(|r| r["ws_id"].as_str() == Some(ws_id.as_str())).expect("legacy row");
+    assert_eq!(row["for"], serde_json::json!([]));
+    world.workon(&proj).args(["for", &ws_id]).assert().success().stdout("");
+
+    // `workon for --add` upgrades it cleanly with a valid `meta_sha256`, and destroy succeeds.
+    world.workon(&proj).args(["for", &ws_id, "--add", "migrated"]).assert().success();
+    world.workon(&proj).args(["for", &ws_id]).assert().success().stdout("migrated\n");
+    let destroyed =
+        world.workon(&proj).args(["destroy", &ws_id, "--json"]).assert().success().get_output().stdout.clone();
+    let report: serde_json::Value = serde_json::from_slice(&destroyed).unwrap();
+    assert_eq!(report["removed"], true, "{report}");
+    assert_eq!(report["saved"], serde_json::json!([]), "{report}");
+    assert_removed_soon(&ws_dir);
 }
