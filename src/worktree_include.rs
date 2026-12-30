@@ -206,6 +206,12 @@ mod tests {
     }
 
     #[test]
+    fn a_negation_does_not_open_the_folder_it_names() {
+        assert!(!parse("!vendor/keep.txt\n").unwrap().reaches_into("vendor"));
+        assert!(parse("vendor/keep.txt\n").unwrap().reaches_into("vendor"));
+    }
+
+    #[test]
     fn a_trailing_escape_is_not_a_pattern() {
         assert!(matches!(parse("foo\\\n"), Err(Fault::Parse { line: 1 })));
     }

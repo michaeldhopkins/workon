@@ -298,6 +298,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_path_that_cannot_be_looked_at_is_not_called_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        let under_a_file = file.join("ws").display().to_string();
+        let message = resolve_for_destroy(Some(&under_a_file)).err().map(|err| format!("{err:#}"));
+        assert!(message.as_deref().is_some_and(|m| m.contains("cannot resolve workspace path")), "{message:?}");
+    }
+
+    #[test]
     fn missing_worktree_child_accepts_only_direct_children_other_than_kept() {
         let tmp = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(tmp.path()).unwrap();
