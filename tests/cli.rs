@@ -6172,3 +6172,162 @@ fn a_venv_copied_by_default_runs_its_python() {
 fn a_venv_listed_in_worktreeinclude_runs_its_python() {
     assert_copied_venv_runs(Some(".venv/\n"));
 }
+
+/// A file outside the workspace, as it was before `create`.
+struct Outside(PathBuf, Option<(Vec<u8>, u32, std::time::SystemTime)>);
+
+impl Outside {
+    fn seen(path: PathBuf) -> Self {
+        let now = Self::read(&path);
+        Self(path, now)
+    }
+
+    fn read(path: &Path) -> Option<(Vec<u8>, u32, std::time::SystemTime)> {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(path).ok()?;
+        Some((std::fs::read(path).ok()?, meta.permissions().mode(), meta.modified().unwrap()))
+    }
+
+    fn assert_untouched(&self) {
+        assert_eq!(Self::read(&self.0), self.1, "{} was written from the workspace", self.0.display());
+    }
+}
+
+/// How `.env.testing`, which Laravel setup writes, reaches the file `beyond` the workspace.
+enum EnvLink {
+    IntoSource,
+    Committed,
+    RelativeOut,
+    Chain,
+    Dangling,
+}
+
+fn assert_env_link_is_replaced(kind: EnvLink) {
+    use std::os::unix::fs::symlink;
+
+    let world = World::new();
+    let proj = world.project(&[
+        (".gitignore", ".env.testing\nhop\nshared/\n"),
+        ("artisan", "#!/usr/bin/env php\n"),
+        ("phpunit.xml", "<env name=\"DB_CONNECTION\" value=\"pgsql\"/>\n"),
+    ]);
+    let in_source = proj.join("shared/testing.env");
+    std::fs::create_dir_all(proj.join("shared")).unwrap();
+    std::fs::write(&in_source, "SHARED=1\n").unwrap();
+    let beyond = world.path().join("beyond.env");
+    std::fs::write(&beyond, "SHARED=1\n").unwrap();
+    let link = proj.join(".env.testing");
+    let (outside, include) = match kind {
+        EnvLink::IntoSource => {
+            symlink(&in_source, &link).unwrap();
+            (in_source, Some(".env.testing\n"))
+        }
+        EnvLink::Committed => {
+            symlink(&beyond, &link).unwrap();
+            world.git(&proj, &["add", "-f", ".env.testing"]);
+            world.git(&proj, &["commit", "-q", "-m", "link"]);
+            world.git(&proj, &["push", "-q", "origin", "main"]);
+            (beyond, None)
+        }
+        EnvLink::RelativeOut => {
+            symlink("../beyond.env", &link).unwrap();
+            (beyond, Some(".env.testing\n"))
+        }
+        EnvLink::Chain => {
+            symlink("../beyond.env", proj.join("hop")).unwrap();
+            symlink("hop", &link).unwrap();
+            (beyond, Some(".env.testing\nhop\n"))
+        }
+        EnvLink::Dangling => {
+            let missing = proj.join("shared/missing.env");
+            symlink(&missing, &link).unwrap();
+            (missing, Some(".env.testing\n"))
+        }
+    };
+    if let Some(include) = include {
+        std::fs::write(proj.join(".worktreeinclude"), include).unwrap();
+    }
+    let had_contents = outside.exists();
+    let outside = Outside::seen(outside);
+
+    let report = create_json(&world, &proj, "");
+
+    outside.assert_untouched();
+    let env = Path::new(report["path"].as_str().unwrap()).join(".env.testing");
+    assert!(std::fs::symlink_metadata(&env).unwrap().is_file(), "a regular file replaces the link");
+    let written = std::fs::read_to_string(&env).unwrap();
+    assert!(written.contains("DB_URL="), "{written}");
+    assert_eq!(written.contains("SHARED=1"), had_contents, "{written}");
+}
+
+#[test]
+fn an_env_link_into_the_source_checkout_is_replaced_not_written_through() {
+    assert_env_link_is_replaced(EnvLink::IntoSource);
+}
+
+#[test]
+fn a_committed_env_link_is_replaced_not_written_through() {
+    assert_env_link_is_replaced(EnvLink::Committed);
+}
+
+#[test]
+fn a_relative_env_link_out_is_replaced_not_written_through() {
+    assert_env_link_is_replaced(EnvLink::RelativeOut);
+}
+
+#[test]
+fn a_chained_env_link_is_replaced_not_written_through() {
+    assert_env_link_is_replaced(EnvLink::Chain);
+}
+
+#[test]
+fn a_dangling_env_link_is_replaced_not_written_through() {
+    assert_env_link_is_replaced(EnvLink::Dangling);
+}
+
+/// A venv outside the workspace, reached through `.venv` or a `.pth` link, keeps
+/// its files through venv repair and `destroy`.
+fn assert_venv_link_is_not_repaired(listed: &str, link: &str, target: &str) {
+    let world = World::new();
+    let proj = world.project(&[(".gitignore", ".venv\nenvs/\n")]);
+    let venv = proj.join("envs/main");
+    let packages = venv.join("lib/python3/site-packages");
+    std::fs::create_dir_all(venv.join("bin")).unwrap();
+    std::fs::create_dir_all(&packages).unwrap();
+    std::fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+    std::fs::write(venv.join("bin/activate"), format!("VIRTUAL_ENV=\"{}/.venv\"\n", proj.display())).unwrap();
+    std::fs::write(proj.join("envs/shared.pth"), format!("{}/src\n", proj.display())).unwrap();
+    let link = proj.join(link);
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    if link.starts_with(proj.join(".venv/lib")) {
+        std::fs::create_dir_all(proj.join(".venv/bin")).unwrap();
+        std::fs::write(proj.join(".venv/pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        std::fs::copy(venv.join("bin/activate"), proj.join(".venv/bin/activate")).unwrap();
+    }
+    std::os::unix::fs::symlink(proj.join(target), &link).unwrap();
+    std::fs::write(proj.join(".worktreeinclude"), listed).unwrap();
+    let outside = [
+        Outside::seen(venv.join("bin/activate")),
+        Outside::seen(venv.join("pyvenv.cfg")),
+        Outside::seen(proj.join("envs/shared.pth")),
+    ];
+
+    let report = create_json(&world, &proj, "");
+
+    outside.iter().for_each(Outside::assert_untouched);
+    let ws = PathBuf::from(report["path"].as_str().unwrap());
+    assert_eq!(std::fs::read_link(ws.join(link.strip_prefix(&proj).unwrap())).unwrap(), proj.join(target));
+    world.workon(&proj).args(["destroy", ws.to_str().unwrap(), "--json"]).assert().success();
+    assert_removed_soon(&ws);
+    outside.iter().for_each(Outside::assert_untouched);
+}
+
+#[test]
+fn a_linked_venv_is_not_repaired_in_place() {
+    assert_venv_link_is_not_repaired(".venv\n", ".venv", "envs/main");
+}
+
+#[test]
+fn a_linked_pth_file_is_not_repaired_through() {
+    assert_venv_link_is_not_repaired(".venv/\n", ".venv/lib/python3/site-packages/shared.pth", "envs/shared.pth");
+}

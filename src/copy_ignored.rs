@@ -1378,15 +1378,16 @@ mod tests {
     }
 
     #[test]
-    fn an_escaping_pattern_warns_and_uses_the_builtin_copy() {
+    fn a_pattern_that_leaves_the_repository_matches_nothing() {
         let tmp = tempfile::tempdir().unwrap();
-        let project = repo(tmp.path(), ".env\n");
+        let project = repo(tmp.path(), ".env\nother.env\n");
         write(&project.join(".env"), "KEY=1");
-        include_file(&project, "../.env\n");
+        write(&project.join("other.env"), "o");
+        include_file(&project, "../x\n.env\n");
         let (_hold, ws) = fresh_ws(&project);
-        let warnings = take_warnings();
-        assert!(warnings.iter().any(|line| line.contains("leaves the repository")), "{warnings:?}");
+        assert!(take_warnings().is_empty());
         assert_eq!(std::fs::read_to_string(ws.join(".env")).unwrap(), "KEY=1");
+        assert!(!ws.join("other.env").exists(), "the other lines apply, not the default copy");
     }
 
     #[test]
@@ -1503,7 +1504,7 @@ mod tests {
     }
 
     #[test]
-    fn an_include_file_does_not_follow_a_symlink_out_of_the_repository() {
+    fn links_are_copied_as_links_wherever_they_point() {
         let tmp = tempfile::tempdir().unwrap();
         let project = repo(tmp.path(), "leak\ninside/\n");
         symlink("/etc/passwd", project.join("leak")).unwrap();
@@ -1511,9 +1512,10 @@ mod tests {
         symlink("/etc/passwd", project.join("inside/leak")).unwrap();
         include_file(&project, "leak\ninside/\n");
         let (_hold, ws) = fresh_ws(&project);
-        assert!(!ws.join("leak").exists());
+        assert_link(&ws.join("leak"), "/etc/passwd");
+        assert_link(&ws.join("inside/leak"), "/etc/passwd");
         assert_eq!(std::fs::read_to_string(ws.join("inside/keep.txt")).unwrap(), "keep");
-        assert!(!ws.join("inside/leak").exists());
+        assert!(take_warnings().is_empty());
     }
 
     #[test]
@@ -1590,14 +1592,28 @@ mod tests {
     }
 
     #[test]
-    fn a_symlink_include_file_pointing_outside_uses_the_builtin_copy() {
+    fn a_linked_include_file_is_read_wherever_it_points() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(&tmp.path().join("shared-include"), "local.cfg\n");
+        let project = repo(tmp.path(), "local.cfg\n.env\n");
+        write(&project.join("local.cfg"), "c");
+        write(&project.join(".env"), "KEY=1");
+        symlink(tmp.path().join("shared-include"), project.join(".worktreeinclude")).unwrap();
+        let (_hold, ws) = fresh_ws(&project);
+        assert_eq!(std::fs::read_to_string(ws.join("local.cfg")).unwrap(), "c");
+        assert!(!ws.join(".env").exists(), "the linked file is what applies");
+        assert!(take_warnings().is_empty());
+    }
+
+    #[test]
+    fn a_linked_include_file_that_is_not_a_file_cannot_be_read() {
         let tmp = tempfile::tempdir().unwrap();
         let project = repo(tmp.path(), ".env\n");
         write(&project.join(".env"), "KEY=1");
-        symlink("/etc/passwd", project.join(".worktreeinclude")).unwrap();
+        symlink("/dev/null", project.join(".worktreeinclude")).unwrap();
         let (_hold, ws) = fresh_ws(&project);
         let warnings = take_warnings();
-        assert!(warnings.iter().any(|line| line.contains("points outside")), "{warnings:?}");
+        assert!(warnings.iter().any(|line| line.contains("could not be read")), "{warnings:?}");
         assert_eq!(std::fs::read_to_string(ws.join(".env")).unwrap(), "KEY=1");
     }
 
@@ -1755,7 +1771,7 @@ mod tests {
     }
 
     #[test]
-    fn a_link_that_escapes_through_another_link_is_refused() {
+    fn a_link_that_escapes_through_another_link_opens_the_same_file() {
         let tmp = tempfile::tempdir().unwrap();
         write(&tmp.path().join("secret"), "s");
         let project = repo(tmp.path(), "here\nchain\nbox/\n");
@@ -1766,87 +1782,95 @@ mod tests {
         symlink("here/../../secret", project.join("box/chain")).unwrap();
         include_file(&project, "here\nchain\nbox/\n");
         let (_hold, ws) = fresh_ws(&project);
-        assert!(std::fs::symlink_metadata(ws.join("chain")).is_err());
-        assert!(std::fs::symlink_metadata(ws.join("box/chain")).is_err());
+        assert_eq!(std::fs::read_to_string(ws.join("chain")).unwrap(), "s");
+        assert_eq!(std::fs::read_to_string(ws.join("box/chain")).unwrap(), "s");
     }
 
     #[test]
-    fn a_link_removed_from_a_cloned_folder_is_said() {
+    fn a_relative_link_out_of_the_repository_opens_the_same_file_from_the_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(&tmp.path().join("shared/.env"), "SHARED");
+        let project = repo(tmp.path(), ".env\ntools/\n");
+        symlink("../shared/.env", project.join(".env")).unwrap();
+        std::fs::create_dir_all(project.join("tools/deep")).unwrap();
+        symlink("../../../shared/.env", project.join("tools/deep/env")).unwrap();
+        include_file(&project, ".env\ntools/\n");
+        let (_hold, ws) = fresh_ws(&project);
+        for rel in [".env", "tools/deep/env"] {
+            assert!(std::fs::read_link(ws.join(rel)).unwrap().is_absolute(), "{rel}");
+            assert_eq!(std::fs::read_to_string(ws.join(rel)).unwrap(), "SHARED", "{rel}");
+        }
+    }
+
+    #[test]
+    fn inside_absolute_and_dangling_links_keep_their_text() {
         let tmp = tempfile::tempdir().unwrap();
         let project = repo(tmp.path(), "tools/\n");
-        std::fs::create_dir_all(project.join("tools/bin")).unwrap();
-        symlink("/usr/bin/true", project.join("tools/bin/python")).unwrap();
+        write(&project.join("tools/real"), "r");
+        let links = [("tools/near", "real"), ("tools/absolute", "/usr/bin/true"), ("tools/gone", "../../no/such")];
+        for (rel, target) in links {
+            symlink(target, project.join(rel)).unwrap();
+        }
         include_file(&project, "tools/\n");
         let (_hold, ws) = fresh_ws(&project);
-        assert!(std::fs::symlink_metadata(ws.join("tools/bin/python")).is_err());
-        let warnings = take_warnings();
-        assert!(warnings.iter().any(|line| line.contains("tools/bin/python")), "{warnings:?}");
-    }
-
-    /// A link out of the repository at `rel` in the source checkout.
-    fn outward_link(project: &Path, rel: &str) {
-        std::fs::create_dir_all(project.join(rel).parent().unwrap()).unwrap();
-        symlink("/usr/bin/true", project.join(rel)).unwrap();
-    }
-
-    fn keeps_link(ws: &Path, rel: &str) -> bool {
-        std::fs::read_link(ws.join(rel)).is_ok_and(|target| target == Path::new("/usr/bin/true"))
-    }
-
-    #[test]
-    fn links_in_a_listed_dependency_tree_stay_as_the_default_copy_leaves_them() {
-        let tmp = tempfile::tempdir().unwrap();
-        let project = repo(tmp.path(), "node_modules/\nvendor/\ntools/\n");
-        write(&project.join("Cargo.toml"), "");
-        for rel in ["node_modules/.bin/tool", "vendor/dep/tool", "tools/tool"] {
-            outward_link(&project, rel);
+        for (rel, target) in links {
+            assert_link(&ws.join(rel), target);
         }
-        include_file(&project, "node_modules/\nvendor/\ntools/\n");
-        let (_hold, ws) = fresh_ws(&project);
-        assert!(keeps_link(&ws, "node_modules/.bin/tool"));
-        assert!(keeps_link(&ws, "vendor/dep/tool"), "vendor beside a manifest is a dependency tree");
-        assert!(std::fs::symlink_metadata(ws.join("tools/tool")).is_err());
+        assert!(take_warnings().is_empty());
     }
 
     #[test]
-    fn a_vendor_folder_with_no_manifest_is_not_a_dependency_tree() {
+    fn a_link_chain_opens_the_same_file() {
         let tmp = tempfile::tempdir().unwrap();
-        let project = repo(tmp.path(), "vendor/\n");
-        outward_link(&project, "vendor/dep/tool");
-        include_file(&project, "vendor/\n");
+        write(&tmp.path().join("shared/.env"), "SHARED");
+        let project = repo(tmp.path(), ".env\nhop\n");
+        symlink("../shared/.env", project.join("hop")).unwrap();
+        symlink("hop", project.join(".env")).unwrap();
+        include_file(&project, ".env\nhop\n");
         let (_hold, ws) = fresh_ws(&project);
-        assert!(std::fs::symlink_metadata(ws.join("vendor/dep/tool")).is_err());
+        assert_link(&ws.join(".env"), "hop");
+        assert_eq!(std::fs::read_to_string(ws.join(".env")).unwrap(), "SHARED");
     }
 
     #[test]
-    fn a_link_listed_by_name_inside_a_dependency_tree_stays() {
+    fn a_link_is_not_written_through_two_workspace_links() {
         let tmp = tempfile::tempdir().unwrap();
-        let project = repo(tmp.path(), ".venv/\n");
-        outward_link(&project, ".venv/bin/python");
-        include_file(&project, ".venv/bin/python\n.venv/bin/\n");
-        let (_hold, ws) = fresh_ws(&project);
-        assert!(keeps_link(&ws, ".venv/bin/python"));
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let project = repo(tmp.path(), "cfg/one.env\n");
+        write(&project.join("cfg/one.env"), "e");
+        include_file(&project, "cfg/one.env\n");
+        let (_hold, _ws) = ws_with(&project, |ws| {
+            symlink(&outside, ws.join("inner")).unwrap();
+            symlink("inner", ws.join("cfg")).unwrap();
+        });
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        let warnings = take_warnings();
+        assert!(warnings.iter().any(|line| line.contains("leads outside it")), "{warnings:?}");
     }
 
     #[test]
-    fn a_dependency_tree_the_commit_started_is_filled_with_its_links() {
+    fn the_default_copy_writes_nothing_through_a_workspace_link_that_leads_outside() {
         let tmp = tempfile::tempdir().unwrap();
-        let project = repo(tmp.path(), ".venv/\n");
-        outward_link(&project, ".venv/bin/python");
-        outward_link(&project, ".venv/lib/sub/tool");
-        include_file(&project, ".venv/\n");
-        let (_hold, ws) = ws_with(&project, |ws| std::fs::create_dir_all(ws.join(".venv/lib")).unwrap());
-        assert!(keeps_link(&ws, ".venv/bin/python"));
-        assert!(keeps_link(&ws, ".venv/lib/sub/tool"));
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let project = repo(tmp.path(), "cfg/local.env\ncfg/node_modules/\n");
+        write(&project.join("cfg/local.env"), "e");
+        write(&project.join("cfg/node_modules/a.js"), "a");
+        let (_hold, _ws) = ws_with(&project, |ws| symlink(&outside, ws.join("cfg")).unwrap());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "nothing was written outside the workspace");
+        let warnings = take_warnings();
+        assert!(warnings.iter().any(|line| line.contains("leads outside it")), "{warnings:?}");
     }
 
     #[test]
-    fn a_dependency_folder_that_is_itself_a_link_outside_is_still_refused() {
+    fn a_copy_never_writes_through_a_dangling_link_already_there() {
         let tmp = tempfile::tempdir().unwrap();
-        let project = repo(tmp.path(), "venv\n");
-        outward_link(&project, "venv");
-        include_file(&project, "venv\n");
-        let (_hold, ws) = fresh_ws(&project);
-        assert!(std::fs::symlink_metadata(ws.join("venv")).is_err());
+        let outside = tmp.path().join("outside.env");
+        let project = repo(tmp.path(), "cfg.env\n");
+        write(&project.join("cfg.env"), "e");
+        include_file(&project, "cfg.env\n");
+        let (_hold, _ws) = ws_with(&project, |ws| symlink(&outside, ws.join("cfg.env")).unwrap());
+        assert!(!outside.exists());
     }
 }
