@@ -4,18 +4,14 @@
 
 ### Features
 
-- A `.worktreeinclude` file at the repository root now chooses which gitignored files a new workspace gets. Patterns use gitignore syntax, and matching gitignored paths are copied at any size. It replaces the default copy, including project `copy` entries, so a repository that already has the file for another tool gets its dependency folders only if it lists them. With no file, nothing changes. An empty file copies nothing. A file that cannot be read or parsed, or whose pattern leaves the repository, is reported in one line and the default copy is used. Nested repositories, `.git`, `.jj` and links that lead outside are left out.
-- `workon create --for TEXT` (repeatable) stores short opaque labels in `.workon.json` under `for` (up to 20 labels per workspace, up to 200 characters each, no control characters; duplicates are stored once). Older `.workon.json` files without `for` keep working, and older versions of workon can read the new files.
-- `workon for [WORKSPACE]` prints a workspace's `for` labels one per line. `--add TEXT` and `--remove TEXT` edit them under a lock while keeping `meta_sha256` valid.
-- `workon list --json` includes `for` for every workspace (an empty array when unset), and `workon list --for TEXT` keeps only exact matches (with or without `--json`).
-- `workon destroy WORKSPACE --json` prints one JSON object on every outcome (`ws_id`, `removed`, `already_gone`, `bookmark`, `reason`, `saved`, `dropped`, `kept`) while keeping exit codes unchanged and listing them in `workon destroy --help`. Destroying a workspace that is already gone now exits 0 and says so.
-
-## [0.33.2] - 2026-12-29
+- A `.worktreeinclude` file at the top of a repository chooses which gitignored files a new workspace gets. It uses gitignore syntax and replaces the default copy, so list dependency folders such as `node_modules/` if you want them. Without the file, nothing changes. An empty file copies nothing.
+- `workon create --for TEXT` records what a workspace is for. `workon for` shows or edits those labels, and `workon list --for TEXT` finds workspaces by label.
+- `workon destroy --json` now prints a result every time, including when the workspace is kept. Destroying a workspace that is already gone succeeds and says so.
 
 ### Fixes
 
-- `workon destroy` refreshes a stale jj working copy with `jj workspace update-stale` before recording it, finds any recovery commit jj creates for differing files, and saves it under `workon/<ws_id>-<id>` instead of keeping the workspace.
-- `workon destroy` no longer treats an empty, undescribed single-parent `@` that only inherits a conflict from an already-saved parent commit as unsaved work. Partial conflict resolutions or file edits in `@` are still saved first.
+- `workon destroy` no longer keeps a workspace because its jj working copy was out of date. It updates the copy first and saves anything it finds.
+- `workon destroy` no longer mistakes a conflict you already saved for unsaved work.
 
 ## [0.33.1] - 2026-12-29
 
