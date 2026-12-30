@@ -1659,4 +1659,124 @@ mod tests {
         assert_eq!(std::fs::read_to_string(ws.join("cache/a.txt")).unwrap(), "yes");
         assert!(!ws.join("cache2").exists());
     }
+
+    /// A workspace prepared by `setup` before the copy, as a commit's tracked tree would be.
+    fn ws_with(project: &Path, setup: impl FnOnce(&Path)) -> (tempfile::TempDir, PathBuf) {
+        clear_warnings();
+        let ws_tmp = tempfile::tempdir().unwrap();
+        let ws = ws_tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        setup(&ws);
+        copy_gitignored_files(project, &ws, &[], &[]).unwrap();
+        (ws_tmp, ws)
+    }
+
+    #[test]
+    fn a_listed_folder_with_an_unignored_file_still_copies_its_ignored_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "*.key\n");
+        write(&project.join("secrets/a.key"), "key");
+        write(&project.join("secrets/notes.txt"), "not ignored");
+        include_file(&project, "secrets/\n");
+        let (_hold, ws) = fresh_ws(&project);
+        assert_eq!(std::fs::read_to_string(ws.join("secrets/a.key")).unwrap(), "key");
+        assert!(!ws.join("secrets/notes.txt").exists());
+    }
+
+    #[test]
+    fn a_listed_name_git_would_quote_is_copied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "*.env\n");
+        write(&project.join("caf\u{e9}.env"), "KEY=1");
+        include_file(&project, "*.env\n");
+        let (_hold, ws) = fresh_ws(&project);
+        assert!(ws.join("caf\u{e9}.env").exists());
+    }
+
+    #[test]
+    fn a_trailing_space_and_a_windows_line_ending_match_as_git_reads_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), ".env\nlocal.cfg\n");
+        write(&project.join(".env"), "KEY=1");
+        write(&project.join("local.cfg"), "a");
+        include_file(&project, ".env   \r\nlocal.cfg\r\n");
+        let (_hold, ws) = fresh_ws(&project);
+        assert!(ws.join(".env").exists());
+        assert!(ws.join("local.cfg").exists());
+    }
+
+    #[test]
+    fn a_listed_folder_the_workspace_already_has_gains_the_missing_files_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "local/\n");
+        write(&project.join("local/a.txt"), "from-source");
+        write(&project.join("local/deep/b.txt"), "deep");
+        write(&project.join("local/kept.txt"), "from-source");
+        include_file(&project, "local/\n");
+        let (_hold, ws) = ws_with(&project, |ws| write(&ws.join("local/kept.txt"), "from-commit"));
+        assert_eq!(std::fs::read_to_string(ws.join("local/a.txt")).unwrap(), "from-source");
+        assert_eq!(std::fs::read_to_string(ws.join("local/deep/b.txt")).unwrap(), "deep");
+        assert_eq!(std::fs::read_to_string(ws.join("local/kept.txt")).unwrap(), "from-commit");
+    }
+
+    #[test]
+    fn what_the_workspace_already_holds_is_never_scrubbed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        write(&outside, "o");
+        let project = repo(tmp.path(), "local/\n");
+        write(&project.join("local/a.txt"), "a");
+        include_file(&project, "local/\n");
+        let (_hold, ws) = ws_with(&project, |ws| {
+            write(&ws.join("local/module/.git"), "gitdir: elsewhere");
+            write(&ws.join("local/module/code"), "tracked");
+            symlink(&outside, ws.join("local/tracked-link")).unwrap();
+        });
+        assert!(ws.join("local/module/code").exists(), "a tracked submodule stays");
+        assert!(std::fs::symlink_metadata(ws.join("local/tracked-link")).is_ok(), "a tracked link stays");
+    }
+
+    #[test]
+    fn nothing_is_written_through_a_workspace_link_that_leads_outside() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let project = repo(tmp.path(), "cfg/sub/\ncfg/one.env\n");
+        write(&project.join("cfg/sub/secret"), "s");
+        write(&project.join("cfg/one.env"), "e");
+        include_file(&project, "cfg/sub/\ncfg/one.env\n");
+        let (_hold, _ws) = ws_with(&project, |ws| symlink(&outside, ws.join("cfg")).unwrap());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "nothing was written outside the workspace");
+        let warnings = take_warnings();
+        assert!(warnings.iter().any(|line| line.contains("leads outside")), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_link_that_escapes_through_another_link_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(&tmp.path().join("secret"), "s");
+        let project = repo(tmp.path(), "here\nchain\nbox/\n");
+        symlink(".", project.join("here")).unwrap();
+        symlink("here/../secret", project.join("chain")).unwrap();
+        std::fs::create_dir_all(project.join("box")).unwrap();
+        symlink(".", project.join("box/here")).unwrap();
+        symlink("here/../../secret", project.join("box/chain")).unwrap();
+        include_file(&project, "here\nchain\nbox/\n");
+        let (_hold, ws) = fresh_ws(&project);
+        assert!(std::fs::symlink_metadata(ws.join("chain")).is_err());
+        assert!(std::fs::symlink_metadata(ws.join("box/chain")).is_err());
+    }
+
+    #[test]
+    fn a_link_removed_from_a_cloned_folder_is_said() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "venv/\n");
+        std::fs::create_dir_all(project.join("venv/bin")).unwrap();
+        symlink("/usr/bin/true", project.join("venv/bin/python")).unwrap();
+        include_file(&project, "venv/\n");
+        let (_hold, ws) = fresh_ws(&project);
+        assert!(std::fs::symlink_metadata(ws.join("venv/bin/python")).is_err());
+        let warnings = take_warnings();
+        assert!(warnings.iter().any(|line| line.contains("venv/bin/python")), "{warnings:?}");
+    }
 }
