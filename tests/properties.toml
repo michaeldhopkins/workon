@@ -164,6 +164,7 @@ owed = []
 "src/copy_ignored.rs" = "copies gitignored files into a workspace; which paths to copy or skip is decided in copy_policy and skip_copy"
 "src/copy_ignored/include.rs" = "reads .worktreeinclude from the source checkout and copies the gitignored paths it lists"
 "src/copy_ignored/plan.rs" = "builds the copy plan against the filesystem and measures skipped files"
+"src/copy_ignored/seal.rs" = "follows links on disk, fills existing folders and removes nested repositories and outside links from what the copy created"
 "src/copy_ignored/walk.rs" = "walks a directory that holds a skip entry and copies each remaining child"
 "src/trust.rs" = "reads and writes the trust manifest and the configs it hashes"
 "src/vcs/git.rs" = "runs git"

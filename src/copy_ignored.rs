@@ -93,6 +93,7 @@ use crate::skip_copy::{self, Entry, SkipHit};
 mod config;
 mod include;
 mod plan;
+mod seal;
 mod walk;
 
 pub use config::check_skip_copy;
@@ -275,7 +276,7 @@ fn copy_dir_root(ctx: &mut CopyCtx<'_>, dir: &str) -> TopCopy {
         if covered(dir, ctx.entries) {
             return TopCopy::Done;
         }
-        return include::sealed_directory_link(ctx, dir, &src, &dst);
+        return seal::sealed_directory_link(ctx, dir, &src, &dst);
     }
     if covered(dir, ctx.entries) {
         return TopCopy::Done;
@@ -345,7 +346,7 @@ fn copy_straggler(ctx: &mut CopyCtx<'_>, rel_path: &str) -> bool {
         && meta.file_type().is_symlink()
     {
         if ctx.seal_links {
-            return include::copy_sealed_file(ctx, rel_path, &src, &dst);
+            return seal::copy_sealed_file(ctx, rel_path, &src, &dst);
         }
         if src.is_file() {
             return copy_file_straggler(ctx, rel_path, &src, &dst);

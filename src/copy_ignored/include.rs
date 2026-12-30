@@ -14,10 +14,10 @@ use std::sync::atomic::AtomicBool;
 use vcs_runner::run_git_utf8;
 
 use super::plan::{self, CopyPlan};
-use super::{execute_plan, report, warn_unless_silent, CopyCtx, TopCopy};
+use super::{execute_plan, report, seal, warn_unless_silent, CopyCtx};
 use crate::copy_policy;
 use crate::skip_copy::Entry;
-use crate::worktree_include::{self, link_escapes, Choice, Fault, Rules};
+use crate::worktree_include::{self, Choice, Fault, Rules};
 
 const UNREADABLE: &str = "Warning: .worktreeinclude could not be read; copying by the built-in policy.";
 const UNPARSED: &str = "Warning: .worktreeinclude could not be parsed; copying by the built-in policy.";
@@ -64,7 +64,7 @@ fn symlink_stays_inside(project_dir: &Path, path: &Path) -> bool {
     let Ok(target) = std::fs::read_link(path) else {
         return false;
     };
-    if link_escapes(project_dir, path, &target) {
+    if seal::leads_out(project_dir, path, &target) {
         return false;
     }
     match (std::fs::canonicalize(path), std::fs::canonicalize(project_dir)) {
@@ -83,19 +83,55 @@ pub(super) fn copy_listed(
     let ignored = list_ignored(project_dir)?;
     let matched = list_matched(project_dir, rules.patterns())?;
     let chosen = choose(project_dir, &ignored, &matched, rules);
-    let copy_plan = plan::build_included(&chosen, entries);
+    let mut copy_plan = plan::build_included(&chosen, entries);
     if !copy_plan.kept_files.is_empty() || !copy_plan.clone_dirs.is_empty() {
-        if !copy_plan.kept_files.is_empty() {
-            super::announce_copy(copy_plan.kept_files.len());
-        }
-        let cancelled = AtomicBool::new(false);
-        let silent = AtomicBool::new(false);
-        execute_plan(project_dir, ws_dir, &copy_plan, &cancelled, &silent, entries);
-        scrub(ws_dir, &copy_plan.clone_dirs);
+        copy_into(project_dir, ws_dir, entries, &mut copy_plan);
     }
     report_skipped(project_dir, &copy_plan);
     let listed: Vec<String> = ignored.into_iter().map(|entry| entry.path).collect();
     Ok(report(project_dir, &listed, entries))
+}
+
+fn copy_into(project_dir: &Path, ws_dir: &Path, entries: &[Entry], copy_plan: &mut CopyPlan) {
+    let cancelled = AtomicBool::new(false);
+    let silent = AtomicBool::new(false);
+    let mut ctx = CopyCtx {
+        project_dir,
+        ws_dir,
+        entries,
+        cancelled: &cancelled,
+        silent: &silent,
+        opts: clonetree::Options::new(),
+        seal_links: true,
+    };
+    keep_inside(&ctx, &mut copy_plan.kept_files);
+    keep_inside(&ctx, &mut copy_plan.clone_dirs);
+    if !copy_plan.kept_files.is_empty() {
+        super::announce_copy(copy_plan.kept_files.len());
+    }
+    // A folder the commit already put there is filled file by file and never scrubbed.
+    let (there, new): (Vec<&String>, Vec<&String>) =
+        copy_plan.clone_dirs.iter().partition(|dir| std::fs::symlink_metadata(ws_dir.join(dir)).is_ok());
+    execute_plan(project_dir, ws_dir, copy_plan, &cancelled, &silent, entries);
+    for dir in new {
+        seal::scrub(&ctx, dir);
+    }
+    for dir in there {
+        if std::fs::symlink_metadata(ws_dir.join(dir)).is_ok_and(|meta| meta.is_dir()) {
+            seal::fill(&mut ctx, dir);
+        }
+    }
+}
+
+/// Drop, and name, a path that would be written through a link out of the workspace.
+fn keep_inside(ctx: &CopyCtx<'_>, paths: &mut Vec<String>) {
+    paths.retain(|rel| {
+        let inside = seal::lands_inside(ctx.ws_dir, rel);
+        if !inside {
+            warn_unless_silent(ctx, &format!("could not copy {rel}: its folder in the workspace leads outside it"));
+        }
+        inside
+    });
 }
 
 fn report_skipped(project_dir: &Path, copy_plan: &CopyPlan) {
@@ -117,20 +153,19 @@ fn report_skipped(project_dir: &Path, copy_plan: &CopyPlan) {
 }
 
 fn list_ignored(project_dir: &Path) -> anyhow::Result<Vec<Listed>> {
-    git_listed(project_dir, &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory"])
+    git_listed(project_dir, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"])
 }
 
+/// Git reads the file itself, so a trailing space or a CRLF means what it means in
+/// a `.gitignore`, and a long file is not an argument list.
 fn list_matched(project_dir: &Path, patterns: &[String]) -> anyhow::Result<Vec<Listed>> {
     if patterns.is_empty() {
         return Ok(Vec::new());
     }
-    let mut owned =
-        vec!["ls-files".to_string(), "--others".to_string(), "--ignored".to_string(), "--directory".to_string()];
-    for pattern in patterns {
-        owned.push(format!("--exclude={pattern}"));
-    }
-    let args: Vec<&str> = owned.iter().map(String::as_str).collect();
-    git_listed(project_dir, &args)
+    git_listed(
+        project_dir,
+        &["ls-files", "-z", "--others", "--ignored", "--directory", "--exclude-from=.worktreeinclude"],
+    )
 }
 
 fn git_listed(project_dir: &Path, args: &[&str]) -> anyhow::Result<Vec<Listed>> {
@@ -151,7 +186,7 @@ fn git_listed(project_dir: &Path, args: &[&str]) -> anyhow::Result<Vec<Listed>> 
 
 fn parse_listed(stdout: &str) -> Vec<Listed> {
     stdout
-        .lines()
+        .split('\0')
         .filter(|line| !line.is_empty())
         .filter_map(|line| {
             let is_dir = line.ends_with('/');
@@ -176,7 +211,10 @@ fn choose(project_dir: &Path, ignored: &[Listed], matched: &[Listed], rules: &Ru
         ignored.iter().filter(|entry| !entry.is_dir).map(|entry| entry.path.clone()).collect();
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for entry in matched {
+    // Git names a folder that also holds unignored files without naming what is
+    // inside it, so the ignored paths are asked about too.
+    let under_a_pattern = ignored.iter().filter(|entry| rules.is_selected(&entry.path, entry.is_dir));
+    for entry in matched.iter().chain(under_a_pattern) {
         if !seen.insert(entry.path.clone()) || !stays_relative(&entry.path) {
             continue;
         }
@@ -256,81 +294,4 @@ fn sits_in_nested_repo(project_dir: &Path, rel: &str, is_dir: bool) -> bool {
 fn dir_is_nested(project_dir: &Path, rel: &str) -> bool {
     let dir = project_dir.join(rel);
     [".git", ".jj"].iter().any(|name| std::fs::symlink_metadata(dir.join(name)).is_ok())
-}
-
-pub(super) fn sealed_directory_link(ctx: &CopyCtx<'_>, rel: &str, src: &Path, dst: &Path) -> TopCopy {
-    if std::fs::symlink_metadata(dst).is_ok() {
-        return TopCopy::Done;
-    }
-    let _ = copy_sealed_file(ctx, rel, src, dst);
-    TopCopy::Done
-}
-
-pub(super) fn copy_sealed_file(ctx: &CopyCtx<'_>, rel: &str, src: &Path, dst: &Path) -> bool {
-    let Ok(target) = std::fs::read_link(src) else {
-        warn_unless_silent(ctx, &format!("could not copy {rel}: unreadable link"));
-        return false;
-    };
-    if link_escapes(ctx.project_dir, src, &target) {
-        warn_unless_silent(ctx, &format!("could not copy {rel}: the link points outside the repository"));
-        return false;
-    }
-    super::copied_file(ctx, rel, super::copy_symlink(src, dst))
-}
-
-fn scrub(ws_dir: &Path, dirs: &[String]) {
-    for dir in dirs {
-        let root = ws_dir.join(dir);
-        let Ok(meta) = std::fs::symlink_metadata(&root) else {
-            continue;
-        };
-        if !meta.is_dir() {
-            continue;
-        }
-        if contains_vcs_marker(&root) {
-            let _ = std::fs::remove_dir_all(&root);
-            continue;
-        }
-        scrub_dir(ws_dir, &root);
-    }
-}
-
-fn scrub_dir(boundary: &Path, dir: &Path) {
-    let Ok(read) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in read.flatten() {
-        let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            if let Ok(target) = std::fs::read_link(&path)
-                && link_escapes(boundary, &path, &target)
-            {
-                let _ = std::fs::remove_file(&path);
-            }
-            continue;
-        }
-        if meta.is_dir() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name == ".git" || name == ".jj" || contains_vcs_marker(&path) {
-                let _ = std::fs::remove_dir_all(&path);
-            } else {
-                scrub_dir(boundary, &path);
-            }
-        }
-    }
-}
-
-fn contains_vcs_marker(dir: &Path) -> bool {
-    let Ok(read) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    read.flatten().any(|entry| {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        name == ".git" || name == ".jj"
-    })
 }

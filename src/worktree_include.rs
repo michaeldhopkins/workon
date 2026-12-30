@@ -143,7 +143,7 @@ pub(crate) fn pattern_escapes(line: &str) -> bool {
 }
 
 fn pattern_reaches(line: &str, dir: &str) -> bool {
-    let body = pattern_body(line);
+    let body = pattern_body(line.trim_end());
     let body = body.strip_prefix('/').unwrap_or(body);
     if let Some(rest) = body.strip_prefix("**/") {
         let name = rest.trim_start_matches('/').split(['/', '*', '?', '[']).next().unwrap_or("");

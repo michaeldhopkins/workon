@@ -69,7 +69,7 @@ What it does:
    copy = ["target/debug", "data/seed.sqlite3"]
    ```
 
-   A `.worktreeinclude` file at the repository root replaces that list. Patterns use gitignore syntax, and only gitignored paths that match are copied. With no file, the list above is unchanged. An empty file copies nothing.
+   A `.worktreeinclude` file at the repository root replaces all of the above for that repository: the default dependency trees and configuration files, and any project `copy` entries. Patterns use gitignore syntax, and only gitignored paths that match are copied, at any size. A repository that already has the file for another tool therefore gets its dependency folders only if it lists them. A pattern reaches into a folder that is ignored as a whole only when it names that folder (`vendor/**/config.json`, not `**/config.json`). Nested repositories, `.git`, `.jj` and links that lead outside are left out. With no file, nothing changes. An empty file copies nothing.
 
    ```text
    .env
