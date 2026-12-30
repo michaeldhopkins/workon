@@ -4,7 +4,8 @@
 //! and the paths the patterns match; a wholly ignored directory is one entry, so a
 //! listed folder is cloned once. A pattern opens such a directory only when
 //! [`crate::worktree_include::Rules::reaches_into`] says so. After a clone, a
-//! directory walk removes nested repositories and links that leave the workspace.
+//! directory walk removes nested repositories and, outside an installed dependency
+//! tree, links that leave the workspace.
 //! File contents are not read.
 
 use std::collections::HashSet;
@@ -19,11 +20,10 @@ use crate::copy_policy;
 use crate::skip_copy::Entry;
 use crate::worktree_include::{self, Choice, Fault, Rules};
 
-const UNREADABLE: &str = "Warning: .worktreeinclude could not be read; copying by the built-in policy.";
-const UNPARSED: &str = "Warning: .worktreeinclude could not be parsed; copying by the built-in policy.";
-const ESCAPES: &str =
-    "Warning: .worktreeinclude has a pattern that leaves the repository; copying by the built-in policy.";
-const OUTSIDE: &str = "Warning: .worktreeinclude points outside the repository; copying by the built-in policy.";
+const UNREADABLE: &str = "Warning: .worktreeinclude could not be read; using the default copy.";
+const UNPARSED: &str = "Warning: .worktreeinclude could not be parsed; using the default copy.";
+const ESCAPES: &str = "Warning: .worktreeinclude has a pattern that leaves the repository; using the default copy.";
+const OUTSIDE: &str = "Warning: .worktreeinclude points outside the repository; using the default copy.";
 
 pub(super) enum Load {
     Absent,
@@ -114,11 +114,11 @@ fn copy_into(project_dir: &Path, ws_dir: &Path, entries: &[Entry], copy_plan: &m
         copy_plan.clone_dirs.iter().partition(|dir| std::fs::symlink_metadata(ws_dir.join(dir)).is_ok());
     execute_plan(project_dir, ws_dir, copy_plan, &cancelled, &silent, entries);
     for dir in new {
-        seal::scrub(&ctx, dir);
+        seal::scrub(&ctx, dir, seal::dependency_tree(project_dir, dir));
     }
     for dir in there {
         if std::fs::symlink_metadata(ws_dir.join(dir)).is_ok_and(|meta| meta.is_dir()) {
-            seal::fill(&mut ctx, dir);
+            seal::fill(&mut ctx, dir, seal::dependency_tree(project_dir, dir));
         }
     }
 }

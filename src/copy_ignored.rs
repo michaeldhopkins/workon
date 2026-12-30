@@ -346,7 +346,9 @@ fn copy_straggler(ctx: &mut CopyCtx<'_>, rel_path: &str) -> bool {
         && meta.file_type().is_symlink()
     {
         if ctx.seal_links {
-            return seal::copy_sealed_file(ctx, rel_path, &src, &dst);
+            let in_tree =
+                rel_path.rsplit_once('/').is_some_and(|(parent, _)| seal::dependency_tree(ctx.project_dir, parent));
+            return seal::copy_sealed_file(ctx, rel_path, &src, &dst, in_tree);
         }
         if src.is_file() {
             return copy_file_straggler(ctx, rel_path, &src, &dst);
@@ -1771,13 +1773,80 @@ mod tests {
     #[test]
     fn a_link_removed_from_a_cloned_folder_is_said() {
         let tmp = tempfile::tempdir().unwrap();
-        let project = repo(tmp.path(), "venv/\n");
-        std::fs::create_dir_all(project.join("venv/bin")).unwrap();
-        symlink("/usr/bin/true", project.join("venv/bin/python")).unwrap();
-        include_file(&project, "venv/\n");
+        let project = repo(tmp.path(), "tools/\n");
+        std::fs::create_dir_all(project.join("tools/bin")).unwrap();
+        symlink("/usr/bin/true", project.join("tools/bin/python")).unwrap();
+        include_file(&project, "tools/\n");
         let (_hold, ws) = fresh_ws(&project);
-        assert!(std::fs::symlink_metadata(ws.join("venv/bin/python")).is_err());
+        assert!(std::fs::symlink_metadata(ws.join("tools/bin/python")).is_err());
         let warnings = take_warnings();
-        assert!(warnings.iter().any(|line| line.contains("venv/bin/python")), "{warnings:?}");
+        assert!(warnings.iter().any(|line| line.contains("tools/bin/python")), "{warnings:?}");
+    }
+
+    /// A link out of the repository at `rel` in the source checkout.
+    fn outward_link(project: &Path, rel: &str) {
+        std::fs::create_dir_all(project.join(rel).parent().unwrap()).unwrap();
+        symlink("/usr/bin/true", project.join(rel)).unwrap();
+    }
+
+    fn keeps_link(ws: &Path, rel: &str) -> bool {
+        std::fs::read_link(ws.join(rel)).is_ok_and(|target| target == Path::new("/usr/bin/true"))
+    }
+
+    #[test]
+    fn links_in_a_listed_dependency_tree_stay_as_the_default_copy_leaves_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "node_modules/\nvendor/\ntools/\n");
+        write(&project.join("Cargo.toml"), "");
+        for rel in ["node_modules/.bin/tool", "vendor/dep/tool", "tools/tool"] {
+            outward_link(&project, rel);
+        }
+        include_file(&project, "node_modules/\nvendor/\ntools/\n");
+        let (_hold, ws) = fresh_ws(&project);
+        assert!(keeps_link(&ws, "node_modules/.bin/tool"));
+        assert!(keeps_link(&ws, "vendor/dep/tool"), "vendor beside a manifest is a dependency tree");
+        assert!(std::fs::symlink_metadata(ws.join("tools/tool")).is_err());
+    }
+
+    #[test]
+    fn a_vendor_folder_with_no_manifest_is_not_a_dependency_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "vendor/\n");
+        outward_link(&project, "vendor/dep/tool");
+        include_file(&project, "vendor/\n");
+        let (_hold, ws) = fresh_ws(&project);
+        assert!(std::fs::symlink_metadata(ws.join("vendor/dep/tool")).is_err());
+    }
+
+    #[test]
+    fn a_link_listed_by_name_inside_a_dependency_tree_stays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), ".venv/\n");
+        outward_link(&project, ".venv/bin/python");
+        include_file(&project, ".venv/bin/python\n.venv/bin/\n");
+        let (_hold, ws) = fresh_ws(&project);
+        assert!(keeps_link(&ws, ".venv/bin/python"));
+    }
+
+    #[test]
+    fn a_dependency_tree_the_commit_started_is_filled_with_its_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), ".venv/\n");
+        outward_link(&project, ".venv/bin/python");
+        outward_link(&project, ".venv/lib/sub/tool");
+        include_file(&project, ".venv/\n");
+        let (_hold, ws) = ws_with(&project, |ws| std::fs::create_dir_all(ws.join(".venv/lib")).unwrap());
+        assert!(keeps_link(&ws, ".venv/bin/python"));
+        assert!(keeps_link(&ws, ".venv/lib/sub/tool"));
+    }
+
+    #[test]
+    fn a_dependency_folder_that_is_itself_a_link_outside_is_still_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "venv\n");
+        outward_link(&project, "venv");
+        include_file(&project, "venv\n");
+        let (_hold, ws) = fresh_ws(&project);
+        assert!(std::fs::symlink_metadata(ws.join("venv")).is_err());
     }
 }

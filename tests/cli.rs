@@ -6131,8 +6131,10 @@ fn old_workon_json_without_for_keeps_working() {
 /// `python3` that can make one.
 fn project_with_venv(world: &World, include: Option<&str>) -> Option<PathBuf> {
     let proj = world.project(&[(".gitignore", ".venv/\n")]);
-    let made =
-        std::process::Command::new("python3").args(["-m", "venv", "--without-pip", ".venv"]).current_dir(&proj).status();
+    let made = std::process::Command::new("python3")
+        .args(["-m", "venv", "--without-pip", ".venv"])
+        .current_dir(&proj)
+        .status();
     if !made.is_ok_and(|status| status.success()) {
         eprintln!("skipped: python3 cannot make a venv here");
         return None;
