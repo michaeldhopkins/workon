@@ -69,7 +69,9 @@ What it does:
    copy = ["target/debug", "data/seed.sqlite3"]
    ```
 
-   A `.worktreeinclude` file at the repository root replaces all of the above for that repository: the default dependency trees and configuration files, and any project `copy` entries. Patterns use gitignore syntax, and only gitignored paths that match are copied, at any size. A repository that already has the file for another tool therefore gets its dependency folders only if it lists them. A pattern reaches into a folder that is ignored as a whole only when it names that folder (`vendor/**/config.json`, not `**/config.json`). Nested repositories, `.git` and `.jj` are left out. Links are copied as links. With no file, nothing changes. An empty file copies nothing.
+   A `.worktreeinclude` file at the repository root replaces all of the above for that repository: the default dependency trees and configuration files, and any project `copy` entries. Patterns use gitignore syntax, and only gitignored paths that match are copied, at any size. A repository that already has the file for another tool therefore gets its dependency folders only if it lists them. A pattern reaches into a folder that is ignored as a whole only when it names that folder (`vendor/**/config.json`, not `**/config.json`). Nested repositories, `.git` and `.jj` are left out. With no file, nothing changes. An empty file copies nothing.
+
+   With or without `.worktreeinclude`, a link is copied as a link, including one that leads outside the repository (a relative link of that kind is written as an absolute path in the workspace). The copy does not keep later writes inside the workspace: anything that writes through such a link, your project's own commands (`rails`, `mix`, `php artisan`) included, changes the file it points at.
 
    ```text
    .env
