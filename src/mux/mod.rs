@@ -40,6 +40,8 @@ pub trait Multiplexer {
     fn exists(&self, name: &str) -> Result<bool>;
     fn ensure(&self, open: &Open<'_>) -> Result<()>;
     fn send_once(&self, name: &str, text: &str) -> Result<()>;
+    /// Wait until a session just created would keep text sent to it.
+    fn wait_until_ready(&self, _name: &str) {}
     fn history(&self, name: &str, lines: usize) -> Result<String>;
     fn kill(&self, name: &str) -> Result<()>;
     fn attach(&self, name: &str, dir: &Path) -> Result<()>;
@@ -115,10 +117,14 @@ pub fn run_background(
 ) -> Result<()> {
     let layout = std::fs::read_to_string(layout_path)?;
     let mux = backend();
-    if !mux.exists(name)? {
+    let new = !mux.exists(name)?;
+    if new {
         mux.ensure(&Open { name, dir, layout_path, layout: &layout, extra_env, clear })?;
     }
     if let Some(command) = command {
+        if new {
+            mux.wait_until_ready(name);
+        }
         send_soon(mux.as_ref(), name, command)?;
     }
     Ok(())

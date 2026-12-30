@@ -80,6 +80,36 @@ fn zellij_run_types_the_command_into_a_new_session() {
     assert_eq!(enter[0].args, ["--session", "demo", "action", "send-keys", "--pane-id", "terminal_0", "Enter"]);
 }
 
+/// zellij drops text written to a new session before its shell is there, so `run` waits for
+/// the pane to print something first.
+#[test]
+fn zellij_run_types_into_a_new_session_only_after_its_shell_has_printed() {
+    let world = World::new();
+    let proj = project(&world);
+    bless_empty(&world);
+    let seen = world.path().join("seen");
+    world.stubs.set(
+        "zellij",
+        &format!(
+            "case \"$1 $4\" in\n\
+             '--version ') echo 'zellij 0.43.1' ;;\n\
+             'list-sessions ') echo 'No active zellij sessions found.' >&2; exit 1 ;;\n\
+             '--session dump-screen') echo look >> '{0}'; [ $(grep -c look '{0}') -ge 3 ] && echo '$ ' ;;\n\
+             '--session write-chars') echo typed >> '{0}' ;;\n\
+             esac\nexit 0",
+            seen.display()
+        ),
+    );
+
+    world
+        .workon(&proj)
+        .args(["--mux", "zellij", "run", "--name", "demo", "--config", "empty", "--command", "printf ready"])
+        .assert()
+        .success();
+
+    assert_eq!(std::fs::read_to_string(&seen).expect("seen"), "look\nlook\nlook\ntyped\n");
+}
+
 #[test]
 fn tmux_run_creates_a_detached_session_and_types_the_command() {
     let world = World::new();
@@ -227,7 +257,7 @@ impl Drop for Stop {
 pub(super) fn wait_and_read(world: &World, proj: &Path, mux: &'static str, name: &str, marker: &str) -> String {
     let shell = [("SHELL", "/bin/sh")];
     let mut wait =
-        world.tui_with(proj, &["--mux", mux, "wait", "--for", marker, "--timeout", "30", "--name", name], &shell);
+        world.tui_with(proj, &["--mux", mux, "wait", "--for", marker, "--timeout", "10", "--name", name], &shell);
     let waited = wait.wait_for_exit();
     let wait_screen = wait.screen();
     let mut history = world.tui_with(proj, &["--mux", mux, "history", "--lines", "20", "--name", name], &shell);

@@ -1,6 +1,7 @@
 //! Headless zellij. Interactive launch and attach stay in `session`.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use vcs_runner::Cmd;
@@ -12,7 +13,7 @@ pub struct Zellij;
 
 impl Zellij {
     fn cmd(&self) -> Cmd {
-        Cmd::new("zellij").timeout(std::time::Duration::from_secs(10))
+        Cmd::new("zellij").timeout(Duration::from_secs(10))
     }
 
     /// The focused terminal pane, or the first terminal pane.
@@ -68,6 +69,19 @@ impl super::Multiplexer for Zellij {
         run(self.cmd().args(["--session", name, "action", "write-chars", "--pane-id", &pane, "--", text]))?;
         run(self.cmd().args(["--session", name, "action", "send-keys", "--pane-id", &pane, "Enter"]))?;
         Ok(())
+    }
+
+    /// zellij accepts and drops text for a pane whose shell has not started. The shell's
+    /// first output says it has; after ten seconds of none, the text is sent anyway, for a
+    /// layout whose pane prints nothing.
+    fn wait_until_ready(&self, name: &str) {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            if self.history(name, 1).is_ok_and(|screen| !screen.trim().is_empty()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     fn history(&self, name: &str, lines: usize) -> Result<String> {
