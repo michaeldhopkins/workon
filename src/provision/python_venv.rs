@@ -27,6 +27,9 @@ impl Provisioner for PythonVenv {
 
     fn setup(&self, ctx: &ProvisionCtx<'_>) -> Result<Setup> {
         let venv = ctx.ws_dir.join(".venv");
+        if !crate::ws_write::lies_within(ctx.ws_dir, &venv) {
+            return Ok(Setup::default());
+        }
         let new_root = ctx.ws_dir.to_string_lossy().into_owned();
         let old_roots: Vec<String> = old_roots(&venv).into_iter().filter(|r| *r != new_root).collect();
         if old_roots.is_empty() {
@@ -124,7 +127,11 @@ fn repair(venv: &Path, olds: &[String], new: &str) -> usize {
         }
     }
 
-    files.iter().filter(|f| rewrite_file(f, olds, new)).count()
+    // The venv is `.venv` in the workspace.
+    let Some(ws_dir) = venv.parent() else {
+        return 0;
+    };
+    files.iter().filter(|f| rewrite_file(ws_dir, f, olds, new)).count()
 }
 
 fn site_packages(venv: &Path) -> Vec<PathBuf> {
@@ -141,10 +148,13 @@ fn site_packages(venv: &Path) -> Vec<PathBuf> {
 }
 
 /// Replace every occurrence of each `old` with `new` in a UTF-8 text file,
-/// preserving its mode (`fs::write` on an existing file keeps permissions, so the
-/// exec bit on console scripts survives). Skips binaries (non-UTF-8) and files
-/// that don't change. One read/write covers all old forms.
-fn rewrite_file(path: &Path, olds: &[String], new: &str) -> bool {
+/// preserving its mode, so the exec bit on console scripts survives. A link is
+/// left alone, as is a file that really lies outside the workspace. Skips binaries
+/// (non-UTF-8) and files that do not change. One read/write covers all old forms.
+fn rewrite_file(ws_dir: &Path, path: &Path, olds: &[String], new: &str) -> bool {
+    if !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
     let Ok(content) = std::fs::read_to_string(path) else {
         return false;
     };
@@ -155,7 +165,7 @@ fn rewrite_file(path: &Path, olds: &[String], new: &str) -> bool {
     if out == content {
         return false;
     }
-    std::fs::write(path, out).is_ok()
+    crate::ws_write::write(ws_dir, path, out.as_bytes(), 0o666).is_ok()
 }
 
 #[cfg(test)]

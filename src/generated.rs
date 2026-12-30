@@ -149,14 +149,12 @@ pub(crate) fn write_meta_for(ws_dir: &Path, ws_id: &str, mut meta: WorkspaceMeta
     write_meta(ws_dir, &meta)
 }
 
-/// Atomically write `.workon.json` into the worktree (temp file + rename, the
-/// same recipe `claude_trust` uses) so a crash can't leave a torn file.
+/// Atomically write `.workon.json` into the worktree, so a crash cannot leave a
+/// torn file.
 pub(crate) fn write_meta(ws_dir: &Path, meta: &WorkspaceMeta) -> Result<()> {
     let path = ws_dir.join(WORKON_JSON);
     let json = seal_meta(meta)?;
-    let tmp = tempfile::NamedTempFile::new_in(ws_dir)?;
-    std::fs::write(tmp.path(), json.as_bytes())?;
-    tmp.persist(&path)?;
+    crate::ws_write::write(ws_dir, &path, json.as_bytes(), 0o600)?;
     Ok(())
 }
 

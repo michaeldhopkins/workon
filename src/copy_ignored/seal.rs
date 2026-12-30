@@ -1,17 +1,17 @@
-//! What keeps a `.worktreeinclude` copy inside the source checkout and the new
-//! workspace. A repository's author chooses the listed paths, so a link is
-//! judged by where it really leads, nothing is written through a workspace link
-//! that leaves the workspace, and only what this copy created is ever removed.
+//! What keeps a copy inside the new workspace, and what its links say. A link
+//! is copied as a link and never followed, nothing is written through a
+//! workspace link that leaves the workspace, and only what this copy created is
+//! ever removed.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
+use super::plan::CopyPlan;
 use super::{
-    clone_dir, copied_file, copy_file_straggler, copy_symlink, covered, entry_beneath, walk, warn_unless_silent,
-    CopyCtx, TopCopy,
+    clone_dir, copied_file, copy_file_straggler, covered, entry_beneath, make_link, walk, warn_unless_silent, CopyCtx,
+    TopCopy,
 };
-use crate::copy_policy::dependency_tree_root;
 use crate::worktree_include::link_escapes;
 
 /// How many links one path may pass through before it counts as leading out.
@@ -29,6 +29,35 @@ pub(super) fn leads_out(root: &Path, link: &Path, target: &Path) -> bool {
         return true;
     };
     resolve(parent, target).is_none_or(|end| !end.starts_with(root))
+}
+
+/// `true` when the text of a relative link walks out of `root`. The last name is
+/// not followed: a link there is copied too and says for itself where it goes.
+fn text_leaves(root: &Path, link: &Path, target: &Path) -> bool {
+    let (Some(folder), Some(name)) = (target.parent(), target.file_name()) else {
+        return leads_out(root, link, target);
+    };
+    if link_escapes(root, link, target) {
+        return true;
+    }
+    let (Ok(root), Some(Ok(parent))) = (root.canonicalize(), link.parent().map(Path::canonicalize)) else {
+        return true;
+    };
+    resolve(parent, folder).is_none_or(|end| !end.join(name).starts_with(root))
+}
+
+/// What the copy of the link at `src` says: the same as the source, except that
+/// a relative link out of the repository is written from the filesystem root,
+/// because the workspace is in another folder. A dangling link is left alone.
+fn link_text(root: &Path, src: &Path, target: PathBuf) -> PathBuf {
+    if target.is_relative()
+        && std::fs::metadata(src).is_ok()
+        && text_leaves(root, src, &target)
+        && let Some(Ok(parent)) = src.parent().map(Path::canonicalize)
+    {
+        return parent.join(target);
+    }
+    target
 }
 
 fn resolve(mut at: PathBuf, target: &Path) -> Option<PathBuf> {
@@ -76,38 +105,54 @@ pub(super) fn lands_inside(ws_dir: &Path, rel: &str) -> bool {
     true
 }
 
-/// `true` when `rel` is, or lies inside, a folder the default policy knows as an
-/// installed dependency tree. Its links belong to the tree (a venv's `bin/python`
-/// leads to the interpreter), so they are kept as the default copy keeps them.
-pub(super) fn dependency_tree(project_dir: &Path, rel: &str) -> bool {
-    dependency_tree_root(rel, |prefix, manifests| {
-        manifests.iter().any(|name| project_dir.join(prefix).join(name).is_file())
-    })
-    .is_some()
+/// Drop from `plan`, and name, what would be written through a link out of the
+/// workspace. Files under a dropped folder go unnamed: the folder was said.
+pub(super) fn keep_inside(ws_dir: &Path, plan: &mut CopyPlan) {
+    let mut folders: HashMap<PathBuf, bool> = HashMap::new();
+    let mut inside = |rel: &str| {
+        let folder = Path::new(rel).parent().unwrap_or(Path::new("")).to_path_buf();
+        *folders.entry(folder).or_insert_with(|| lands_inside(ws_dir, rel))
+    };
+    let mut said = Vec::new();
+    plan.clone_dirs.retain(|rel| {
+        let keep = inside(rel);
+        if !keep {
+            said.push(rel.clone());
+        }
+        keep
+    });
+    plan.kept_files.retain(|rel| {
+        let keep = inside(rel);
+        if !keep && !said.iter().any(|folder| covered_by(folder, rel)) {
+            said.push(rel.clone());
+        }
+        keep
+    });
+    for rel in said {
+        super::warn(&format!("could not copy {rel}: its folder in the workspace leads outside it"));
+    }
 }
 
-pub(super) fn sealed_directory_link(ctx: &CopyCtx<'_>, rel: &str, src: &Path, dst: &Path) -> TopCopy {
+fn covered_by(folder: &str, rel: &str) -> bool {
+    crate::skip_copy::covers(folder, rel)
+}
+
+pub(super) fn linked_folder(ctx: &CopyCtx<'_>, rel: &str, src: &Path, dst: &Path) -> TopCopy {
     if std::fs::symlink_metadata(dst).is_err() {
-        let _ = copy_sealed_file(ctx, rel, src, dst, false);
+        let _ = copy_link(ctx, rel, src, dst);
     }
     TopCopy::Done
 }
 
-pub(super) fn copy_sealed_file(ctx: &CopyCtx<'_>, rel: &str, src: &Path, dst: &Path, in_tree: bool) -> bool {
-    let Ok(target) = std::fs::read_link(src) else {
-        warn_unless_silent(ctx, &format!("could not copy {rel}: unreadable link"));
-        return false;
-    };
-    if !in_tree && leads_out(ctx.project_dir, src, &target) {
-        warn_unless_silent(ctx, &format!("could not copy {rel}: the link leads outside the repository"));
-        return false;
-    }
-    copied_file(ctx, rel, copy_symlink(src, dst))
+/// Recreate the link at `src` as a link. What it points at is not read.
+pub(super) fn copy_link(ctx: &CopyCtx<'_>, rel: &str, src: &Path, dst: &Path) -> bool {
+    let made = std::fs::read_link(src).and_then(|target| make_link(src, dst, &link_text(ctx.project_dir, src, target)));
+    copied_file(ctx, rel, made)
 }
 
 /// Add what a listed folder holds to the folder the workspace already has. What
 /// is there, a link included, is left as it is.
-pub(super) fn fill(ctx: &mut CopyCtx<'_>, rel: &str, in_tree: bool) {
+pub(super) fn fill(ctx: &mut CopyCtx<'_>, rel: &str) {
     let Ok(read) = std::fs::read_dir(ctx.project_dir.join(rel)) else {
         warn_unless_silent(ctx, &format!("could not copy {rel}: unreadable folder"));
         return;
@@ -127,10 +172,10 @@ pub(super) fn fill(ctx: &mut CopyCtx<'_>, rel: &str, in_tree: bool) {
         };
         if let Ok(there) = std::fs::symlink_metadata(&dst) {
             if there.is_dir() && kind.is_dir() {
-                fill(ctx, &rel, in_tree);
+                fill(ctx, &rel);
             }
         } else if kind.is_symlink() {
-            copy_sealed_file(ctx, &rel, &src, &dst, in_tree);
+            copy_link(ctx, &rel, &src, &dst);
         } else if kind.is_file() {
             copy_file_straggler(ctx, &rel, &src, &dst);
         } else if kind.is_dir() && !contains_vcs_marker(&src) {
@@ -139,15 +184,14 @@ pub(super) fn fill(ctx: &mut CopyCtx<'_>, rel: &str, in_tree: bool) {
             } else {
                 clone_dir(ctx, &rel, &src, &dst);
             }
-            scrub(ctx, &rel, in_tree);
+            finish(ctx, &rel);
         }
     }
 }
 
-/// Take out of a folder this copy just created any nested repository or other
-/// workspace, and any link that leads outside the new workspace. In a dependency
-/// tree the links stay.
-pub(super) fn scrub(ctx: &CopyCtx<'_>, rel: &str, in_tree: bool) {
+/// In a folder this copy just created: take out any nested repository or other
+/// workspace, and give each relative link out of the repository its new text.
+pub(super) fn finish(ctx: &CopyCtx<'_>, rel: &str) {
     let root = ctx.ws_dir.join(rel);
     if !std::fs::symlink_metadata(&root).is_ok_and(|meta| meta.is_dir()) {
         return;
@@ -156,20 +200,10 @@ pub(super) fn scrub(ctx: &CopyCtx<'_>, rel: &str, in_tree: bool) {
         remove_repository(ctx, &root);
         return;
     }
-    let mut links = Vec::new();
-    scrub_dir(ctx, &root, in_tree, &mut links);
-    if links.is_empty() {
-        return;
-    }
-    links.sort();
-    let shown: Vec<String> =
-        links.iter().take(3).map(|path| path.strip_prefix(ctx.ws_dir).unwrap_or(path).display().to_string()).collect();
-    let more = links.len() - shown.len();
-    let rest = if more > 0 { format!(" and {more} more") } else { String::new() };
-    warn_unless_silent(ctx, &format!("left out links that lead outside the workspace: {}{rest}", shown.join(", ")));
+    finish_dir(ctx, &root);
 }
 
-fn scrub_dir(ctx: &CopyCtx<'_>, dir: &Path, in_tree: bool, removed: &mut Vec<PathBuf>) {
+fn finish_dir(ctx: &CopyCtx<'_>, dir: &Path) {
     let Ok(read) = std::fs::read_dir(dir) else {
         return;
     };
@@ -179,21 +213,31 @@ fn scrub_dir(ctx: &CopyCtx<'_>, dir: &Path, in_tree: bool, removed: &mut Vec<Pat
             continue;
         };
         if meta.file_type().is_symlink() {
-            if !in_tree
-                && let Ok(target) = std::fs::read_link(&path)
-                && leads_out(ctx.ws_dir, &path, &target)
-                && std::fs::remove_file(&path).is_ok()
-            {
-                removed.push(path);
-            }
+            respell(ctx, &path);
         } else if meta.is_dir() {
             let name = entry.file_name();
             if name == ".git" || name == ".jj" || contains_vcs_marker(&path) {
                 remove_repository(ctx, &path);
             } else {
-                scrub_dir(ctx, &path, in_tree, removed);
+                finish_dir(ctx, &path);
             }
         }
+    }
+}
+
+/// Rewrite the cloned link at `path` when its source's text would not do here.
+fn respell(ctx: &CopyCtx<'_>, path: &Path) {
+    let Ok(rel) = path.strip_prefix(ctx.ws_dir) else {
+        return;
+    };
+    let src = ctx.project_dir.join(rel);
+    let (Ok(target), Ok(here)) = (std::fs::read_link(&src), std::fs::read_link(path)) else {
+        return;
+    };
+    let wanted = link_text(ctx.project_dir, &src, target);
+    if wanted != here {
+        let made = std::fs::remove_file(path).and_then(|()| make_link(&src, path, &wanted));
+        copied_file(ctx, &rel.display().to_string(), made);
     }
 }
 

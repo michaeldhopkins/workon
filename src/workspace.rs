@@ -222,7 +222,7 @@ fn provision_copied(
                         // (Rails/dotenv -> .env.test.local, Laravel -> .env.testing).
                         let file = s.env_file.as_deref().unwrap_or(ENV_TEST_LOCAL);
                         let path = ws_dir.join(file);
-                        if let Ok(written) = provision::write_env_file(&path, &s.env) {
+                        if let Ok(written) = provision::write_env_file(&ws_dir, &path, &s.env) {
                             generated_hashes.insert(file.to_string(), crate::trust::sha256_hex(written.as_bytes()));
                             vcs.ignore_generated_file(project_dir, &ws_dir, file);
                         }

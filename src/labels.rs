@@ -52,7 +52,8 @@ pub fn apply_label_changes(current: &[String], add: &[String], remove: &[String]
     }
     let mut out = Vec::new();
     for label in current {
-        if !remove.contains(label) && !out.contains(label) {
+        // A label both removed and added stays where it was, so the same edit twice changes nothing.
+        if (add.contains(label) || !remove.contains(label)) && !out.contains(label) {
             out.push(label.clone());
         }
     }

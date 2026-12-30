@@ -4,8 +4,7 @@
 //! and the paths the patterns match; a wholly ignored directory is one entry, so a
 //! listed folder is cloned once. A pattern opens such a directory only when
 //! [`crate::worktree_include::Rules::reaches_into`] says so. After a clone, a
-//! directory walk removes nested repositories and, outside an installed dependency
-//! tree, links that leave the workspace.
+//! directory walk removes nested repositories. Links are copied as links.
 //! File contents are not read.
 
 use std::collections::HashSet;
@@ -15,15 +14,13 @@ use std::sync::atomic::AtomicBool;
 use vcs_runner::run_git_utf8;
 
 use super::plan::{self, CopyPlan};
-use super::{execute_plan, report, seal, warn_unless_silent, CopyCtx};
+use super::{execute_plan, report, seal, CopyCtx};
 use crate::copy_policy;
 use crate::skip_copy::Entry;
 use crate::worktree_include::{self, Choice, Fault, Rules};
 
 const UNREADABLE: &str = "Warning: .worktreeinclude could not be read; using the default copy.";
 const UNPARSED: &str = "Warning: .worktreeinclude could not be parsed; using the default copy.";
-const ESCAPES: &str = "Warning: .worktreeinclude has a pattern that leaves the repository; using the default copy.";
-const OUTSIDE: &str = "Warning: .worktreeinclude points outside the repository; using the default copy.";
 
 pub(super) enum Load {
     Absent,
@@ -38,15 +35,13 @@ struct Listed {
 
 pub(super) fn load(project_dir: &Path) -> Load {
     let path = project_dir.join(".worktreeinclude");
-    let meta = match std::fs::symlink_metadata(&path) {
-        Ok(meta) => meta,
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Load::Absent,
         Err(_) => return Load::Unusable(UNREADABLE.to_string()),
-    };
-    if meta.file_type().is_symlink() && !symlink_stays_inside(project_dir, &path) {
-        return Load::Unusable(OUTSIDE.to_string());
     }
-    if !meta.file_type().is_file() && !meta.file_type().is_symlink() {
+    // A link is read through, and only a file is read: a device has no end.
+    if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
         return Load::Unusable(UNREADABLE.to_string());
     }
     let text = match std::fs::read_to_string(&path) {
@@ -56,21 +51,6 @@ pub(super) fn load(project_dir: &Path) -> Load {
     match worktree_include::parse(&text) {
         Ok(rules) => Load::Ready(rules),
         Err(Fault::Parse { .. }) => Load::Unusable(UNPARSED.to_string()),
-        Err(Fault::Escapes { .. }) => Load::Unusable(ESCAPES.to_string()),
-    }
-}
-
-fn symlink_stays_inside(project_dir: &Path, path: &Path) -> bool {
-    let Ok(target) = std::fs::read_link(path) else {
-        return false;
-    };
-    if seal::leads_out(project_dir, path, &target) {
-        return false;
-    }
-    match (std::fs::canonicalize(path), std::fs::canonicalize(project_dir)) {
-        (Ok(canon), Ok(root)) => canon.starts_with(root),
-        (Ok(_), Err(_)) => false,
-        (Err(_), _) => false,
     }
 }
 
@@ -104,34 +84,22 @@ fn copy_into(project_dir: &Path, ws_dir: &Path, entries: &[Entry], copy_plan: &m
         opts: clonetree::Options::new(),
         seal_links: true,
     };
-    keep_inside(&ctx, &mut copy_plan.kept_files);
-    keep_inside(&ctx, &mut copy_plan.clone_dirs);
+    seal::keep_inside(ws_dir, copy_plan);
     if !copy_plan.kept_files.is_empty() {
         super::announce_copy(copy_plan.kept_files.len());
     }
-    // A folder the commit already put there is filled file by file and never scrubbed.
+    // A folder the commit already put there is filled file by file and nothing in it is changed.
     let (there, new): (Vec<&String>, Vec<&String>) =
         copy_plan.clone_dirs.iter().partition(|dir| std::fs::symlink_metadata(ws_dir.join(dir)).is_ok());
     execute_plan(project_dir, ws_dir, copy_plan, &cancelled, &silent, entries);
     for dir in new {
-        seal::scrub(&ctx, dir, seal::dependency_tree(project_dir, dir));
+        seal::finish(&ctx, dir);
     }
     for dir in there {
         if std::fs::symlink_metadata(ws_dir.join(dir)).is_ok_and(|meta| meta.is_dir()) {
-            seal::fill(&mut ctx, dir, seal::dependency_tree(project_dir, dir));
+            seal::fill(&mut ctx, dir);
         }
     }
-}
-
-/// Drop, and name, a path that would be written through a link out of the workspace.
-fn keep_inside(ctx: &CopyCtx<'_>, paths: &mut Vec<String>) {
-    paths.retain(|rel| {
-        let inside = seal::lands_inside(ctx.ws_dir, rel);
-        if !inside {
-            warn_unless_silent(ctx, &format!("could not copy {rel}: its folder in the workspace leads outside it"));
-        }
-        inside
-    });
 }
 
 fn report_skipped(project_dir: &Path, copy_plan: &CopyPlan) {

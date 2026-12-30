@@ -36,6 +36,10 @@ fn walk_skipped(ctx: &mut CopyCtx<'_>, rel: &str, src: &Path, dst: &Path, meta: 
             return false;
         }
     };
+    // A link already there is not entered: what is written under it would land where it points.
+    if std::fs::symlink_metadata(dst).is_ok_and(|meta| meta.is_symlink()) {
+        return false;
+    }
     let created = std::fs::symlink_metadata(dst).is_err();
     if created && let Err(err) = create_writable(dst) {
         warn_unless_silent(ctx, &format!("could not clone dir {rel}: {err}"));
@@ -84,6 +88,9 @@ fn copy_child(ctx: &mut CopyCtx<'_>, parent: &str, dst_dir: &Path, child: &std::
 /// dangling or not, is recreated as a link.
 fn hand_whole(ctx: &CopyCtx<'_>, rel: &str, src: &Path, dst: &Path, ft: std::fs::FileType) -> bool {
     if ft.is_symlink() {
+        if ctx.seal_links {
+            return super::seal::copy_link(ctx, rel, src, dst);
+        }
         return copied_file(ctx, rel, copy_symlink(src, dst));
     }
     if ft.is_dir() {

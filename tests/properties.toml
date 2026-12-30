@@ -85,7 +85,7 @@ owed = []
   "paths_with_git_or_jj_components_are_never_admitted",
 ]
 "src/worktree_include.rs" = [
-  "refuses_dotdot_and_true_absolute_patterns",
+  "a_pattern_that_leads_out_selects_nothing",
   "negation_drops_a_path_a_positive_pattern_selected",
   "a_listed_relative_path_matches_itself_and_not_a_longer_sibling",
   "a_safe_relative_pattern_round_trips",
@@ -165,8 +165,9 @@ owed = []
 "src/copy_ignored/config.rs" = "reads the global config file and the environment that locates it"
 "src/copy_ignored/include.rs" = "reads .worktreeinclude from the source checkout and copies the gitignored paths it lists"
 "src/copy_ignored/plan.rs" = "builds the copy plan against the filesystem and measures skipped files"
-"src/copy_ignored/seal.rs" = "follows links on disk, fills existing folders and removes nested repositories and outside links from what the copy created"
+"src/copy_ignored/seal.rs" = "follows links on disk, spells the copied ones, fills existing folders and removes nested repositories from what the copy created"
 "src/copy_ignored/walk.rs" = "walks a directory that holds a skip entry and copies each remaining child"
+"src/ws_write.rs" = "writes a workspace file through a temporary file and a rename, refusing a folder that leads outside"
 "src/trust.rs" = "reads and writes the trust manifest and the configs it hashes"
 "src/vcs/git.rs" = "runs git"
 "src/vcs/git_link.rs" = "writes a workspace's git link under the repository's common git directory and checks that git can read it"

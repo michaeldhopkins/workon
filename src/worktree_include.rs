@@ -1,8 +1,8 @@
 //! `.worktreeinclude` patterns: gitignore syntax, checked before anything is copied.
 //!
 //! A leading `/` anchors the pattern at the repository root. It is not a filesystem
-//! path. A pattern that leaves the checkout (`..`, or a real absolute path such as
-//! `//etc`) makes the whole file unusable. Matching uses the `ignore` crate, which
+//! path. A pattern that leads out of the checkout matches nothing, as in a
+//! `.gitignore`. Matching uses the `ignore` crate, which
 //! is the gitignore library already in the tree. A negation cannot bring back a
 //! path whose parent directory the file excluded: that is git's rule.
 
@@ -14,7 +14,6 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Fault {
     Parse { line: usize },
-    Escapes { line: usize },
 }
 
 /// What the include file says about one gitignored path.
@@ -82,8 +81,8 @@ impl Rules {
 }
 
 /// Parse `.worktreeinclude` text. A byte-order mark is ignored. Comments and blank
-/// lines are kept out of the pattern list. The first pattern that escapes or does
-/// not parse fails the whole file.
+/// lines are kept out of the pattern list. The first pattern that does not parse
+/// fails the whole file.
 pub(crate) fn parse(text: &str) -> Result<Rules, Fault> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut builder = GitignoreBuilder::new(".");
@@ -92,9 +91,6 @@ pub(crate) fn parse(text: &str) -> Result<Rules, Fault> {
         let line_no = idx + 1;
         if line.trim().is_empty() || line.starts_with('#') {
             continue;
-        }
-        if pattern_escapes(line) {
-            return Err(Fault::Escapes { line: line_no });
         }
         if builder.add_line(None, line).is_err() {
             return Err(Fault::Parse { line: line_no });
@@ -119,27 +115,6 @@ fn pattern_body(line: &str) -> &str {
     } else {
         line
     }
-}
-
-/// `true` when `line` is a pattern that leaves the repository.
-///
-/// `/name` is a root anchor and is not absolute. `//name` is absolute. `..` as a
-/// path component is refused. Comments are not patterns.
-pub(crate) fn pattern_escapes(line: &str) -> bool {
-    if line.trim().is_empty() || line.starts_with('#') {
-        return false;
-    }
-    let body = pattern_body(line);
-    if body.starts_with("//") || body.starts_with("\\\\") {
-        return true;
-    }
-    let relative = if let Some(rest) = body.strip_prefix('/') { rest } else { body };
-    if relative.starts_with('/') || relative.starts_with('\\') {
-        return true;
-    }
-    Path::new(relative)
-        .components()
-        .any(|component| matches!(component, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
 }
 
 fn pattern_reaches(line: &str, dir: &str) -> bool {
@@ -238,17 +213,11 @@ mod tests {
 
     proptest::proptest! {
         #[test]
-        fn refuses_dotdot_and_true_absolute_patterns(seg in "[a-z]{1,6}") {
-            let parent = format!("../{seg}\n");
-            let absolute = format!("//{seg}\n");
-            let nested = format!("{seg}/../../{seg}\n");
-            let negated = format!("!../{seg}\n");
-            let anchored_text = format!("/{seg}\n");
-            proptest::prop_assert!(parse(&parent).is_err());
-            proptest::prop_assert!(parse(&absolute).is_err());
-            proptest::prop_assert!(parse(&nested).is_err());
-            proptest::prop_assert!(parse(&negated).is_err());
-            let anchored = parse(&anchored_text).unwrap();
+        fn a_pattern_that_leads_out_selects_nothing(seg in "[a-z]{1,6}") {
+            for line in [format!("../{seg}\n"), format!("//{seg}\n"), format!("{seg}/../../{seg}\n")] {
+                proptest::prop_assert!(!parse(&line).unwrap().is_selected(&seg, false), "{}", line);
+            }
+            let anchored = parse(&format!("/{seg}\n")).unwrap();
             proptest::prop_assert!(anchored.is_selected(&seg, false));
             proptest::prop_assert!(parse("# ../nope\n").unwrap().patterns().is_empty());
         }

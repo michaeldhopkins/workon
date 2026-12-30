@@ -124,7 +124,8 @@ pub(crate) fn copy_gitignored_files(
 
 fn copy_builtin(project_dir: &Path, ws_dir: &Path, entries: &[Entry], extra_copy: &[String]) -> Result<Vec<SkipHit>> {
     let listed = enumerate_gitignored_files(project_dir)?;
-    let copy_plan = plan::build(project_dir, &listed, entries, extra_copy);
+    let mut copy_plan = plan::build(project_dir, &listed, entries, extra_copy);
+    seal::keep_inside(ws_dir, &mut copy_plan);
     if !copy_plan.kept_files.is_empty() || !copy_plan.clone_dirs.is_empty() {
         if !copy_plan.kept_files.is_empty() {
             announce_copy(copy_plan.kept_files.len());
@@ -276,12 +277,12 @@ fn copy_dir_root(ctx: &mut CopyCtx<'_>, dir: &str) -> TopCopy {
         if covered(dir, ctx.entries) {
             return TopCopy::Done;
         }
-        return seal::sealed_directory_link(ctx, dir, &src, &dst);
+        return seal::linked_folder(ctx, dir, &src, &dst);
     }
     if covered(dir, ctx.entries) {
         return TopCopy::Done;
     }
-    if dst.exists() {
+    if std::fs::symlink_metadata(&dst).is_ok() {
         return TopCopy::Open;
     }
     if !entry_beneath(dir, ctx.entries) {
@@ -346,9 +347,7 @@ fn copy_straggler(ctx: &mut CopyCtx<'_>, rel_path: &str) -> bool {
         && meta.file_type().is_symlink()
     {
         if ctx.seal_links {
-            let in_tree =
-                rel_path.rsplit_once('/').is_some_and(|(parent, _)| seal::dependency_tree(ctx.project_dir, parent));
-            return seal::copy_sealed_file(ctx, rel_path, &src, &dst, in_tree);
+            return seal::copy_link(ctx, rel_path, &src, &dst);
         }
         if src.is_file() {
             return copy_file_straggler(ctx, rel_path, &src, &dst);
@@ -365,6 +364,9 @@ fn copy_straggler(ctx: &mut CopyCtx<'_>, rel_path: &str) -> bool {
 }
 
 fn clone_dir(ctx: &CopyCtx<'_>, rel_path: &str, src: &Path, dst: &Path) -> bool {
+    if std::fs::symlink_metadata(dst).is_ok_and(|meta| meta.is_symlink()) {
+        return false;
+    }
     #[cfg(test)]
     note_clone();
     if let Some(parent) = dst.parent() {
@@ -380,6 +382,9 @@ fn clone_dir(ctx: &CopyCtx<'_>, rel_path: &str, src: &Path, dst: &Path) -> bool 
 }
 
 fn copy_file_straggler(ctx: &CopyCtx<'_>, rel_path: &str, src: &Path, dst: &Path) -> bool {
+    if std::fs::symlink_metadata(dst).is_ok_and(|meta| meta.is_symlink()) {
+        return false;
+    }
     #[cfg(test)]
     note_file_copy();
     if let Some(parent) = dst.parent() {
@@ -398,20 +403,28 @@ fn copied_file(ctx: &CopyCtx<'_>, rel_path: &str, result: std::io::Result<()>) -
     }
 }
 
+fn warn(message: &str) {
+    eprintln!("\rWarning: {message}");
+    #[cfg(test)]
+    WARNINGS.with(|w| w.borrow_mut().push(message.to_string()));
+}
+
 fn warn_unless_silent(ctx: &CopyCtx<'_>, message: &str) {
     if !ctx.silent.load(Ordering::Relaxed) {
-        eprintln!("\rWarning: {message}");
-        #[cfg(test)]
-        WARNINGS.with(|w| w.borrow_mut().push(message.to_string()));
+        warn(message);
     }
 }
 
 fn copy_symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
     let target = std::fs::read_link(src)?;
+    make_link(src, dst, &target)
+}
+
+fn make_link(src: &Path, dst: &Path, target: &Path) -> std::io::Result<()> {
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    place_symlink(src, dst, &target)
+    place_symlink(src, dst, target)
 }
 
 #[cfg(unix)]

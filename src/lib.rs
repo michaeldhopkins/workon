@@ -44,6 +44,7 @@ mod teardown_words;
 pub mod trust;
 pub mod vcs;
 pub mod workspace;
+mod ws_write;
 mod zellij_reply;
 
 #[cfg(fuzzing)]

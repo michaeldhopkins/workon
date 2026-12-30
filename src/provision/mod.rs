@@ -314,10 +314,10 @@ pub(crate) fn merge_env(existing: &str, vars: &[(String, String)]) -> String {
 /// Merge `vars` into the dotenv file at `path`, creating it when absent and
 /// keeping any other settings a copied gitignored file already held. Returns
 /// the exact text written so callers can record its digest.
-pub(crate) fn write_env_file(path: &Path, vars: &[(String, String)]) -> std::io::Result<String> {
+pub(crate) fn write_env_file(ws_dir: &Path, path: &Path, vars: &[(String, String)]) -> std::io::Result<String> {
     let existing = std::fs::read_to_string(path).unwrap_or_default();
     let content = merge_env(&existing, vars);
-    std::fs::write(path, &content)?;
+    crate::ws_write::write(ws_dir, path, content.as_bytes(), 0o666)?;
     Ok(content)
 }
 
@@ -484,7 +484,7 @@ mod tests {
         let path = tmp.path().join(".env.test.local");
         let vars = vec![("DATABASE_URL".to_string(), "postgresql://localhost/new_test".to_string())];
 
-        write_env_file(&path, &vars).unwrap();
+        write_env_file(tmp.path(), &path, &vars).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "DATABASE_URL=postgresql://localhost/new_test\n");
 
         std::fs::write(
@@ -496,7 +496,7 @@ mod tests {
             ("DATABASE_URL".to_string(), "postgresql://localhost/replaced".to_string()),
             ("APP_ENV".to_string(), "testing".to_string()),
         ];
-        write_env_file(&path, &vars2).unwrap();
+        write_env_file(tmp.path(), &path, &vars2).unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "# comment\n\nREDIS_URL=redis://localhost:6379\nDATABASE_URL=postgresql://localhost/replaced\nAPP_ENV=testing\n"
