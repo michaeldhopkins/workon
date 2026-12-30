@@ -6,7 +6,22 @@ use clap::{CommandFactory, Parser};
 use workon::workspace::{self, WorkspaceOptions};
 use workon::{cli, layout, mux, not_ready, resolve, session, vcs};
 
-fn main() -> Result<ExitCode> {
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(err) => {
+            if let Some(refusal) = err.downcast_ref::<workon::for_policy::Refusal>() {
+                eprintln!("{refusal}");
+                ExitCode::from(2)
+            } else {
+                eprintln!("Error: {err:?}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+fn run() -> Result<ExitCode> {
     // Serve shell-completion requests (COMPLETE=<shell> workon …) and exit;
     // a no-op on a normal invocation. Enables dynamic ws_id/nickname candidates.
     clap_complete::CompleteEnv::with_factory(cli::Cli::command).complete();
@@ -37,6 +52,7 @@ fn run_subcommand(command: cli::Command) -> Result<ExitCode> {
     match command {
         cli::Command::Create { name, config, skip_copy_ignored, skip_copy, base, for_labels, json } => {
             let project = resolve::resolve()?;
+            let for_labels = accepted_for_labels(&for_labels)?;
             workon::check_skip_copy(skip_copy_ignored, &skip_copy)?;
             let mut vcs = vcs::detect(&project.dir)?;
             if let Some(rev) = base.as_deref() {
@@ -134,6 +150,7 @@ fn run_session(session: cli::SessionArgs) -> Result<ExitCode> {
     let name = cli::given_name(session.name.as_deref());
 
     if session.workspace {
+        let for_labels = accepted_for_labels(&session.for_labels)?;
         workon::check_skip_copy(session.skip_copy_ignored, &session.skip_copy)?;
         let vcs = vcs::detect(&project.dir)?;
         let opts = WorkspaceOptions {
@@ -142,6 +159,7 @@ fn run_session(session: cli::SessionArgs) -> Result<ExitCode> {
             label: name,
             resume: session.resume.as_deref(),
             config,
+            for_labels: &for_labels,
             cfg: &cfg,
         };
         return workspace::run_workspace(&project.dir, &project.name, opts, &*vcs).map(exit_code);
@@ -168,4 +186,12 @@ fn run_session(session: cli::SessionArgs) -> Result<ExitCode> {
         config.unwrap_or("default"),
     )?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// Normalize `--for` labels and apply the user's `for` settings before a
+/// workspace, or `.jj` in a git-only repository, is created.
+fn accepted_for_labels(for_labels: &[String]) -> Result<Vec<String>> {
+    let labels = workon::labels::normalize_labels(for_labels)?;
+    workon::check_for_labels(&labels, workon::for_policy::When::Create)?;
+    Ok(labels)
 }

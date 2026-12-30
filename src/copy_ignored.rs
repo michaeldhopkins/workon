@@ -96,7 +96,7 @@ mod plan;
 mod seal;
 mod walk;
 
-pub use config::check_skip_copy;
+pub use config::{check_for_labels, check_skip_copy};
 pub(crate) use config::{resolve_for_project, CopyIgnored};
 
 #[cfg(test)]

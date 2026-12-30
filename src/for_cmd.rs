@@ -14,6 +14,9 @@ pub fn cmd_for(reference: Option<&str>, add: &[String], remove: &[String]) -> Re
     for label in add {
         labels::validate_label(label)?;
     }
+    if !add.is_empty() {
+        crate::check_for_labels(add, crate::for_policy::When::Add)?;
+    }
     let ws_dir = workspace::resolve_ws_dir(reference)?;
     assert_workspace_dir(&ws_dir)?;
     if add.is_empty() && remove.is_empty() {

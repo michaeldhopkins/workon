@@ -48,6 +48,22 @@ pub fn check_skip_copy(skip_all: bool, flag: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Refuse labels the user's `for` settings reject. This is the one check.
+///
+/// `create` and `-w` call it before version control is initialized, which
+/// would otherwise create `.jj` in a git-only repository. Making a workspace
+/// calls it again from `provision`, and `workon for --add` calls it for the
+/// new labels. A project table cannot change the settings read here.
+pub fn check_for_labels(labels: &[String], when: crate::for_policy::When) -> Result<()> {
+    let path = config_file_from(|name| std::env::var(name).ok())?;
+    let config = read_config(&path)?;
+    let policy = crate::for_policy::Policy { require_for: config.require_for, prefix: config.for_prefix_number };
+    if let Some(sentence) = crate::for_policy::refusal(&policy, labels, when) {
+        return Err(crate::for_policy::Refusal::new(sentence).into());
+    }
+    Ok(())
+}
+
 /// `$XDG_CONFIG_HOME/workon/config.toml`, else `~/.config/workon/config.toml`.
 pub(crate) fn config_file_from(env: impl Fn(&str) -> Option<String>) -> Result<PathBuf> {
     let base = env("XDG_CONFIG_HOME")

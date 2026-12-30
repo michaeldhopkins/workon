@@ -31,9 +31,9 @@ pub struct WorkspaceOptions<'a> {
     pub skip_copy: &'a [String],
     pub label: Option<&'a str>,
     pub resume: Option<&'a str>,
-    /// The config's *name*, recorded in `.workon.json` as provenance.
+    /// Config name, parsed config, and the `--for` labels for this workspace.
     pub config: Option<&'a str>,
-    /// The same config, already read and parsed.
+    pub for_labels: &'a [String],
     pub cfg: &'a Config,
 }
 
@@ -80,9 +80,9 @@ pub fn run_workspace(
     opts: WorkspaceOptions<'_>,
     vcs: &dyn Vcs,
 ) -> Result<bool> {
-    let WorkspaceOptions { skip_copy_ignored, skip_copy, label, resume, config, cfg } = opts;
+    let WorkspaceOptions { skip_copy_ignored, skip_copy, label, resume, config, cfg, for_labels } = opts;
     Gate::load()?; // fail early; each teardown reads the gate afresh (see `Gate::load`)
-    let meta = ProvisionMeta { label, config, for_labels: &[] };
+    let meta = ProvisionMeta { label, config, for_labels };
     let ws = provision(project_dir, project_name, skip_copy_ignored, skip_copy, meta, vcs)?;
     // The stdin lock is released at the end of this statement; teardown's save prompt reads stdin too.
     let open = not_ready::ask_open_anyway(&ws.failed_steps, &mut std::io::stdin().lock(), &mut std::io::stderr());
@@ -104,10 +104,7 @@ struct ProvisionMeta<'a> {
     for_labels: &'a [String],
 }
 
-/// Everything up to (but not including) the interactive session: create the
-/// worktree, copy gitignored files, set up mise + the Rails test DB, approve
-/// the workspace for Claude, and record provenance in `.workon.json`. The
-/// returned `Workspace` is the handle the later phases operate on.
+/// Create the worktree and record it once the `for` labels are accepted.
 fn provision(
     project_dir: &Path,
     project_name: &str,
@@ -116,6 +113,9 @@ fn provision(
     meta: ProvisionMeta<'_>,
     vcs: &dyn Vcs,
 ) -> Result<Workspace> {
+    let for_labels = crate::labels::normalize_labels(meta.for_labels)?;
+    crate::copy_ignored::check_for_labels(&for_labels, crate::for_policy::When::Create)?;
+    let meta = ProvisionMeta { for_labels: &for_labels, ..meta };
     let (entries, extra_copy) = crate::copy_ignored::resolve_for_project(skip_copy_ignored, skip_copy, project_dir)?;
     let ws = provision_copied(
         &discover::worktrees_dir()?,

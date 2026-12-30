@@ -48,6 +48,11 @@ pub struct SessionArgs {
     #[arg(long, value_name = "PATH", requires = "workspace")]
     pub skip_copy: Vec<String>,
 
+    /// Record what the workspace is for as a short opaque label. Use the option more than once
+    /// to add several labels.
+    #[arg(long = "for", value_name = "TEXT", requires = "workspace")]
+    pub for_labels: Vec<String>,
+
     /// Resume an agent session by ID (printed when a workspace exits)
     #[arg(short = 'r', long, requires = "workspace")]
     pub resume: Option<String>,

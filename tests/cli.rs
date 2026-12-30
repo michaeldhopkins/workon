@@ -5815,6 +5815,284 @@ fn create_for_enforces_bounds_before_creating_workspace() {
     assert_eq!(created["for"].as_array().unwrap().len(), 20);
 }
 
+fn assert_nothing_created(world: &World, proj: &Path) {
+    assert!(!proj.join(".jj").exists(), "jj was initialized");
+    let listed = std::fs::read_dir(world.worktrees());
+    assert!(listed.is_err() || listed.unwrap().next().is_none(), "a workspace was created");
+}
+
+const MISSING_FOR: &str = "Add --for TEXT to say what this workspace is for.\n";
+
+/// `jj git init` is the first thing version control does in a git-only repo.
+/// A refused `for` must fail before that, on every path that makes a workspace.
+fn jj_that_inits() -> &'static str {
+    "case \"$1\" in --version) echo 'jj 0.38.0' ;; git) /bin/mkdir -p .jj ;; esac"
+}
+
+#[test]
+fn require_for_refuses_a_workspace_with_no_for_before_anything_is_created() {
+    for args in [["create"], ["-w"]] {
+        let world = World::new();
+        world.stubs.set("jj", jj_that_inits());
+        write_workon_config(&world, "require_for = true\n");
+        let proj = world.project(&[]);
+        assert!(!proj.join(".jj").exists(), "the project starts git-only");
+
+        world.workon(&proj).args(args).assert().code(2).stderr(MISSING_FOR);
+        assert_nothing_created(&world, &proj);
+        if args == ["-w"] {
+            let started = world
+                .stubs
+                .calls("zellij")
+                .iter()
+                .any(|call| call.args.first().is_some_and(|arg| arg == "--new-session-with-layout"));
+            assert!(!started, "a refused -w must not start a session");
+        }
+    }
+
+    // A label is enough: create reaches the init this test watches for.
+    let world = World::new();
+    world.stubs.set("jj", jj_that_inits());
+    write_workon_config(&world, "require_for = true\n");
+    let proj = world.project(&[]);
+    world.workon(&proj).args(["create", "--for", "notes"]).output().unwrap();
+    assert!(proj.join(".jj").exists(), "a create that gives --for must reach jj init");
+
+    // And with the git backend the workspace is actually recorded.
+    let world = World::new();
+    write_workon_config(&world, "require_for = true\n");
+    let proj = world.project(&[]);
+    let out =
+        world.workon(&proj).args(["create", "--for", "notes", "--json"]).assert().success().get_output().stdout.clone();
+    let created: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(created["for"], serde_json::json!(["notes"]));
+}
+
+#[test]
+fn for_prefix_number_refuses_a_label_that_is_not_the_prefix_and_digits() {
+    let world = World::new();
+    let proj = world.project(&[]);
+    write_workon_config(&world, "for_prefix_number = \"P\"\n");
+
+    // The prefix applies even when a label is optional.
+    world.workon(&proj).args(["create", "--name", "unlabelled", "--json"]).assert().success();
+
+    for bad in ["issue-1", "P", "P1a", "p1", "P١"] {
+        world
+            .workon(&proj)
+            .args(["create", "--for", bad])
+            .assert()
+            .code(2)
+            .stderr(format!("Label '{bad}' must be 'P' followed by digits only.\n"));
+    }
+    world
+        .workon(&proj)
+        .args(["create", "--for", "P1", "--for", "nope"])
+        .assert()
+        .code(2)
+        .stderr("Label 'nope' must be 'P' followed by digits only.\n");
+
+    let out = world
+        .workon(&proj)
+        .args(["create", "--json", "--for", "P12", "--for", "P0", "--for", "P00", "--for", "P0"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let created: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(created["for"], serde_json::json!(["P12", "P0", "P00"]));
+
+    write_workon_config(&world, "for_prefix_number = \"GH-\"\n");
+    world
+        .workon(&proj)
+        .args(["create", "--for", "GH-"])
+        .assert()
+        .code(2)
+        .stderr("Label 'GH-' must be 'GH-' followed by digits only.\n");
+    let out = world
+        .workon(&proj)
+        .args(["create", "--json", "--for", "GH-9", "--for", "GH-10"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let created: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(created["for"], serde_json::json!(["GH-9", "GH-10"]));
+}
+
+#[test]
+fn w_for_records_a_label_that_matches_the_prefix() {
+    let world = World::new();
+    write_workon_config(&world, "require_for = true\nfor_prefix_number = \"P\"\n");
+    let proj = world.project(&[]);
+    let seen = world.home().join("seen-for.json");
+    world.stubs.set(
+        "zellij",
+        &format!(
+            "case \"$1\" in\n\
+             --version) echo 'zellij 0.43.1' ;;\n\
+             list-sessions) echo 'No active zellij sessions found.' >&2; exit 1 ;;\n\
+             --new-session-with-layout) cp .workon.json '{}' ;;\n\
+             esac",
+            seen.display()
+        ),
+    );
+
+    world.workon(&proj).args(["-w", "--for", "P1"]).write_stdin("").assert().success();
+    let meta: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&seen).unwrap()).unwrap();
+    assert_eq!(meta["for"], serde_json::json!(["P1"]));
+
+    // `--for` belongs to `-w`. A bare session does not take it.
+    world.workon(&proj).args(["--for", "P1"]).assert().failure();
+}
+
+#[test]
+fn a_project_table_cannot_turn_require_for_off() {
+    let world = World::new();
+    world.stubs.set("jj", jj_that_inits());
+    let proj = world.project(&[]);
+    write_workon_config(
+        &world,
+        &format!(
+            "require_for = true\nfor_prefix_number = \"P\"\n\n[projects.{:?}]\nrequire_for = false\nfor_prefix_number = \"X\"\n",
+            proj.display().to_string()
+        ),
+    );
+
+    world.workon(&proj).args(["create"]).assert().code(2).stderr(MISSING_FOR);
+    assert_nothing_created(&world, &proj);
+    world
+        .workon(&proj)
+        .args(["create", "--for", "X1"])
+        .assert()
+        .code(2)
+        .stderr("Label 'X1' must be 'P' followed by digits only.\n");
+    assert!(!proj.join(".jj").exists(), "a rejected label must not initialize jj");
+
+    let world = World::new();
+    let proj = world.project(&[]);
+    write_workon_config(
+        &world,
+        &format!(
+            "require_for = true\nfor_prefix_number = \"P\"\n\n[projects.{:?}]\nrequire_for = false\nfor_prefix_number = \"X\"\n",
+            proj.display().to_string()
+        ),
+    );
+    let out =
+        world.workon(&proj).args(["create", "--for", "P1", "--json"]).assert().success().get_output().stdout.clone();
+    let created: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(created["for"], serde_json::json!(["P1"]));
+
+    // A project table on its own cannot turn the setting on, and its prefix is not checked.
+    let world = World::new();
+    let proj = world.project(&[]);
+    write_workon_config(
+        &world,
+        &format!("[projects.{:?}]\nrequire_for = true\nfor_prefix_number = \"\"\n", proj.display().to_string()),
+    );
+    let out = world
+        .workon(&proj)
+        .args(["create", "--for", "anything", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let created: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(created["for"], serde_json::json!(["anything"]));
+    world.workon(&proj).args(["create", "--json"]).assert().success();
+}
+
+#[test]
+fn a_for_prefix_number_that_cannot_be_used_names_the_config_file() {
+    let long = "P".repeat(200);
+    let cases = [
+        ("for_prefix_number = \"\"\n".to_string(), "for_prefix_number is empty"),
+        ("for_prefix_number = \"P\\t\"\n".to_string(), "for_prefix_number contains a control character"),
+        (format!("for_prefix_number = \"{long}\"\n"), "for_prefix_number leaves no room for a digit"),
+        ("for_prefix_number = 12\n".to_string(), "for_prefix_number"),
+        ("require_for = \"yes\"\n".to_string(), "require_for"),
+    ];
+    for (body, needle) in cases {
+        let world = World::new();
+        world.stubs.set("jj", jj_that_inits());
+        write_workon_config(&world, &body);
+        let proj = world.project(&[]);
+        let output = world.workon(&proj).args(["create", "--for", "P1"]).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{body}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("config.toml"), "{body}: {stderr}");
+        assert!(stderr.contains(needle), "{body}: {stderr}");
+        assert_nothing_created(&world, &proj);
+    }
+}
+
+#[test]
+fn for_add_refuses_a_label_the_prefix_rejects() {
+    let world = World::new();
+    let proj = world.project(&[]);
+    let created = create_json(&world, &proj, "labelled");
+    let ws_id = created["ws_id"].as_str().unwrap();
+    write_workon_config(&world, "require_for = true\nfor_prefix_number = \"P\"\n");
+
+    // Listing does not require a label, and require_for does not force an add.
+    world.workon(&proj).args(["for", ws_id]).assert().success().stdout("");
+
+    world
+        .workon(&proj)
+        .args(["for", ws_id, "--add", "issue"])
+        .assert()
+        .code(2)
+        .stderr("Label 'issue' must be 'P' followed by digits only.\n");
+    world.workon(&proj).args(["for", ws_id]).assert().success().stdout("");
+
+    world
+        .workon(&proj)
+        .args(["for", ws_id, "--add", "P3", "--add", "bad"])
+        .assert()
+        .code(2)
+        .stderr("Label 'bad' must be 'P' followed by digits only.\n");
+    world.workon(&proj).args(["for", ws_id]).assert().success().stdout("");
+
+    world.workon(&proj).args(["for", ws_id, "--add", "P2"]).assert().success();
+    world.workon(&proj).args(["for", ws_id]).assert().success().stdout("P2\n");
+
+    // A label already stored can be removed even when it would not match the prefix.
+    write_workon_config(&world, "");
+    world.workon(&proj).args(["for", ws_id, "--add", "legacy"]).assert().success();
+    write_workon_config(&world, "for_prefix_number = \"P\"\n");
+    world.workon(&proj).args(["for", ws_id, "--remove", "legacy"]).assert().success();
+    world.workon(&proj).args(["for", ws_id]).assert().success().stdout("P2\n");
+
+    write_workon_config(&world, "for_prefix_number = \"\"\n");
+    let output = world.workon(&proj).args(["for", ws_id, "--add", "P4"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("config.toml"), "{stderr}");
+    assert!(stderr.contains("for_prefix_number is empty"), "{stderr}");
+    world.workon(&proj).args(["for", ws_id]).assert().success().stdout("P2\n");
+}
+
+#[test]
+fn attach_of_an_existing_workspace_does_not_ask_for_a_label() {
+    let world = World::new();
+    write_workon_config(&world, "require_for = true\nfor_prefix_number = \"P\"\n");
+    let proj = world.project(&[]);
+    let created =
+        world.workon(&proj).args(["create", "--for", "P9", "--json"]).assert().success().get_output().stdout.clone();
+    let created: serde_json::Value = serde_json::from_slice(&created).unwrap();
+    let ws_id = created["ws_id"].as_str().unwrap();
+    let ws_dir = PathBuf::from(created["path"].as_str().unwrap());
+
+    world.workon(&proj).args(["attach", ws_id]).assert().success();
+    assert!(ws_dir.exists(), "attach leaves the workspace in place");
+    let meta: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(ws_dir.join(".workon.json")).unwrap()).unwrap();
+    assert_eq!(meta["for"], serde_json::json!(["P9"]));
+}
+
 #[test]
 fn for_subcommand_lists_adds_removes_and_preserves_meta_sha256() {
     let world = World::new();

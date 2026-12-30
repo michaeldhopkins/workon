@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.35.0] - 2026-12-30
+
+### Features
+
+- `require_for = true` in `~/.config/workon/config.toml` makes `create` and `workon -w` refuse to start without `--for` (exit 2). workon has no regular-expression dependency, so `for_prefix_number = "P"` requires each label to be that prefix followed by digits only. `workon for --add` checks it too. A prefix that cannot be used is an error naming the config file, and a `[projects]` table cannot turn the setting off.
+
 ## [0.34.1] - 2026-12-30
 
 ### Fixes

@@ -28,6 +28,12 @@ owed = []
 ]
 "src/evaluate.rs" = ["workspace_is_clean_only_when_unbranched_commits_and_status_have_nothing_beyond_unmodified_generated"]
 "src/forget_hint.rs" = ["one_sorted_forget_line_per_name", "a_quoted_word_unquotes_to_the_original"]
+"src/for_policy.rs" = [
+  "a_label_matches_only_when_the_rest_is_digits",
+  "create_without_a_label_is_refused_only_when_required",
+  "a_usable_prefix_is_the_one_a_label_can_start_with",
+  "the_first_label_that_misses_the_prefix_is_named",
+]
 "src/labels.rs" = [
   "validate_label_enforces_empty_control_and_char_limit",
   "normalize_labels_deduplicates_preserves_order_and_caps_at_twenty",
@@ -84,6 +90,7 @@ owed = []
   "an_unmatched_include_path_is_skipped_even_when_the_builtin_policy_would_copy",
   "paths_with_git_or_jj_components_are_never_admitted",
   "a_named_refusal_skips_a_path_the_other_rules_would_copy",
+  "project_for_settings_do_not_change_the_user_policy",
 ]
 "src/nocopy.rs" = [
   "a_refusal_covers_the_named_path_and_not_a_sibling",

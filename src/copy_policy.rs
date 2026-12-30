@@ -1,17 +1,14 @@
 //! Default allowlist and per-project configuration for copying gitignored files.
 //!
-//! A new workspace gets only what helps it start warm or run at all: installed
-//! dependency trees (`node_modules`, `vendor/bundle`, Composer/Go/Cargo `vendor`,
-//! `.venv`/`venv`, Mix `deps`, CocoaPods `Pods`) and small ignored configuration
-//! files (`.env*`, `config/master.key`, local settings up to 64 KiB). Logs,
-//! databases, caches, temporary files, build output, and anything large stay
-//! behind unless the project explicitly opts them in under
+//! A new workspace gets installed dependency trees (`node_modules`, `vendor/bundle`,
+//! Composer/Go/Cargo `vendor`, `.venv`/`venv`, Mix `deps`, CocoaPods `Pods`) and
+//! small ignored configuration files (`.env*`, `config/master.key`, local settings
+//! up to 64 KiB). Logs, databases, caches, temporary files, build output, and
+//! anything large stay behind unless the project opts in under
 //! `[projects."<path>"].copy` in `~/.config/workon/config.toml`.
 //!
-//! There is no size cap on a directory. A cap large enough to keep a dependency
-//! tree would still copy a private dump if that tree were admitted, and build
-//! output (`target` and the other excluded ancestors) is already left behind.
-//! A repository names a folder it never wants copied in `.workon-nocopy`.
+//! There is no size cap on a directory: build output is already left behind, and
+//! a repository names a folder it never wants copied in `.workon-nocopy`.
 //! [`classify`] applies those names first.
 
 use std::collections::{BTreeMap, HashSet};
@@ -57,6 +54,8 @@ const EXCLUDED_ANCESTORS: &[&str] = &[
 pub(crate) struct CopyConfig {
     pub skip_copy: Vec<String>,
     pub projects: BTreeMap<String, Vec<String>>,
+    pub require_for: bool,
+    pub for_prefix_number: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -66,6 +65,10 @@ struct RawConfigFile {
     skip_copy: Vec<String>,
     #[serde(default)]
     projects: BTreeMap<String, RawProjectConfig>,
+    #[serde(default)]
+    require_for: bool,
+    #[serde(default)]
+    for_prefix_number: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -73,6 +76,10 @@ struct RawConfigFile {
 struct RawProjectConfig {
     #[serde(default)]
     copy: Vec<String>,
+    #[serde(default)]
+    require_for: bool,
+    #[serde(default)]
+    for_prefix_number: Option<String>,
 }
 
 /// Parse and validate `~/.config/workon/config.toml`. An empty file is an empty
@@ -94,9 +101,14 @@ pub(crate) fn parse_config(text: &str) -> Result<CopyConfig> {
         for entry in &section.copy {
             copy.push(clean_copy_path(entry)?);
         }
+        // Named here so a project table cannot change the user's setting.
+        let _ = (section.require_for, section.for_prefix_number.as_deref());
         projects.insert(project_key, copy);
     }
-    Ok(CopyConfig { skip_copy, projects })
+    if let Some(fault) = raw.for_prefix_number.as_deref().and_then(crate::for_policy::prefix_fault) {
+        bail!("workon config: {fault}");
+    }
+    Ok(CopyConfig { skip_copy, projects, require_for: raw.require_for, for_prefix_number: raw.for_prefix_number })
 }
 
 fn validate_project_key(raw: &str) -> Result<()> {
@@ -480,6 +492,25 @@ mod tests {
     }
 
     #[test]
+    fn project_for_fields_are_kept_out_of_the_user_policy() {
+        let cfg = parse_config("[projects.\"/app\"]\nrequire_for = true\nfor_prefix_number = \"\"\n").unwrap();
+        assert!(!cfg.require_for);
+        assert_eq!(cfg.for_prefix_number, None);
+
+        let err = parse_config("for_prefix_number = \"\"\n").unwrap_err().to_string();
+        assert_eq!(err, "workon config: for_prefix_number is empty");
+        let err = parse_config("for_prefix_number = \"a\\nb\"\n").unwrap_err().to_string();
+        assert_eq!(err, "workon config: for_prefix_number contains a control character");
+        let long = "p".repeat(crate::labels::MAX_LABEL_CHARS);
+        let err = parse_config(&format!("for_prefix_number = \"{long}\"\n")).unwrap_err().to_string();
+        assert_eq!(err, "workon config: for_prefix_number leaves no room for a digit");
+        let ok = "p".repeat(crate::labels::MAX_LABEL_CHARS - 1);
+        let cfg = parse_config(&format!("require_for = true\nfor_prefix_number = \"{ok}\"\n")).unwrap();
+        assert!(cfg.require_for);
+        assert_eq!(cfg.for_prefix_number.as_deref(), Some(ok.as_str()));
+    }
+
+    #[test]
     fn skipped_summary_uses_singular_and_plural() {
         assert_eq!(skipped_summary(1, 4096), "Skipped 1 ignored file (4.0 KiB)");
         assert_eq!(skipped_summary(2, 2 * 1024 * 1024), "Skipped 2 ignored files (2.0 MiB)");
@@ -653,6 +684,32 @@ mod tests {
                 None,
             );
             proptest::prop_assert_eq!(dep, CopyDecision::Skip);
+        }
+
+        /// A `[projects]` table may repeat `require_for` and `for_prefix_number`.
+        /// Only the top-level values are kept, and a project prefix is not validated.
+        #[test]
+        fn project_for_settings_do_not_change_the_user_policy(
+            user_requires in proptest::bool::ANY,
+            project_requires in proptest::bool::ANY,
+            has_prefix in proptest::bool::ANY,
+            letters in "[A-Z]{1,4}",
+            project_prefix in "[A-Z0-9]{0,6}",
+        ) {
+            let mut toml = String::new();
+            if user_requires {
+                toml.push_str("require_for = true\n");
+            }
+            let user_prefix = has_prefix.then_some(letters);
+            if let Some(prefix) = &user_prefix {
+                toml.push_str(&format!("for_prefix_number = \"{prefix}\"\n"));
+            }
+            toml.push_str("[projects.\"/app\"]\n");
+            toml.push_str(&format!("require_for = {project_requires}\n"));
+            toml.push_str(&format!("for_prefix_number = \"{project_prefix}\"\n"));
+            let parsed = parse_config(&toml).unwrap();
+            proptest::prop_assert_eq!(parsed.require_for, user_requires);
+            proptest::prop_assert_eq!(parsed.for_prefix_number.as_deref(), user_prefix.as_deref());
         }
     }
 }
