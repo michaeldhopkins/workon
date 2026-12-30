@@ -1,0 +1,5 @@
+**/.tool/notes/*.md
+vendor/**/config.json
+!certs/example.txt
+/.env
+node_modules/

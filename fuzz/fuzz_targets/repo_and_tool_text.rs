@@ -1,6 +1,6 @@
 //! Text workon reads but did not write: files in the repo being opened
 //! (`database.yml`, `schema.prisma`, `phpunit.xml`, `alembic.ini`, `mix.exs`, a
-//! `.csproj` tag), stdout of `jj log -T bookmarks` and `<tool> --version`, and a
+//! `.csproj` tag, `.worktreeinclude`), stdout of `jj log -T bookmarks` and `<tool> --version`, and a
 //! layout's lines.
 //!
 //! Mostly never-panics. Where a result feeds something else, it also asserts the
@@ -10,6 +10,7 @@
 //!   database name);
 //! - the trunk bookmark is one whitespace-free word of the input, without jj's
 //!   `*`/`?` markers and never an `@git` ref (it becomes a revset);
+//! - a `.worktreeinclude` with no pattern line selects nothing;
 //! - every layout command is non-empty, quote-free and listed once (each is looked
 //!   up on `PATH`).
 #![no_main]
@@ -36,5 +37,12 @@ fuzz_target!(|data: &[u8]| {
     for (i, c) in parsed.commands.iter().enumerate() {
         assert!(!c.is_empty() && !c.contains('"'), "command {c:?}");
         assert!(!parsed.commands[..i].contains(c), "command {c:?} listed twice");
+    }
+
+    // The text as a `.worktreeinclude`, asked about a path taken from its own last
+    // line so that patterns and paths share material.
+    let rel = text.lines().last().unwrap_or_default().trim_matches(['!', '/', '*']);
+    if let Some((selected, reaches, no_patterns)) = workon::fuzz_api::include_rules(&text, rel) {
+        assert!(!(no_patterns && (selected || reaches)), "no pattern, yet {rel:?} was chosen");
     }
 });

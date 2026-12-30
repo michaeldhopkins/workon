@@ -67,3 +67,10 @@ pub fn postgres_url(auth: &str, host: &str, port: Option<&str>, name: &str) -> S
 pub fn npgsql_connection_string(host: &str, port: &str, name: &str, user: &str, password: Option<&str>) -> String {
     ef_core::npgsql_connection_string_from(host, port, name, user, password)
 }
+
+/// `.worktreeinclude` text asked about one path: whether it parses, whether the
+/// path is selected, whether a pattern may open it, and whether it has any pattern.
+pub fn include_rules(text: &str, rel: &str) -> Option<(bool, bool, bool)> {
+    let rules = crate::worktree_include::parse(text).ok()?;
+    Some((rules.is_selected(rel, false), rules.reaches_into(rel), rules.patterns().is_empty()))
+}
