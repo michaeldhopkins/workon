@@ -11,6 +11,8 @@ pub(super) struct CopyPlan {
     pub clone_dirs: Vec<String>,
     pub kept_files: Vec<String>,
     pub skipped: Vec<String>,
+    /// Include-mode copies keep symlinks as links and scrub the clone afterwards.
+    pub seal_links: bool,
 }
 
 pub(super) fn build(project_dir: &Path, listed: &[String], entries: &[Entry], extra_copy: &[String]) -> CopyPlan {
@@ -46,7 +48,29 @@ pub(super) fn build(project_dir: &Path, listed: &[String], entries: &[Entry], ex
     clone_dirs.sort_unstable();
     clone_dirs.dedup();
     let clone_dirs = outermost_dirs(clone_dirs);
-    CopyPlan { clone_dirs, kept_files, skipped }
+    CopyPlan { clone_dirs, kept_files, skipped, seal_links: false }
+}
+
+/// The include-file plan. Every path still goes through [`copy_policy::classify`].
+/// Unlisted trees are not passed in, so measuring skips cannot walk them.
+pub(super) fn build_included(chosen: &[(String, crate::worktree_include::Choice)], entries: &[Entry]) -> CopyPlan {
+    let mut clone_dirs = Vec::new();
+    let mut kept_files = Vec::new();
+    let mut skipped = Vec::new();
+    for (rel, choice) in chosen {
+        match copy_policy::classify(rel, &[], entries, |_, _| false, |_| None, Some(*choice)) {
+            copy_policy::CopyDecision::CloneDir(root) => {
+                clone_dirs.push(root);
+                kept_files.push(rel.clone());
+            }
+            copy_policy::CopyDecision::CopyFile => kept_files.push(rel.clone()),
+            copy_policy::CopyDecision::Skip => skipped.push(rel.clone()),
+        }
+    }
+    clone_dirs.sort_unstable();
+    clone_dirs.dedup();
+    let clone_dirs = outermost_dirs(clone_dirs);
+    CopyPlan { clone_dirs, kept_files, skipped, seal_links: true }
 }
 
 fn classify_one(
@@ -69,6 +93,7 @@ fn classify_one(
             })
         },
         |path| regular_file_size(&project_dir.join(path)),
+        None,
     )
 }
 

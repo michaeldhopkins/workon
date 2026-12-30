@@ -8,6 +8,7 @@ pub mod claude_trust;
 pub mod cli;
 mod copy_ignored;
 mod copy_policy;
+mod worktree_include;
 pub use copy_ignored::check_skip_copy;
 pub mod deps;
 mod destroy;

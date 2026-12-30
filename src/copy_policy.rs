@@ -175,11 +175,48 @@ pub(crate) enum CopyDecision {
 ///
 /// Precedence:
 /// 1. `skip_entries` (`--skip-copy` + global `skip_copy`) always skips covered paths.
-/// 2. Project-configured `extra_copy` admits covered paths without the size cap.
-/// 3. Default installed dependency trees are cloned whole at their root.
-/// 4. Default small configuration files (`<= 64 KiB`) are copied individually.
-/// 5. Everything else is skipped.
+/// 2. When `include` is set, it replaces the built-in policy and `extra_copy`.
+///    A selected file is copied, a selected directory is cloned, and anything else
+///    is skipped. `.git`, `.jj`, `..`, and a nested repository root are skipped too.
+/// 3. Project-configured `extra_copy` admits covered paths without the size cap.
+/// 4. Default installed dependency trees are cloned whole at their root.
+/// 5. Default small configuration files (`<= 64 KiB`) are copied individually.
+/// 6. Everything else is skipped.
 pub(crate) fn classify(
+    rel: &str,
+    extra_copy: &[String],
+    skip_entries: &[Entry],
+    has_manifest: impl FnMut(&str, &[&'static str]) -> bool,
+    file_size: impl Fn(&str) -> Option<u64>,
+    include: Option<crate::worktree_include::Choice>,
+) -> CopyDecision {
+    let decision = if let Some(choice) = include {
+        classify_included(rel, skip_entries, choice)
+    } else {
+        classify_builtin(rel, extra_copy, skip_entries, has_manifest, file_size)
+    };
+    #[cfg(test)]
+    ADMISSIONS.with(|admissions| admissions.borrow_mut().push((rel.to_string(), decision.clone())));
+    decision
+}
+
+fn classify_included(rel: &str, skip_entries: &[Entry], choice: crate::worktree_include::Choice) -> CopyDecision {
+    use crate::worktree_include::Choice;
+    if rel.is_empty()
+        || std::path::Path::new(rel).is_absolute()
+        || rel.split('/').any(|segment| matches!(segment, ".git" | ".jj" | ".."))
+        || skip_entries.iter().any(|entry| skip_copy::covers(&entry.path, rel))
+    {
+        return CopyDecision::Skip;
+    }
+    match choice {
+        Choice::Miss | Choice::WholeDir { nested: true } => CopyDecision::Skip,
+        Choice::File => CopyDecision::CopyFile,
+        Choice::WholeDir { nested: false } => CopyDecision::CloneDir(rel.to_string()),
+    }
+}
+
+fn classify_builtin(
     rel: &str,
     extra_copy: &[String],
     skip_entries: &[Entry],
@@ -199,6 +236,21 @@ pub(crate) fn classify(
         return CopyDecision::CopyFile;
     }
     CopyDecision::Skip
+}
+
+#[cfg(test)]
+thread_local! {
+    static ADMISSIONS: std::cell::RefCell<Vec<(String, CopyDecision)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn clear_admissions() {
+    ADMISSIONS.with(|admissions| admissions.borrow_mut().clear());
+}
+
+#[cfg(test)]
+pub(crate) fn admissions() -> Vec<(String, CopyDecision)> {
+    ADMISSIONS.with(|admissions| admissions.borrow().clone())
 }
 
 /// If `rel` is or lies inside an installed dependency tree (and not beneath an
@@ -396,8 +448,14 @@ mod tests {
 
     #[test]
     fn size_cap_boundary_admits_exact_limit_and_skips_one_byte_over() {
-        assert_eq!(classify(".env", &[], &[], no_manifest, |_| Some(MAX_CONFIG_FILE_BYTES)), CopyDecision::CopyFile);
-        assert_eq!(classify(".env", &[], &[], no_manifest, |_| Some(MAX_CONFIG_FILE_BYTES + 1)), CopyDecision::Skip);
+        assert_eq!(
+            classify(".env", &[], &[], no_manifest, |_| Some(MAX_CONFIG_FILE_BYTES), None),
+            CopyDecision::CopyFile
+        );
+        assert_eq!(
+            classify(".env", &[], &[], no_manifest, |_| Some(MAX_CONFIG_FILE_BYTES + 1), None),
+            CopyDecision::Skip
+        );
     }
 
     #[test]
@@ -426,7 +484,7 @@ mod tests {
             size in 0u64..(MAX_CONFIG_FILE_BYTES * 2),
         ) {
             let rel = if suffix.is_empty() { ".env".to_string() } else { format!(".env.{suffix}") };
-            let got = classify(&rel, &[], &[], no_manifest, |_| Some(size));
+            let got = classify(&rel, &[], &[], no_manifest, |_| Some(size), None);
             let expected = if size <= MAX_CONFIG_FILE_BYTES { CopyDecision::CopyFile } else { CopyDecision::Skip };
             proptest::prop_assert_eq!(got, expected);
         }
@@ -446,7 +504,7 @@ mod tests {
             ]),
         ) {
             let rel = format!("{anc}/{tail}");
-            let got = classify(&rel, &[], &[], |_, _| true, |_| Some(16));
+            let got = classify(&rel, &[], &[], |_, _| true, |_| Some(16), None);
             proptest::prop_assert_eq!(got, CopyDecision::Skip);
         }
 
@@ -465,7 +523,7 @@ mod tests {
             } else {
                 Vec::new()
             };
-            let got = classify(&rel, &extra, &skips, no_manifest, |_| Some(MAX_CONFIG_FILE_BYTES * 100));
+            let got = classify(&rel, &extra, &skips, no_manifest, |_| Some(MAX_CONFIG_FILE_BYTES * 100), None);
             let expected = if skipped { CopyDecision::Skip } else { CopyDecision::CloneDir(dir) };
             proptest::prop_assert_eq!(got, expected);
         }
@@ -487,6 +545,72 @@ mod tests {
 
             let dotdot_toml = format!("[projects.\"{abs_key}\"]\ncopy = [\"../{copy_seg}\"]\n");
             proptest::prop_assert!(parse_config(&dotdot_toml).is_err());
+        }
+
+        /// `--skip-copy` wins over a path `.worktreeinclude` selected, including one the
+        /// project config would also have copied.
+        #[test]
+        fn skip_wins_over_an_include_match(name in "[a-z]{1,8}", file in "[a-z]{1,6}") {
+            let rel = format!("{name}/{file}");
+            let skips = vec![Entry { path: name.clone(), from_flag: true }];
+            let got = classify(
+                &rel,
+                &[name],
+                &skips,
+                no_manifest,
+                |_| Some(u64::MAX),
+                Some(crate::worktree_include::Choice::File),
+            );
+            proptest::prop_assert_eq!(got, CopyDecision::Skip);
+        }
+
+        /// With an include file, a dependency path the file does not list is skipped,
+        /// even when the built-in policy and a project `copy` entry would take it.
+        #[test]
+        fn an_unmatched_include_path_is_skipped_even_when_the_builtin_policy_would_copy(
+            tail in "[a-z]{1,8}",
+        ) {
+            let rel = format!("node_modules/{tail}");
+            let got = classify(
+                &rel,
+                &["node_modules".to_string()],
+                &[],
+                no_manifest,
+                |_| Some(1),
+                Some(crate::worktree_include::Choice::Miss),
+            );
+            proptest::prop_assert_eq!(got, CopyDecision::Skip);
+        }
+
+        /// Include mode never admits `.git`, `.jj`, or `..`, and a nested repository
+        /// root is refused even when the pattern selected the directory.
+        #[test]
+        fn paths_with_git_or_jj_components_are_never_admitted(
+            head in proptest::sample::select(vec![".git", ".jj", ".."]),
+            tail in "[a-z]{0,6}",
+            name in "[a-z]{1,8}",
+        ) {
+            let rel = if tail.is_empty() { head.to_string() } else { format!("{head}/{tail}") };
+            let got = classify(&rel, &[], &[], no_manifest, |_| Some(1), Some(crate::worktree_include::Choice::File));
+            proptest::prop_assert_eq!(got, CopyDecision::Skip);
+            let nested = classify(
+                &format!("vendor/{rel}"),
+                &[],
+                &[],
+                no_manifest,
+                |_| Some(1),
+                Some(crate::worktree_include::Choice::WholeDir { nested: false }),
+            );
+            proptest::prop_assert_eq!(nested, CopyDecision::Skip);
+            let root = classify(
+                &name,
+                &[],
+                &[],
+                no_manifest,
+                |_| Some(1),
+                Some(crate::worktree_include::Choice::WholeDir { nested: true }),
+            );
+            proptest::prop_assert_eq!(root, CopyDecision::Skip);
         }
     }
 }

@@ -16,6 +16,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 clap_complete = { version = "4", features = ["unstable-dynamic"] }
 clonetree = "0.0.2"
+ignore = "0.4.35"
 # KDL v1, matching zellij's layout dialect (zellij 0.43 itself uses kdl 4.5).
 # Pinned to the major on purpose: kdl 6.x implements KDL v2, which rejects most
 # zellij layouts — including zellij's own shipped defaults. Do not bump across it.

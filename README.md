@@ -69,6 +69,14 @@ What it does:
    copy = ["target/debug", "data/seed.sqlite3"]
    ```
 
+   A `.worktreeinclude` file at the repository root replaces that list. Patterns use gitignore syntax, and only gitignored paths that match are copied. With no file, the list above is unchanged. An empty file copies nothing.
+
+   ```text
+   .env
+   .env.local
+   node_modules/
+   ```
+
    `--skip-copy-ignored` leaves every gitignored file behind, including dependency trees, configuration files and any project `copy` entries.
 4. For Rails apps: creates isolated development and test databases and loads the schema into both
 5. If a setup step fails (a test database, schema load or migration, for any framework), says so and asks `Open it anyway? [Y/n]`; `n` removes the workspace

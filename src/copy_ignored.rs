@@ -9,6 +9,9 @@
 //! directory that already exists in the workspace is left alone (preserving
 //! `.jj`, `.git`, and tracked directories).
 //!
+//! A `.worktreeinclude` file at the source checkout's root replaces this
+//! policy for that repository. It is read from disk, not from the new workspace.
+//!
 //! A directory that holds a skip entry is walked once. Each child is left out
 //! when an entry names it, entered when it is a real directory with an entry
 //! under it, or handed whole to the same clone the default copy uses. The
@@ -16,13 +19,15 @@
 //! after the children.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(test)]
 thread_local! {
     static LISTED_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static WARNINGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static CLONE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FILE_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A stat or directory read of a listed path done while deciding how to copy it.
@@ -53,81 +58,49 @@ fn take_warnings() -> Vec<String> {
     WARNINGS.with(|w| std::mem::take(&mut *w.borrow_mut()))
 }
 
-use anyhow::{bail, Context, Result};
-use vcs_runner::run_git_utf8;
-
-use crate::copy_policy::{self, CopyConfig};
-use crate::skip_copy::{self, Entry, SkipHit};
-
-mod plan;
-mod walk;
-
-/// What `provision` asks the copy to do. `skip_all` is `--skip-copy-ignored`:
-/// neither the allowlist nor the skip list runs, and nothing gitignored is copied.
-pub(crate) struct CopyIgnored<'a> {
-    pub skip_all: bool,
-    pub entries: &'a [Entry],
-    pub extra_copy: &'a [String],
-}
-
-/// Flag paths plus the global config, cleaned, together with any per-project
-/// extra copy paths for `project_dir`. With `skip_all`, flag paths are still
-/// checked and both lists are then dropped, so the copy is unchanged.
-pub(crate) fn resolve_for_project(
-    skip_all: bool,
-    flag: &[String],
-    project_dir: &Path,
-) -> Result<(Vec<Entry>, Vec<String>)> {
-    if skip_all {
-        skip_copy::combine(flag, &[])?;
-        return Ok((Vec::new(), Vec::new()));
-    }
-    let config = read_config_from_default()?;
-    let entries = skip_copy::combine(flag, &config.skip_copy)?;
-    let home = crate::home::home_dir().ok();
-    let extra = copy_policy::extra_copy_for_project(&config, project_dir, home.as_deref());
-    Ok((entries, extra))
-}
-
-/// Refuse a skip path or project copy path that is invalid.
-///
-/// `create` and `-w` call this before version control is initialized, which
-/// would otherwise create `.jj` in a git-only repository.
-pub fn check_skip_copy(skip_all: bool, flag: &[String]) -> Result<()> {
-    if skip_all {
-        skip_copy::combine(flag, &[])?;
-        return Ok(());
-    }
-    let config = read_config_from_default()?;
-    skip_copy::combine(flag, &config.skip_copy)?;
-    Ok(())
-}
-
-/// `$XDG_CONFIG_HOME/workon/config.toml`, else `~/.config/workon/config.toml`.
-pub(crate) fn config_file_from(env: impl Fn(&str) -> Option<String>) -> Result<PathBuf> {
-    let base = env("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .context("cannot determine config directory")?;
-    Ok(base.join("workon").join("config.toml"))
-}
-
-fn read_config_from_default() -> Result<CopyConfig> {
-    let path = config_file_from(|name| std::env::var(name).ok())?;
-    read_config(&path)
-}
-
-pub(crate) fn read_config(path: &Path) -> Result<CopyConfig> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => copy_policy::parse_config(&text).with_context(|| format!("could not read {}", path.display())),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(CopyConfig::default()),
-        Err(err) => bail!("could not read {}: {err}", path.display()),
-    }
+#[cfg(test)]
+fn note_clone() {
+    CLONE_CALLS.with(|n| n.set(n.get() + 1));
 }
 
 #[cfg(test)]
+fn note_file_copy() {
+    FILE_COPIES.with(|n| n.set(n.get() + 1));
+}
+
+#[cfg(test)]
+pub(super) fn reset_copy_counts() {
+    CLONE_CALLS.with(|n| n.set(0));
+    FILE_COPIES.with(|n| n.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn clone_calls() -> usize {
+    CLONE_CALLS.with(|n| n.get())
+}
+
+#[cfg(test)]
+pub(super) fn file_copies() -> usize {
+    FILE_COPIES.with(|n| n.get())
+}
+
+use anyhow::Result;
+use vcs_runner::run_git_utf8;
+
+use crate::copy_policy;
+use crate::skip_copy::{self, Entry, SkipHit};
+
+mod config;
+mod include;
+mod plan;
+mod walk;
+
+pub use config::check_skip_copy;
+pub(crate) use config::{resolve_for_project, CopyIgnored};
+
+#[cfg(test)]
 pub(crate) fn read_skip_paths(path: &Path) -> Result<Vec<String>> {
-    Ok(read_config(path)?.skip_copy)
+    Ok(config::read_config(path)?.skip_copy)
 }
 
 pub(crate) fn copy_gitignored_files(
@@ -136,6 +109,19 @@ pub(crate) fn copy_gitignored_files(
     entries: &[Entry],
     extra_copy: &[String],
 ) -> Result<Vec<SkipHit>> {
+    match include::load(project_dir) {
+        include::Load::Absent => copy_builtin(project_dir, ws_dir, entries, extra_copy),
+        include::Load::Unusable(line) => {
+            eprintln!("{line}");
+            #[cfg(test)]
+            WARNINGS.with(|warnings| warnings.borrow_mut().push(line));
+            copy_builtin(project_dir, ws_dir, entries, extra_copy)
+        }
+        include::Load::Ready(rules) => include::copy_listed(project_dir, ws_dir, entries, &rules),
+    }
+}
+
+fn copy_builtin(project_dir: &Path, ws_dir: &Path, entries: &[Entry], extra_copy: &[String]) -> Result<Vec<SkipHit>> {
     let listed = enumerate_gitignored_files(project_dir)?;
     let copy_plan = plan::build(project_dir, &listed, entries, extra_copy);
     if !copy_plan.kept_files.is_empty() || !copy_plan.clone_dirs.is_empty() {
@@ -226,7 +212,15 @@ fn execute_plan(
     entries: &[Entry],
 ) {
     let total = plan.kept_files.len();
-    let mut ctx = CopyCtx { project_dir, ws_dir, entries, cancelled, silent, opts: clonetree::Options::new() };
+    let mut ctx = CopyCtx {
+        project_dir,
+        ws_dir,
+        entries,
+        cancelled,
+        silent,
+        opts: clonetree::Options::new(),
+        seal_links: plan.seal_links,
+    };
     let mut cloned: HashSet<&str> = HashSet::new();
     let mut done: Vec<&str> = Vec::new();
     for dir in &plan.clone_dirs {
@@ -266,6 +260,7 @@ struct CopyCtx<'a> {
     cancelled: &'a AtomicBool,
     silent: &'a AtomicBool,
     opts: clonetree::Options,
+    seal_links: bool,
 }
 
 /// Clone or walk an admitted directory root (`node_modules`, `site/vendor`, or a
@@ -273,6 +268,15 @@ struct CopyCtx<'a> {
 fn copy_dir_root(ctx: &mut CopyCtx<'_>, dir: &str) -> TopCopy {
     let src = ctx.project_dir.join(dir);
     let dst = ctx.ws_dir.join(dir);
+    if ctx.seal_links
+        && let Ok(meta) = std::fs::symlink_metadata(&src)
+        && meta.file_type().is_symlink()
+    {
+        if covered(dir, ctx.entries) {
+            return TopCopy::Done;
+        }
+        return include::sealed_directory_link(ctx, dir, &src, &dst);
+    }
     if covered(dir, ctx.entries) {
         return TopCopy::Done;
     }
@@ -284,7 +288,13 @@ fn copy_dir_root(ctx: &mut CopyCtx<'_>, dir: &str) -> TopCopy {
             if let Some(parent) = dst.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            return if clonetree::clone_tree(&src, &dst, &ctx.opts).is_ok() { TopCopy::Cloned } else { TopCopy::Open };
+            return if clonetree::clone_tree(&src, &dst, &ctx.opts).is_ok() {
+                #[cfg(test)]
+                note_clone();
+                TopCopy::Cloned
+            } else {
+                TopCopy::Open
+            };
         }
         return TopCopy::Open;
     }
@@ -334,6 +344,9 @@ fn copy_straggler(ctx: &mut CopyCtx<'_>, rel_path: &str) -> bool {
     if let Ok(meta) = std::fs::symlink_metadata(&src)
         && meta.file_type().is_symlink()
     {
+        if ctx.seal_links {
+            return include::copy_sealed_file(ctx, rel_path, &src, &dst);
+        }
         if src.is_file() {
             return copy_file_straggler(ctx, rel_path, &src, &dst);
         }
@@ -349,6 +362,8 @@ fn copy_straggler(ctx: &mut CopyCtx<'_>, rel_path: &str) -> bool {
 }
 
 fn clone_dir(ctx: &CopyCtx<'_>, rel_path: &str, src: &Path, dst: &Path) -> bool {
+    #[cfg(test)]
+    note_clone();
     if let Some(parent) = dst.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -362,6 +377,8 @@ fn clone_dir(ctx: &CopyCtx<'_>, rel_path: &str, src: &Path, dst: &Path) -> bool 
 }
 
 fn copy_file_straggler(ctx: &CopyCtx<'_>, rel_path: &str, src: &Path, dst: &Path) -> bool {
+    #[cfg(test)]
+    note_file_copy();
     if let Some(parent) = dst.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -413,7 +430,7 @@ fn place_symlink(src: &Path, dst: &Path, target: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::symlink;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
 
     use super::*;
@@ -627,10 +644,13 @@ mod tests {
             "HOME" => Some("/example-home".into()),
             _ => None,
         };
-        assert_eq!(config_file_from(env).unwrap(), PathBuf::from("/xdg/workon/config.toml"));
+        assert_eq!(super::config::config_file_from(env).unwrap(), PathBuf::from("/xdg/workon/config.toml"));
         let home = |name: &str| (name == "HOME").then(|| "/example-home".into());
-        assert_eq!(config_file_from(home).unwrap(), PathBuf::from("/example-home/.config/workon/config.toml"));
-        let err = config_file_from(|_| None).unwrap_err().to_string();
+        assert_eq!(
+            super::config::config_file_from(home).unwrap(),
+            PathBuf::from("/example-home/.config/workon/config.toml")
+        );
+        let err = super::config::config_file_from(|_| None).unwrap_err().to_string();
         assert!(err.contains("cannot determine config directory"), "{err}");
     }
 
@@ -1285,5 +1305,358 @@ mod tests {
             }
             proptest::prop_assert_eq!(got, expected);
         }
+    }
+
+    fn include_file(project: &Path, body: &str) {
+        write(&project.join(".worktreeinclude"), body);
+    }
+
+    fn fresh_ws(project: &Path) -> (tempfile::TempDir, PathBuf) {
+        clear_warnings();
+        crate::copy_policy::clear_admissions();
+        let ws_tmp = tempfile::tempdir().unwrap();
+        let ws = ws_tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        copy_gitignored_files(project, &ws, &[], &[]).unwrap();
+        (ws_tmp, ws)
+    }
+
+    #[test]
+    fn an_empty_include_file_copies_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), ".env\nnode_modules/\nnotes.log\n");
+        write(&project.join(".env"), "KEY=1");
+        write(&project.join("node_modules/pkg/index.js"), "pkg");
+        write(&project.join("notes.log"), "log");
+        include_file(&project, "");
+        let (_hold, ws) = fresh_ws(&project);
+        assert!(!ws.join(".env").exists());
+        assert!(!ws.join("node_modules").exists());
+        assert!(!ws.join("notes.log").exists());
+        assert!(take_warnings().is_empty());
+    }
+
+    #[test]
+    fn a_comment_only_include_file_copies_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), ".env\n");
+        write(&project.join(".env"), "KEY=1");
+        include_file(&project, "# nothing to copy\n\n");
+        let (_hold, ws) = fresh_ws(&project);
+        assert!(!ws.join(".env").exists());
+    }
+
+    #[test]
+    fn an_unreadable_include_file_warns_and_uses_the_builtin_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), ".env\nnotes.log\n");
+        write(&project.join(".env"), "KEY=1");
+        write(&project.join("notes.log"), "log");
+        std::fs::create_dir(project.join(".worktreeinclude")).unwrap();
+        let (_hold, ws) = fresh_ws(&project);
+        let warnings = take_warnings();
+        assert!(warnings.iter().any(|line| line.contains("could not be read")), "{warnings:?}");
+        assert_eq!(std::fs::read_to_string(ws.join(".env")).unwrap(), "KEY=1");
+        assert!(!ws.join("notes.log").exists(), "the built-in policy still skips logs");
+    }
+
+    #[test]
+    fn an_unparseable_include_file_warns_and_uses_the_builtin_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), ".env\nnotes.log\n");
+        write(&project.join(".env"), "KEY=1");
+        write(&project.join("notes.log"), "log");
+        include_file(&project, "foo\\\n");
+        let (_hold, ws) = fresh_ws(&project);
+        let warnings = take_warnings();
+        assert!(warnings.iter().any(|line| line.contains("could not be parsed")), "{warnings:?}");
+        assert_eq!(std::fs::read_to_string(ws.join(".env")).unwrap(), "KEY=1");
+        assert!(!ws.join("notes.log").exists());
+    }
+
+    #[test]
+    fn an_escaping_pattern_warns_and_uses_the_builtin_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), ".env\n");
+        write(&project.join(".env"), "KEY=1");
+        include_file(&project, "../.env\n");
+        let (_hold, ws) = fresh_ws(&project);
+        let warnings = take_warnings();
+        assert!(warnings.iter().any(|line| line.contains("leaves the repository")), "{warnings:?}");
+        assert_eq!(std::fs::read_to_string(ws.join(".env")).unwrap(), "KEY=1");
+    }
+
+    #[test]
+    fn a_pattern_that_matches_nothing_is_not_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), ".env\n");
+        write(&project.join(".env"), "KEY=1");
+        include_file(&project, "no-such-file\n");
+        let (_hold, ws) = fresh_ws(&project);
+        assert!(!ws.join(".env").exists());
+        assert!(take_warnings().is_empty());
+    }
+
+    #[test]
+    fn an_include_file_copies_only_gitignored_matches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), ".env\n");
+        write(&project.join(".env"), "KEY=1");
+        write(&project.join("notes.txt"), "plain");
+        include_file(&project, ".env\nnotes.txt\ntracked.txt\n");
+        let (_hold, ws) = fresh_ws(&project);
+        assert_eq!(std::fs::read_to_string(ws.join(".env")).unwrap(), "KEY=1");
+        assert!(!ws.join("notes.txt").exists(), "an untracked file that is not ignored stays behind");
+        assert!(!ws.join("tracked.txt").exists(), "a tracked file already comes from the commit");
+    }
+
+    #[test]
+    fn skip_still_wins_when_an_include_file_lists_the_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "node_modules/\n.env\n");
+        write(&project.join("node_modules/pkg/index.js"), "pkg");
+        write(&project.join(".env"), "KEY=1");
+        include_file(&project, "node_modules/\n.env\n");
+        clear_warnings();
+        let (_hold, ws) = copied(&project, &["node_modules".into()]);
+        assert!(!ws.join("node_modules").exists());
+        assert_eq!(std::fs::read_to_string(ws.join(".env")).unwrap(), "KEY=1");
+    }
+
+    #[test]
+    fn project_extra_copy_is_ignored_when_an_include_file_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), ".env\ntarget/\n");
+        write(&project.join(".env"), "KEY=1");
+        write(&project.join("target/debug/app"), "bin");
+        include_file(&project, ".env\n");
+        let (_hold, ws) = copied_extra(&project, &[], &["target/debug"]);
+        assert_eq!(std::fs::read_to_string(ws.join(".env")).unwrap(), "KEY=1");
+        assert!(!ws.join("target").exists(), "a project copy entry does not add paths the file left out");
+    }
+
+    #[test]
+    fn the_source_checkout_on_disk_wins_over_the_committed_include_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), ".env\nother.dat\n");
+        write(&project.join(".env"), "from-disk");
+        write(&project.join("other.dat"), "from-commit");
+        include_file(&project, "other.dat\n");
+        git(&project, &["add", ".worktreeinclude"]);
+        git(&project, &["commit", "-q", "-m", "include"]);
+        include_file(&project, ".env\n");
+        let committed =
+            Command::new("git").args(["show", "HEAD:.worktreeinclude"]).current_dir(&project).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&committed.stdout), "other.dat\n");
+
+        let ws_tmp = tempfile::tempdir().unwrap();
+        let ws = ws_tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        write(&ws.join(".worktreeinclude"), "other.dat\n");
+        copy_gitignored_files(&project, &ws, &[], &[]).unwrap();
+        assert_eq!(std::fs::read_to_string(ws.join(".env")).unwrap(), "from-disk");
+        assert!(!ws.join("other.dat").exists());
+        assert_eq!(std::fs::read_to_string(ws.join(".worktreeinclude")).unwrap(), "other.dat\n");
+    }
+
+    #[test]
+    fn every_copied_path_was_admitted_by_classify() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), ".env\ncerts/\nnode_modules/\n");
+        write(&project.join(".env"), "KEY=1");
+        write(&project.join("certs/local.pem"), "pem");
+        write(&project.join("node_modules/pkg/index.js"), "pkg");
+        include_file(&project, ".env\ncerts/\n");
+        let (_hold, ws) = fresh_ws(&project);
+        assert_eq!(std::fs::read_to_string(ws.join(".env")).unwrap(), "KEY=1");
+        assert_eq!(std::fs::read_to_string(ws.join("certs/local.pem")).unwrap(), "pem");
+        assert!(!ws.join("node_modules").exists());
+        let admitted = crate::copy_policy::admissions();
+        let mut files = Vec::new();
+        collect_files(&ws, &ws, &mut files);
+        assert!(!files.is_empty());
+        for rel in files {
+            let covered = admitted.iter().any(|(path, decision)| match decision {
+                crate::copy_policy::CopyDecision::CopyFile => path == &rel,
+                crate::copy_policy::CopyDecision::CloneDir(root) => skip_copy::covers(root, &rel),
+                crate::copy_policy::CopyDecision::Skip => false,
+            });
+            assert!(covered, "{rel} was copied without classify admitting it: {admitted:?}");
+        }
+    }
+
+    fn collect_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        let read = std::fs::read_dir(dir).unwrap();
+        for entry in read.flatten() {
+            let path = entry.path();
+            let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            if meta.file_type().is_symlink() || meta.is_file() {
+                out.push(rel);
+            } else if meta.is_dir() {
+                collect_files(root, &path, out);
+            }
+        }
+    }
+
+    #[test]
+    fn an_include_file_does_not_follow_a_symlink_out_of_the_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "leak\ninside/\n");
+        symlink("/etc/passwd", project.join("leak")).unwrap();
+        write(&project.join("inside/keep.txt"), "keep");
+        symlink("/etc/passwd", project.join("inside/leak")).unwrap();
+        include_file(&project, "leak\ninside/\n");
+        let (_hold, ws) = fresh_ws(&project);
+        assert!(!ws.join("leak").exists());
+        assert_eq!(std::fs::read_to_string(ws.join("inside/keep.txt")).unwrap(), "keep");
+        assert!(!ws.join("inside/leak").exists());
+    }
+
+    #[test]
+    fn an_in_repo_symlink_is_copied_as_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), ".env\nlink\n");
+        write(&project.join(".env"), "KEY=1");
+        symlink(".env", project.join("link")).unwrap();
+        include_file(&project, ".env\nlink\n");
+        let (_hold, ws) = fresh_ws(&project);
+        assert_link(&ws.join("link"), ".env");
+    }
+
+    #[test]
+    fn a_nested_repository_under_a_listed_directory_is_left_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "vendor/\n");
+        write(&project.join("vendor/pkg/index.js"), "pkg");
+        let sub = project.join("vendor/subrepo");
+        write(&sub.join("lib.rb"), "module Lib; end\n");
+        git(&sub, &["init", "-q"]);
+        include_file(&project, "vendor/\n");
+        let (_hold, ws) = fresh_ws(&project);
+        assert_eq!(std::fs::read_to_string(ws.join("vendor/pkg/index.js")).unwrap(), "pkg");
+        assert!(!ws.join("vendor/subrepo").exists(), "a nested repository is not copied");
+        assert!(!ws.join("vendor/.git").exists());
+    }
+
+    #[test]
+    fn a_listed_nested_repository_itself_is_not_copied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = nested_repo(tmp.path());
+        include_file(&project, "vendor/subrepo/\n");
+        let (_hold, ws) = fresh_ws(&project);
+        assert!(!ws.join("vendor/subrepo").exists());
+        assert!(!ws.join("vendor").exists());
+    }
+
+    #[test]
+    fn dot_jj_is_not_copied_when_an_include_file_names_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), ".jj/\n.env\n");
+        write(&project.join(".jj/repo/store"), "secret");
+        write(&project.join(".env"), "KEY=1");
+        include_file(&project, ".jj/\n.env\n");
+        let (_hold, ws) = fresh_ws(&project);
+        assert_eq!(std::fs::read_to_string(ws.join(".env")).unwrap(), "KEY=1");
+        assert!(!ws.join(".jj").exists());
+    }
+
+    #[test]
+    fn a_double_star_pattern_does_not_pull_files_out_of_an_ignored_vendor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "vendor/\nconfig.json\n");
+        write(&project.join("config.json"), "root");
+        write(&project.join("vendor/a/config.json"), "inner");
+        write(&project.join("vendor/b/other.txt"), "no");
+        include_file(&project, "**/config.json\n");
+        let (_hold, ws) = fresh_ws(&project);
+        assert_eq!(std::fs::read_to_string(ws.join("config.json")).unwrap(), "root");
+        assert!(!ws.join("vendor").exists(), "**/config.json does not open an ignored vendor/");
+    }
+
+    #[test]
+    fn naming_the_directory_copies_a_file_inside_an_ignored_vendor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "vendor/\n");
+        write(&project.join("vendor/a/config.json"), "inner");
+        write(&project.join("vendor/b/other.txt"), "no");
+        include_file(&project, "vendor/**/config.json\n");
+        let (_hold, ws) = fresh_ws(&project);
+        assert_eq!(std::fs::read_to_string(ws.join("vendor/a/config.json")).unwrap(), "inner");
+        assert!(!ws.join("vendor/b/other.txt").exists());
+    }
+
+    #[test]
+    fn a_symlink_include_file_pointing_outside_uses_the_builtin_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), ".env\n");
+        write(&project.join(".env"), "KEY=1");
+        symlink("/etc/passwd", project.join(".worktreeinclude")).unwrap();
+        let (_hold, ws) = fresh_ws(&project);
+        let warnings = take_warnings();
+        assert!(warnings.iter().any(|line| line.contains("points outside")), "{warnings:?}");
+        assert_eq!(std::fs::read_to_string(ws.join(".env")).unwrap(), "KEY=1");
+    }
+
+    #[test]
+    fn a_symlink_include_file_pointing_inside_is_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "custom.env\n");
+        write(&project.join("custom.env"), "custom");
+        write(&project.join("includes/worktree"), "custom.env\n");
+        symlink("includes/worktree", project.join(".worktreeinclude")).unwrap();
+        let (_hold, ws) = fresh_ws(&project);
+        assert_eq!(std::fs::read_to_string(ws.join("custom.env")).unwrap(), "custom");
+        assert!(take_warnings().is_empty());
+    }
+
+    #[test]
+    fn an_include_file_listing_node_modules_still_warns_when_the_lockfile_differs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "node_modules/\n");
+        write(&project.join("package-lock.json"), "{\"v\":1}");
+        write(&project.join("node_modules/pkg/index.js"), "pkg");
+        include_file(&project, "node_modules/\n");
+        let (_hold, ws) = fresh_ws(&project);
+        write(&ws.join("package-lock.json"), "{\"v\":2}");
+        let lines = crate::stale::drift_lines_for(&project, &ws);
+        assert!(
+            lines.iter().any(|line| line.contains("package-lock.json") && line.contains("node_modules")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_listed_directory_of_many_large_files_is_one_clone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "payload/\n");
+        let payload = project.join("payload");
+        std::fs::create_dir_all(&payload).unwrap();
+        let each = 20 * 1024 * 1024;
+        for idx in 0..256 {
+            let file = std::fs::File::create(payload.join(format!("f{idx}"))).unwrap();
+            file.set_len(each).unwrap();
+        }
+        include_file(&project, "payload/\n");
+        reset_copy_counts();
+        let started = std::time::Instant::now();
+        let (_hold, ws) = fresh_ws(&project);
+        let elapsed = started.elapsed();
+        assert!(elapsed.as_secs() < 15, "copying the listed directory took {elapsed:?}");
+        assert_eq!(clone_calls(), 1, "the directory is one clone");
+        assert_eq!(file_copies(), 0, "files inside a cloned directory are not copied one by one");
+        assert_eq!(std::fs::metadata(ws.join("payload/f0")).unwrap().len(), each);
+    }
+
+    #[test]
+    fn a_name_does_not_copy_a_longer_sibling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "cache/\ncache2/\n");
+        write(&project.join("cache/a.txt"), "yes");
+        write(&project.join("cache2/a.txt"), "no");
+        include_file(&project, "cache\n");
+        let (_hold, ws) = fresh_ws(&project);
+        assert_eq!(std::fs::read_to_string(ws.join("cache/a.txt")).unwrap(), "yes");
+        assert!(!ws.join("cache2").exists());
     }
 }

@@ -1,9 +1,10 @@
 # Changelog
 
-## [0.34.0] - 2026-12-29
+## [0.34.0] - 2026-12-30
 
 ### Features
 
+- A `.worktreeinclude` file at the repository root now chooses which gitignored files a new workspace gets. Patterns use gitignore syntax, and matching gitignored paths are copied at any size. It replaces the default copy, including project `copy` entries, so a repository that already has the file for another tool gets its dependency folders only if it lists them. With no file, nothing changes. An empty file copies nothing. A file that cannot be read or parsed, or whose pattern leaves the repository, is reported in one line and the default copy is used. Nested repositories, `.git`, `.jj` and links that lead outside are left out.
 - `workon create --for TEXT` (repeatable) stores short opaque labels in `.workon.json` under `for` (up to 20 labels per workspace, up to 200 characters each, no control characters; duplicates are stored once). Older `.workon.json` files without `for` keep working, and older versions of workon can read the new files.
 - `workon for [WORKSPACE]` prints a workspace's `for` labels one per line. `--add TEXT` and `--remove TEXT` edit them under a lock while keeping `meta_sha256` valid.
 - `workon list --json` includes `for` for every workspace (an empty array when unset), and `workon list --for TEXT` keeps only exact matches (with or without `--json`).

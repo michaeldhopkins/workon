@@ -80,6 +80,17 @@ owed = []
   "paths_under_excluded_ancestors_are_never_admitted_by_default",
   "explicit_project_copy_admits_any_covered_path_unless_skipped",
   "project_config_round_trips_valid_entries_and_rejects_relative_or_dotdot",
+  "skip_wins_over_an_include_match",
+  "an_unmatched_include_path_is_skipped_even_when_the_builtin_policy_would_copy",
+  "paths_with_git_or_jj_components_are_never_admitted",
+]
+"src/worktree_include.rs" = [
+  "refuses_dotdot_and_true_absolute_patterns",
+  "negation_drops_a_path_a_positive_pattern_selected",
+  "a_listed_relative_path_matches_itself_and_not_a_longer_sibling",
+  "a_safe_relative_pattern_round_trips",
+  "a_link_target_that_leaves_the_checkout_is_refused",
+  "a_double_star_pattern_reaches_a_named_directory_only",
 ]
 "src/skip_copy.rs" = [
   "an_entry_covers_its_path_and_children_not_a_longer_name",
@@ -151,6 +162,7 @@ owed = []
 "src/resolve.rs" = "reads the current directory and the repository root"
 "src/session.rs" = "drives zellij and ps; its parsers (parse_descendants, anchored_server_pattern) are fuzzed by ps_tree and encoders"
 "src/copy_ignored.rs" = "copies gitignored files into a workspace; which paths to copy or skip is decided in copy_policy and skip_copy"
+"src/copy_ignored/include.rs" = "reads .worktreeinclude from the source checkout and copies the gitignored paths it lists"
 "src/copy_ignored/plan.rs" = "builds the copy plan against the filesystem and measures skipped files"
 "src/copy_ignored/walk.rs" = "walks a directory that holds a skip entry and copies each remaining child"
 "src/trust.rs" = "reads and writes the trust manifest and the configs it hashes"

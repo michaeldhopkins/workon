@@ -1567,6 +1567,7 @@ dependencies = [
  "clap_complete",
  "clap_mangen",
  "clonetree",
+ "ignore",
  "kdl",
  "libc",
  "portable-pty",

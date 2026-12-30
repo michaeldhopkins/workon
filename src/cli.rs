@@ -38,7 +38,7 @@ pub struct SessionArgs {
     #[arg(long, conflicts_with = "workspace")]
     pub new_session: bool,
 
-    /// Skip copying gitignored files into the workspace
+    /// Skip copying gitignored files into the workspace. Otherwise a root `.worktreeinclude` file, if present, lists which gitignored paths to copy.
     #[arg(long, requires = "workspace")]
     pub skip_copy_ignored: bool,
 
@@ -79,7 +79,7 @@ pub enum Command {
         /// Named config to record for later `attach`
         #[arg(short = 'c', long = "config")]
         config: Option<String>,
-        /// Skip copying gitignored files into the workspace
+        /// Skip copying gitignored files into the workspace. Otherwise a root `.worktreeinclude` file, if present, lists which gitignored paths to copy.
         #[arg(long)]
         skip_copy_ignored: bool,
         /// Do not copy this gitignored file or directory into the workspace. PATH is relative to

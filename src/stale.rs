@@ -107,6 +107,11 @@ pub(crate) fn warn_lockfile_drift(project_dir: &Path, ws_dir: &Path) {
 }
 
 #[cfg(test)]
+pub(crate) fn drift_lines_for(project_dir: &Path, ws_dir: &Path) -> Vec<String> {
+    drift_lines(project_dir, ws_dir)
+}
+
+#[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
