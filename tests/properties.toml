@@ -162,6 +162,7 @@ owed = []
 "src/resolve.rs" = "reads the current directory and the repository root"
 "src/session.rs" = "drives zellij and ps; its parsers (parse_descendants, anchored_server_pattern) are fuzzed by ps_tree and encoders"
 "src/copy_ignored.rs" = "copies gitignored files into a workspace; which paths to copy or skip is decided in copy_policy and skip_copy"
+"src/copy_ignored/config.rs" = "reads the global config file and the environment that locates it"
 "src/copy_ignored/include.rs" = "reads .worktreeinclude from the source checkout and copies the gitignored paths it lists"
 "src/copy_ignored/plan.rs" = "builds the copy plan against the filesystem and measures skipped files"
 "src/copy_ignored/seal.rs" = "follows links on disk, fills existing folders and removes nested repositories and outside links from what the copy created"
