@@ -292,7 +292,7 @@ impl Vcs for JjBackend {
         let Some(name) = crate::registered::name_to_forget(project_dir, ws_dir)? else { return Ok(()) };
         record::run_jj_clean(project_dir, &["workspace", "forget"], &["--", &name])?;
         git_link::remove_admin_dir(project_dir, &name);
-        eprintln!("Forgot jj workspace {name}");
+        crate::emit!("Forgot jj workspace {name}");
         Ok(())
     }
 

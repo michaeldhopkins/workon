@@ -121,7 +121,7 @@ pub enum Command {
     },
     /// Tear down a workspace, saving rescued work unless --no-save
     #[command(
-        after_help = "Runs the default config's before-destroy command first, if it names one. A non-zero exit refuses the removal and keeps the workspace.\n\nExit codes:\n  0  Workspace removed, or already gone\n  1  Workspace kept or removal failed\n  2  Invalid arguments"
+        after_help = "Runs the default config's before-destroy command first, if it names one. A non-zero exit refuses the removal and keeps the workspace.\n\nExit codes:\n  0  Workspace removed, or already gone\n  1  Workspace kept, not found, or removal failed\n  2  Invalid arguments"
     )]
     Destroy {
         /// Workspace id, --name nickname, or path; omit for the cwd's workspace

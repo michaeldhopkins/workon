@@ -59,14 +59,16 @@ pub(super) fn copy_listed(
     ws_dir: &Path,
     entries: &[Entry],
     rules: &Rules,
+    never_copy: &[String],
 ) -> anyhow::Result<Vec<crate::skip_copy::SkipHit>> {
     let ignored = list_ignored(project_dir)?;
     let matched = list_matched(project_dir, rules.patterns())?;
     let chosen = choose(project_dir, &ignored, &matched, rules);
-    let mut copy_plan = plan::build_included(&chosen, entries);
+    let listed: Vec<String> = ignored.iter().map(|entry| entry.path.clone()).collect();
+    super::announce_left_out(never_copy, &listed);
+    let mut copy_plan = plan::build_included(&chosen, entries, never_copy);
     copy_into(project_dir, ws_dir, entries, &mut copy_plan);
     report_skipped(project_dir, &copy_plan);
-    let listed: Vec<String> = ignored.into_iter().map(|entry| entry.path).collect();
     Ok(report(project_dir, &listed, entries))
 }
 

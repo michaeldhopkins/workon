@@ -83,6 +83,21 @@ owed = []
   "skip_wins_over_an_include_match",
   "an_unmatched_include_path_is_skipped_even_when_the_builtin_policy_would_copy",
   "paths_with_git_or_jj_components_are_never_admitted",
+  "a_named_refusal_skips_a_path_the_other_rules_would_copy",
+]
+"src/delete_notice.rs" = [
+  "a_failure_is_shown_only_while_the_folder_remains",
+  "a_record_name_is_stable_hex",
+  "a_delete_record_needs_a_folder_and_an_error",
+]
+"src/nocopy.rs" = [
+  "a_refusal_covers_the_named_path_and_not_a_sibling",
+  "parsing_keeps_relative_paths_and_rejects_a_glob_or_dotdot",
+]
+"src/resume.rs" = [
+  "recording_is_blocked_only_for_an_unrecordable_workspace",
+  "after_blocked_finishes_only_on_a_matching_clearance",
+  "clearance_matches_only_the_same_id_and_directory",
 ]
 "src/worktree_include.rs" = [
   "a_pattern_that_leads_out_selects_nothing",
@@ -138,7 +153,10 @@ owed = []
 "src/list.rs" = "reads cwd, filesystem metadata, registered census and divergence, and prints the list output"
 "src/exec.rs" = "replaces the process with the user's command in the workspace"
 "src/generated.rs" = "reads and writes .workon.json and verifies generated files on disk; seal_meta and verified_generated_hashes have property sealed_meta_round_trips_and_rejects_any_edit"
-"src/background.rs" = "deletes a directory on a background thread"
+"src/background.rs" = "spawns rm in its own process and records a failed delete beside the workspaces folder"
+"src/cleared.rs" = "writes and removes the clearance record beside the workspaces folder"
+"src/delete_failure.rs" = "reads delete-failure records and prints the ones whose folder is still there"
+"src/emit.rs" = "writes teardown lines and ignores a closed pipe"
 "src/claude_trust.rs" = "reads and rewrites ~/.claude.json"
 "src/fuzz_api.rs" = "fuzzing shims compiled only under --cfg fuzzing; the fuzz targets are its properties"
 "src/home.rs" = "reads $HOME"

@@ -152,12 +152,23 @@ impl World {
     pub fn new() -> Self {
         let root = tempfile::tempdir().expect("a world");
         std::fs::create_dir_all(root.path().join("home")).expect("a home");
+        // workon is started with a cleared environment, so without this it
+        // falls back to `/tmp`. A sandbox that refuses `/tmp` then cannot
+        // capture a before-destroy hook's output.
+        std::fs::create_dir_all(root.path().join("tmp")).expect("a temp dir");
         // An existing config skips zellij's first-run wizard, which would otherwise
         // take focus and hide the pane `dump-screen` reads.
         let zellij_cfg = root.path().join("home/.config/zellij");
         std::fs::create_dir_all(&zellij_cfg).expect("a zellij config dir");
         std::fs::write(zellij_cfg.join("config.kdl"), "default_shell \"/bin/sh\"\n").expect("a zellij config");
-        let sockets = tempfile::Builder::new().prefix("wz").tempdir_in("/tmp").expect("short sockets");
+        // `/tmp` keeps the socket path under zellij's limit. A sandbox that
+        // refuses `/tmp` falls back to the process temp dir so the rest of the
+        // suite can still run; those runs are not used for a live multiplexer.
+        let sockets = tempfile::Builder::new()
+            .prefix("wz")
+            .tempdir_in("/tmp")
+            .or_else(|_| tempfile::Builder::new().prefix("wz").tempdir())
+            .expect("short sockets");
         for name in ["zellij", "tmux", "zmx", "rex"] {
             std::fs::create_dir_all(sockets.path().join(name)).expect("a socket dir");
         }
@@ -200,6 +211,7 @@ impl World {
             ("TMUX_TMPDIR".into(), self.socket_dir("tmux").display().to_string()),
             ("ZMX_DIR".into(), self.socket_dir("zmx").display().to_string()),
             ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+            ("TMPDIR".into(), self.path().join("tmp").display().to_string()),
             ("PATH".into(), self.stubs.path()),
         ]
     }

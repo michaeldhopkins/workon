@@ -1,7 +1,6 @@
 //! What `destroy` says about files it moved, lost or left behind, in one place so
 //! the wording is easy to change.
 
-use std::io::Write;
 use std::path::Path;
 
 use anyhow::Result;
@@ -11,26 +10,26 @@ use crate::save_prompt::{SaveMode, UnsavedWork};
 use crate::vcs::record::sanitize_single_line;
 
 pub(crate) fn print_unsaved_banner(work: &UnsavedWork) {
-    eprintln!("Workspace has unsaved work that won't survive teardown:");
+    crate::emit!("Workspace has unsaved work that won't survive teardown:");
     for f in &work.changed_paths {
-        eprintln!("    changed:  {}", sanitize_single_line(f));
+        crate::emit!("    changed:  {}", sanitize_single_line(f));
     }
     for c in &work.commits {
-        eprintln!("    commit:   {}", c.display_line());
+        crate::emit!("    commit:   {}", c.display_line());
     }
     for s in &work.stranded {
-        eprintln!("    stranded: {}", s.display_line());
+        crate::emit!("    stranded: {}", s.display_line());
     }
 }
 
 pub(crate) fn print_too_large(work: &UnsavedWork) {
     for f in &work.oversized {
-        eprintln!("    large:    {}", sanitize_single_line(f));
+        crate::emit!("    large:    {}", sanitize_single_line(f));
     }
 }
 
 pub(crate) fn print_asking_again() {
-    eprintln!("The files changed while the question was open. Asking again.");
+    crate::emit!("The files changed while the question was open. Asking again.");
 }
 
 /// Each file on its own indented line, each line starting with a newline.
@@ -99,8 +98,7 @@ pub(crate) fn should_save(save: &SaveMode, ws_id: &str) -> Result<bool> {
             // Default yes: the prompt only fires for work that would otherwise
             // be lost, so preserving is almost always what you want. Empty/EOF
             // (you closed the session without answering) counts as yes.
-            eprint!("Save under workon/{}? [Y/n] ", sanitize_single_line(ws_id));
-            std::io::stderr().flush()?;
+            crate::emit::prompt(format_args!("Save under workon/{}? [Y/n] ", sanitize_single_line(ws_id)))?;
             let mut answer = String::new();
             std::io::stdin().read_line(&mut answer)?;
             Ok(is_affirmative(&answer))
@@ -112,9 +110,9 @@ pub(crate) fn print_kept_large_files(moved: &Moved) {
     if moved.files.is_empty() {
         return;
     }
-    eprintln!("Kept large files in {}:", sanitize_single_line(&moved.folder.display().to_string()));
+    crate::emit!("Kept large files in {}:", sanitize_single_line(&moved.folder.display().to_string()));
     for file in &moved.files {
-        eprintln!("    {} ({})", sanitize_single_line(&file.name), human_size(file.bytes));
+        crate::emit!("    {} ({})", sanitize_single_line(&file.name), human_size(file.bytes));
     }
 }
 

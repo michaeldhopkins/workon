@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.34.1] - 2026-12-30
+
+### Fixes
+
+- `workon destroy` finishes when its output is closed, as in `destroy … | head`. A second destroy finishes a workspace that was already forgotten after its work was saved. When that work cannot be shown to be saved, the workspace stays, and the message says how to look at the files and then run `workon destroy ID --no-save`.
+- A background delete that fails is reported by the next `workon` command, and `workon list` shows that workspace as `delete failed`.
+- `workon destroy NAME` finds a folder of that name under the workspaces folder. A name that is not there says it was not found.
+- A repository can list paths in `.workon-nocopy`, one relative path per line and no globs. Those paths are never copied into a workspace, even when `.worktreeinclude` or a project `copy` entry would take them. workon prints `Left out <path> (named in .workon-nocopy)` for each one it leaves. A file it cannot read or parse copies no gitignored files.
+
 ## [0.34.0] - 2026-12-30
 
 ### Features

@@ -98,11 +98,11 @@ impl Resource {
         match self {
             Resource::PostgresDb { name } => {
                 let _ = Cmd::new("dropdb").arg(name).run();
-                eprintln!("Dropped test database {name}");
+                crate::emit!("Dropped test database {name}");
             }
             Resource::MysqlDb { name } => {
                 let _ = mysqladmin(&["--force", "drop", name]).run();
-                eprintln!("Dropped test database {name}");
+                crate::emit!("Dropped test database {name}");
             }
         }
     }

@@ -136,7 +136,7 @@ pub(crate) fn is_direct_child_path(root: &Path, origin: &Path) -> bool {
     let Some(name) = origin.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    if name.is_empty() || name == discover::KEPT_DIR {
+    if name.is_empty() || discover::is_reserved_child(std::ffi::OsStr::new(name)) {
         return false;
     }
     origin.parent().is_some_and(|parent| same_path(parent, root))
@@ -275,7 +275,12 @@ fn assert_destroy_allowed_in(worktrees: &Path, project_dir: &Path, ws_dir: &Path
     let project = canonical(project_dir);
     let refuse = || bail!("refusing to operate on {} — not a workspace under {}", target.display(), root.display());
 
-    if same_path(&target, &project) || same_path(&target, &root) || target.starts_with(root.join(discover::KEPT_DIR)) {
+    if same_path(&target, &project)
+        || same_path(&target, &root)
+        || target.starts_with(root.join(discover::KEPT_DIR))
+        || target.starts_with(root.join(discover::DELETE_FAILED_DIR))
+        || target.starts_with(root.join(discover::CLEARED_DIR))
+    {
         return refuse();
     }
     if target.starts_with(&root) {
@@ -409,7 +414,7 @@ mod tests {
         ) {
             let root = root_parts.iter().fold(PathBuf::from("/"), |p, c| p.join(c));
             let direct = root.join(&child);
-            let expected = child != "." && child != ".." && child != discover::KEPT_DIR;
+            let expected = child != "." && child != ".." && !discover::is_reserved_child(std::ffi::OsStr::new(&child));
             prop_assert_eq!(is_direct_child_path(&root, &direct), expected);
 
             // Deeper child, sibling of root, traversal, and relative paths are always rejected.

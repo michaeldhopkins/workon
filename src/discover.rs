@@ -269,7 +269,18 @@ pub fn list_worktree_dirs() -> Result<Vec<PathBuf>> {
 /// Where `destroy` moves files too large to save. It is not a workspace.
 pub(crate) const KEPT_DIR: &str = ".kept";
 
-/// Immediate subdirectories of `root` other than the `.kept` folder, sorted. Empty if `root` is missing.
+/// Failure records for a background delete that did not finish. Not a workspace.
+pub(crate) const DELETE_FAILED_DIR: &str = ".delete-failed";
+
+/// Proof that a workspace was cleared for deletion. Not a workspace.
+pub(crate) const CLEARED_DIR: &str = ".cleared";
+
+/// `.kept`, `.delete-failed`, and `.cleared` are workon's own folders.
+pub(crate) fn is_reserved_child(name: &std::ffi::OsStr) -> bool {
+    name == KEPT_DIR || name == DELETE_FAILED_DIR || name == CLEARED_DIR
+}
+
+/// Immediate subdirectories of `root` other than workon's own folders, sorted. Empty if `root` is missing.
 /// Split from `list_worktree_dirs` so callers (and tests) can scan an arbitrary
 /// worktrees root.
 pub fn list_dirs_in(root: &Path) -> Vec<PathBuf> {
@@ -277,8 +288,12 @@ pub fn list_dirs_in(root: &Path) -> Vec<PathBuf> {
         Ok(e) => e,
         Err(_) => return Vec::new(),
     };
-    let mut dirs: Vec<PathBuf> =
-        entries.flatten().filter(|e| e.file_name() != KEPT_DIR).map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| !is_reserved_child(&e.file_name()))
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
     dirs.sort();
     dirs
 }
@@ -320,7 +335,7 @@ fn assert_under(worktrees: &Path, ws_dir: &Path) -> Result<()> {
     let root = std::fs::canonicalize(worktrees).with_context(|| format!("{} does not exist", worktrees.display()))?;
     let target =
         std::fs::canonicalize(ws_dir).with_context(|| format!("cannot resolve workspace path {}", ws_dir.display()))?;
-    if !is_strictly_inside(&target, &root) || target.starts_with(root.join(KEPT_DIR)) {
+    if !is_strictly_inside(&target, &root) || is_reserved_area(&root, &target) {
         bail!("refusing to operate on {} — not a workspace under {}", target.display(), root.display());
     }
     Ok(())
@@ -328,6 +343,12 @@ fn assert_under(worktrees: &Path, ws_dir: &Path) -> Result<()> {
 
 /// `target` is below `root` and is not `root` itself. `Path::starts_with`
 /// compares whole components, so `/w/worktrees-evil` is not inside `/w/worktrees`.
+fn is_reserved_area(root: &Path, target: &Path) -> bool {
+    target.starts_with(root.join(KEPT_DIR))
+        || target.starts_with(root.join(DELETE_FAILED_DIR))
+        || target.starts_with(root.join(CLEARED_DIR))
+}
+
 fn is_strictly_inside(target: &Path, root: &Path) -> bool {
     target != root && target.starts_with(root)
 }

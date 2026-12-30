@@ -264,7 +264,7 @@ impl Vcs for GitBackend {
         {
             let _ = std::fs::remove_dir_all(admin);
         }
-        eprintln!("Removed git worktree");
+        crate::emit!("Removed git worktree");
         Ok(())
     }
 

@@ -110,21 +110,37 @@ pub(crate) fn copy_gitignored_files(
     entries: &[Entry],
     extra_copy: &[String],
 ) -> Result<Vec<SkipHit>> {
+    let never = match crate::nocopy::load(project_dir) {
+        crate::nocopy::Load::Ready(names) => names,
+        crate::nocopy::Load::Unusable(line) => {
+            eprintln!("{line}");
+            #[cfg(test)]
+            WARNINGS.with(|warnings| warnings.borrow_mut().push(line));
+            return Ok(Vec::new());
+        }
+    };
     match include::load(project_dir) {
-        include::Load::Absent => copy_builtin(project_dir, ws_dir, entries, extra_copy),
+        include::Load::Absent => copy_builtin(project_dir, ws_dir, entries, extra_copy, &never),
         include::Load::Unusable(line) => {
             eprintln!("{line}");
             #[cfg(test)]
             WARNINGS.with(|warnings| warnings.borrow_mut().push(line));
-            copy_builtin(project_dir, ws_dir, entries, extra_copy)
+            copy_builtin(project_dir, ws_dir, entries, extra_copy, &never)
         }
-        include::Load::Ready(rules) => include::copy_listed(project_dir, ws_dir, entries, &rules),
+        include::Load::Ready(rules) => include::copy_listed(project_dir, ws_dir, entries, &rules, &never),
     }
 }
 
-fn copy_builtin(project_dir: &Path, ws_dir: &Path, entries: &[Entry], extra_copy: &[String]) -> Result<Vec<SkipHit>> {
+fn copy_builtin(
+    project_dir: &Path,
+    ws_dir: &Path,
+    entries: &[Entry],
+    extra_copy: &[String],
+    never_copy: &[String],
+) -> Result<Vec<SkipHit>> {
     let listed = enumerate_gitignored_files(project_dir)?;
-    let mut copy_plan = plan::build(project_dir, &listed, entries, extra_copy);
+    announce_left_out(never_copy, &listed);
+    let mut copy_plan = plan::build(project_dir, &listed, entries, extra_copy, never_copy);
     seal::keep_inside(ws_dir, &mut copy_plan);
     if !copy_plan.kept_files.is_empty() || !copy_plan.clone_dirs.is_empty() {
         if !copy_plan.kept_files.is_empty() {
@@ -158,6 +174,12 @@ fn report(project_dir: &Path, listed: &[String], entries: &[Entry]) -> Vec<SkipH
 
 fn covered(path: &str, entries: &[Entry]) -> bool {
     entries.iter().any(|entry| skip_copy::covers(&entry.path, path))
+}
+
+fn announce_left_out(names: &[String], paths: &[String]) {
+    for name in crate::nocopy::left_out(names, paths) {
+        eprintln!("{}", crate::nocopy::refusal_line(name));
+    }
 }
 
 fn announce_copy(total: usize) {
@@ -201,7 +223,7 @@ pub(crate) fn do_copy_files(
     silent: &AtomicBool,
     entries: &[Entry],
 ) {
-    let copy_plan = plan::build(project_dir, files, entries, &[]);
+    let copy_plan = plan::build(project_dir, files, entries, &[], &[]);
     execute_plan(project_dir, ws_dir, &copy_plan, cancelled, silent, entries);
 }
 
@@ -458,11 +480,14 @@ mod tests {
             paths.iter().map(|path| Entry { path: (*path).to_string(), from_flag: false }).collect()
         };
         let files = vec!["node_modules/pkg/app".to_string()];
-        assert_eq!(plan::build(tmp.path(), &files, &entries(&["node_modules/pkg"]), &[]).clone_dirs, ["node_modules"]);
-        assert!(plan::build(tmp.path(), &files, &entries(&["node_modules", "node_modules/pkg"]), &[])
+        assert_eq!(
+            plan::build(tmp.path(), &files, &entries(&["node_modules/pkg"]), &[], &[]).clone_dirs,
+            ["node_modules"]
+        );
+        assert!(plan::build(tmp.path(), &files, &entries(&["node_modules", "node_modules/pkg"]), &[], &[])
             .clone_dirs
             .is_empty());
-        assert_eq!(plan::build(tmp.path(), &files, &entries(&["vendor/cache"]), &[]).clone_dirs, ["node_modules"]);
+        assert_eq!(plan::build(tmp.path(), &files, &entries(&["vendor/cache"]), &[], &[]).clone_dirs, ["node_modules"]);
     }
 
     fn git(dir: &Path, args: &[&str]) {
@@ -914,6 +939,64 @@ mod tests {
         assert!(stderr.contains("Cloning 2 gitignored files (skip with --skip-copy-ignored)..."), "{stderr}");
         assert!(stderr.contains("Cloned 2 gitignored files (0 dirs cloned, 2 copied individually)"), "{stderr}");
         assert!(!stderr.contains("Cloning 3") && !stderr.contains("Cloned 3"), "{stderr}");
+    }
+
+    /// An ignored directory that is not a dependency tree and not configuration
+    /// stays behind. There is no size cap: a cap large enough for `node_modules`
+    /// would still admit a transcript dump, and build output is already excluded.
+    #[test]
+    fn teardown0_transcripts_are_not_copied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "transcripts/\n");
+        write(&project.join("transcripts/session.jsonl"), "private\n");
+        let (_hold, ws) = copied(&project, &[]);
+        assert!(!ws.join("transcripts").exists(), "an ignored transcript directory is not copied");
+    }
+
+    /// A repository names folders that are never copied, ahead of the allowlist.
+    #[test]
+    fn teardown0_nocopy_leaves_the_named_folder() {
+        const CHILD: &str = "WORKON_TEST_NOCOPY_LINE";
+        if std::env::var_os(CHILD).is_some() {
+            let (project, ws) = child_copy_paths();
+            copy_gitignored_files(&project, &ws, &[], &[]).unwrap();
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "node_modules/\n.env\n");
+        write(&project.join("node_modules/pkg/index.js"), "pkg\n");
+        write(&project.join(".env"), "KEY=1\n");
+        write(&project.join(".workon-nocopy"), "node_modules\n");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let stderr =
+            captured_notice("copy_ignored::tests::teardown0_nocopy_leaves_the_named_folder", CHILD, &project, &ws);
+        assert!(!ws.join("node_modules").exists(), "the named folder stays behind: {stderr}");
+        assert_eq!(std::fs::read_to_string(ws.join(".env")).unwrap(), "KEY=1\n");
+        assert!(stderr.contains("Left out node_modules (named in .workon-nocopy)"), "{stderr}");
+    }
+
+    /// `.worktreeinclude` cannot override a folder the repository refused.
+    #[test]
+    fn teardown0_include_cannot_override_nocopy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), "node_modules/\n");
+        write(&project.join("node_modules/pkg/index.js"), "pkg\n");
+        include_file(&project, "node_modules/\n");
+        write(&project.join(".workon-nocopy"), "node_modules\n");
+        let (_hold, ws) = copied(&project, &[]);
+        assert!(!ws.join("node_modules").exists(), "include does not override a refusal");
+    }
+
+    /// A never-copy file that cannot be understood copies nothing.
+    #[test]
+    fn teardown0_bad_nocopy_copies_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = repo(tmp.path(), ".env\n");
+        write(&project.join(".env"), "KEY=1\n");
+        std::fs::create_dir(project.join(".workon-nocopy")).unwrap();
+        let (_hold, ws) = copied(&project, &[]);
+        assert!(!ws.join(".env").exists(), "an unusable never-copy file copies nothing");
     }
 
     /// Skipping the whole ignored tree copies nothing, and the clone notice stays quiet.

@@ -58,14 +58,33 @@ pub(crate) fn teardown_detailed(
     let ws_dir = std::fs::canonicalize(&ws.ws_dir).unwrap_or_else(|_| ws.ws_dir.clone());
     let target =
         TeardownTarget { ws_id: &ws.ws_id, base: ws.base.as_deref(), project_dir: &ws.project_dir, ws_dir: &ws_dir };
-    let (saved, kept) = resolve_unsaved_work(&target, &save, vcs, gate)
-        .into_saved_and_moved_or_reason(&target)
-        .map_err(|(reason, err)| TeardownFailure { reason, saved: Vec::new(), err })?;
-    eprintln!();
-    eprintln!("Cleaning up workspace {}...", sanitize_single_line(&ws.ws_id));
+    let verdict = resolve_unsaved_work(&target, &save, vcs, gate);
+    let blocked = matches!(
+        &verdict,
+        crate::save_prompt::SaveVerdict::Unknown(reason) if crate::resume::recording_is_blocked(reason)
+    );
+    let finish_blocked = blocked
+        && matches!(
+            crate::resume::after_blocked(crate::cleared::matches_disk(&ws_dir, &ws.ws_id)),
+            crate::resume::AfterBlocked::Finish
+        );
+    let verdict = if finish_blocked { crate::save_prompt::SaveVerdict::NothingToLose } else { verdict };
+    let (saved, kept) = verdict.into_saved_and_moved_or_reason(&target).map_err(|(reason, err)| TeardownFailure {
+        reason,
+        saved: Vec::new(),
+        err,
+    })?;
+    // Proof for a later process, written before forget. A crash between those
+    // two leaves the record so the next destroy can finish. The record is not
+    // consulted while recording still works.
+    if !finish_blocked {
+        crate::cleared::write(&ws_dir, &ws.ws_id);
+    }
+    crate::emit!("");
+    crate::emit!("Cleaning up workspace {}...", sanitize_single_line(&ws.ws_id));
     if let Some(sid) = session_id {
-        eprintln!("Agent session: {sid}");
-        eprintln!("  Resume with: {}", mux::current().command(&format!("workon -w --resume {sid}")));
+        crate::emit!("Agent session: {sid}");
+        crate::emit!("  Resume with: {}", mux::current().command(&format!("workon -w --resume {sid}")));
     }
 
     let meta_resources = read_meta(&ws_dir).resources_or_legacy();
@@ -85,10 +104,14 @@ pub(crate) fn teardown_detailed(
     // Spawn rm -rf in the background so the user gets their shell back
     // immediately. The OS will finish the deletion asynchronously.
     match crate::background::remove_dir_in_background(&ws_dir) {
-        Ok(_) => eprintln!("Removing workspace directory in background"),
-        Err(_) => {
-            let _ = std::fs::remove_dir_all(&ws_dir);
-            eprintln!("Removed workspace directory");
+        Ok(_) => crate::emit!("Removing workspace directory in background"),
+        Err(err) => {
+            if std::fs::remove_dir_all(&ws_dir).is_ok() {
+                crate::cleared::remove(&ws_dir);
+                crate::emit!("Removed workspace directory");
+            } else {
+                crate::emit!("could not delete {}: {err}", ws_dir.display());
+            }
         }
     }
 
@@ -162,21 +185,21 @@ pub fn cmd_destroy(reference: Option<&str>, no_save: bool, json: bool) -> Result
     match execute_destroy(reference, no_save) {
         DestroyOutcome::Removed(report) => {
             if json {
-                println!("{}", serde_json::to_string(&report)?);
+                crate::emit_out!("{}", serde_json::to_string(&report)?);
             }
             Ok(())
         }
         DestroyOutcome::AlreadyGone(report) => {
             if json {
-                println!("{}", serde_json::to_string(&report)?);
+                crate::emit_out!("{}", serde_json::to_string(&report)?);
             } else if let Some(id) = report.ws_id.as_deref() {
-                eprintln!("Workspace {} is already gone.", sanitize_single_line(id));
+                crate::emit!("Workspace {} is already gone.", sanitize_single_line(id));
             }
             Ok(())
         }
         DestroyOutcome::Kept { report, err } => {
             if json {
-                println!("{}", serde_json::to_string(&report)?);
+                crate::emit_out!("{}", serde_json::to_string(&report)?);
             }
             Err(err)
         }
@@ -245,7 +268,10 @@ fn resolve_for_destroy(reference: Option<&str>) -> Result<DestroyTarget> {
             }
             match registered::lookup_token(&token)? {
                 TokenLookup::Found(path) => Ok(DestroyTarget::Found(discover::canonicalize_ws_path(&path)?)),
-                TokenLookup::NotFound => Ok(DestroyTarget::AlreadyGone(token)),
+                TokenLookup::NotFound => match directory_named(&token)? {
+                    Some(path) => Ok(DestroyTarget::Found(path)),
+                    None => bail!("workspace '{token}' was not found"),
+                },
             }
         }
         WsRef::Path(path) => match std::fs::symlink_metadata(&path) {
@@ -264,8 +290,29 @@ fn resolve_for_destroy(reference: Option<&str>) -> Result<DestroyTarget> {
     }
 }
 
+/// A direct child of the workspaces folder whose name is exactly `token`.
+/// Reserved folders (`.kept`, `.delete-failed`, `.cleared`) are not workspaces.
+/// A name that is not there is `None`, which the caller reports as not found.
+fn directory_named(token: &str) -> Result<Option<PathBuf>> {
+    if token.is_empty()
+        || token.contains('/')
+        || token == "."
+        || token == ".."
+        || discover::is_reserved_child(std::ffi::OsStr::new(token))
+    {
+        return Ok(None);
+    }
+    let candidate = discover::worktrees_dir()?.join(token);
+    match std::fs::symlink_metadata(&candidate) {
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("cannot resolve workspace path {}", candidate.display())),
+        Ok(_) if candidate.is_dir() => Ok(Some(discover::canonicalize_ws_path(&candidate)?)),
+        Ok(_) => Ok(None),
+    }
+}
+
 /// If a nonexistent `path` names a direct child of `worktrees` (other than
-/// `.kept`), with no `..` traversal components, return that child's name so
+/// workon's own folders), with no `..` traversal components, return that child's name so
 /// `destroy` treats it as already gone. Any path outside `worktrees` returns
 /// `None` so typos still fail.
 fn missing_worktree_child(worktrees: &Path, cwd: &Path, path: &Path) -> Option<String> {
@@ -275,7 +322,7 @@ fn missing_worktree_child(worktrees: &Path, cwd: &Path, path: &Path) -> Option<S
     let abs = if path.is_absolute() { path.to_path_buf() } else { cwd.join(path) };
     let parent = abs.parent()?;
     let name = abs.file_name()?.to_str()?;
-    if name == discover::KEPT_DIR {
+    if discover::is_reserved_child(std::ffi::OsStr::new(name)) {
         return None;
     }
     let root_canon = canonicalize_dir_or_parent(worktrees)?;
@@ -328,6 +375,8 @@ mod tests {
         // Typos outside worktrees, `.kept`, nested paths, and `..` traversals are rejected.
         assert_eq!(missing_worktree_child(&worktrees, &project, Path::new("./proj-ws-abc")), None);
         assert_eq!(missing_worktree_child(&worktrees, &project, &worktrees.join(discover::KEPT_DIR)), None);
+        assert_eq!(missing_worktree_child(&worktrees, &project, &worktrees.join(discover::DELETE_FAILED_DIR)), None);
+        assert_eq!(missing_worktree_child(&worktrees, &project, &worktrees.join(discover::CLEARED_DIR)), None);
         assert_eq!(missing_worktree_child(&worktrees, &project, &worktrees.join("proj-ws-abc/sub")), None);
         assert_eq!(missing_worktree_child(&worktrees, &project, &worktrees.join("a/../proj-ws-abc")), None);
         assert_eq!(missing_worktree_child(&worktrees, &project, &base.join("other/proj-ws-abc")), None);
@@ -360,5 +409,141 @@ mod tests {
         assert!(!kept.removed && !kept.already_gone);
         assert_eq!(kept.bookmark, None);
         assert_eq!(kept.reason.as_deref(), Some("hook refused"));
+    }
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::vcs::{Recording, WorkspaceFacts};
+
+    /// A working copy this test can record, or not, and can mark dirty until saved.
+    struct Script {
+        record_err: Option<&'static str>,
+        dirty_until_saved: bool,
+        saves: AtomicUsize,
+    }
+
+    impl Script {
+        fn err(msg: &'static str) -> Self {
+            Self { record_err: Some(msg), dirty_until_saved: false, saves: AtomicUsize::new(0) }
+        }
+
+        fn dirty_note() -> Self {
+            Self { record_err: None, dirty_until_saved: true, saves: AtomicUsize::new(0) }
+        }
+    }
+
+    impl Vcs for Script {
+        fn detect_trunk(&self, _: &Path) -> Result<String> {
+            Ok("main".into())
+        }
+        fn create_workspace(&self, _: &Path, _: &Path, _: &str, _: &str) -> Result<String> {
+            Ok("base".into())
+        }
+        fn pre_copy_sync(&self, _: &Path) {}
+        fn record_working_copy(&self, _: &Path) -> Result<Recording> {
+            match self.record_err {
+                Some(msg) => anyhow::bail!("{msg}"),
+                None => Ok(Recording::default()),
+            }
+        }
+        fn workspace_state(&self, _: &str, _: &Path, _: &Path) -> Result<String> {
+            Ok("state".into())
+        }
+        fn inspect_workspace(&self, _: &str, _: Option<&str>, _: &Path, _: &Path) -> Result<WorkspaceFacts> {
+            if self.dirty_until_saved && self.saves.load(Ordering::SeqCst) == 0 {
+                return Ok(WorkspaceFacts { status_paths: vec!["notes.txt".into()], ..WorkspaceFacts::default() });
+            }
+            Ok(WorkspaceFacts::default())
+        }
+        fn save_work(&self, _: &str, _: Option<&str>, _: &Path, _: &Path, _: bool) -> Result<String> {
+            self.saves.fetch_add(1, Ordering::SeqCst);
+            Ok("Bookmarked as workon/ws-1".into())
+        }
+        fn forget_workspace(&self, _: &str, _: &Path, _: &Path) -> Result<()> {
+            Ok(())
+        }
+        fn ignore_generated_file(&self, _: &Path, _: &Path, _: &str) {}
+    }
+
+    fn fresh_workspace() -> (tempfile::TempDir, Workspace) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("ws");
+        std::fs::create_dir(&dir).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        let ws = Workspace {
+            ws_id: "ws-1".into(),
+            name: None,
+            project_dir: dir.clone(),
+            project_name: "proj".into(),
+            ws_dir: dir,
+            base: None,
+            config: None,
+            resources: Vec::new(),
+            failed_steps: Vec::new(),
+            skip_copy: Vec::new(),
+            for_labels: Vec::new(),
+        };
+        (tmp, ws)
+    }
+
+    fn assert_removed(dir: &Path, result: std::result::Result<TeardownOutcome, TeardownFailure>) {
+        if let Err(failure) = result {
+            panic!("{}", failure.err);
+        }
+        let start = std::time::Instant::now();
+        while dir.exists() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "directory was not removed");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    fn assert_kept(dir: &Path, result: std::result::Result<TeardownOutcome, TeardownFailure>) {
+        let failure = match result {
+            Err(failure) => failure,
+            Ok(_) => panic!("destroy removed a workspace it should have kept"),
+        };
+        let message = format!("{:#}", failure.err);
+        assert!(message.contains("--no-save"), "{message}");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(dir.is_dir(), "the workspace directory must stay");
+    }
+
+    #[test]
+    fn a_blocked_record_with_clearance_finishes_the_delete() {
+        let (_tmp, ws) = fresh_workspace();
+        crate::cleared::write(&ws.ws_dir, &ws.ws_id);
+        let vcs = Script::err("Error: the workspace doesn't have a working-copy commit");
+        assert_removed(&ws.ws_dir, teardown_detailed(&ws, None, SaveMode::Save, &vcs, &Gate::Open));
+    }
+
+    #[test]
+    fn a_blocked_record_without_clearance_keeps_the_directory() {
+        let (_tmp, ws) = fresh_workspace();
+        let vcs = Script::err("Error: the workspace doesn't have a working-copy commit");
+        assert_kept(&ws.ws_dir, teardown_detailed(&ws, None, SaveMode::Save, &vcs, &Gate::Open));
+    }
+
+    #[test]
+    fn a_lock_timeout_stays_kept_even_with_clearance() {
+        let (_tmp, ws) = fresh_workspace();
+        crate::cleared::write(&ws.ws_dir, &ws.ws_id);
+        let vcs = Script::err("Error: timed out holding the lock");
+        assert_kept(&ws.ws_dir, teardown_detailed(&ws, None, SaveMode::Save, &vcs, &Gate::Open));
+    }
+
+    #[test]
+    fn clearance_does_not_skip_a_save_that_can_still_be_recorded() {
+        let (_tmp, ws) = fresh_workspace();
+        crate::cleared::write(&ws.ws_dir, &ws.ws_id);
+        let vcs = Script::dirty_note();
+        assert_removed(&ws.ws_dir, teardown_detailed(&ws, None, SaveMode::Save, &vcs, &Gate::Open));
+        assert_eq!(vcs.saves.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn no_save_deletes_a_blocked_workspace_without_clearance() {
+        let (_tmp, ws) = fresh_workspace();
+        let vcs = Script::err("Error: the workspace doesn't have a working-copy commit");
+        assert_removed(&ws.ws_dir, teardown_detailed(&ws, None, SaveMode::NoSave, &vcs, &Gate::Open));
     }
 }

@@ -15,14 +15,20 @@ pub(super) struct CopyPlan {
     pub seal_links: bool,
 }
 
-pub(super) fn build(project_dir: &Path, listed: &[String], entries: &[Entry], extra_copy: &[String]) -> CopyPlan {
+pub(super) fn build(
+    project_dir: &Path,
+    listed: &[String],
+    entries: &[Entry],
+    extra_copy: &[String],
+    never_copy: &[String],
+) -> CopyPlan {
     let mut manifest_cache: HashMap<(String, &'static str), bool> = HashMap::new();
     let mut clone_dirs: Vec<String> = Vec::new();
     let mut kept_files: Vec<String> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
 
     for rel in listed {
-        let decision = classify_one(project_dir, rel, extra_copy, entries, &mut manifest_cache);
+        let decision = classify_one(project_dir, rel, extra_copy, entries, never_copy, &mut manifest_cache);
         match decision {
             CopyDecision::CloneDir(root) => {
                 clone_dirs.push(root);
@@ -30,11 +36,15 @@ pub(super) fn build(project_dir: &Path, listed: &[String], entries: &[Entry], ex
             }
             CopyDecision::CopyFile => kept_files.push(rel.clone()),
             CopyDecision::Skip => {
+                // A repository refusal is reported on its own line and is not walked.
+                if never_copy.iter().any(|name| skip_copy::covers(name, rel)) {
+                    continue;
+                }
                 // When every listed file inside an admitted directory was skipped by
                 // `--skip-copy`, still walk that directory for unlisted empty subdirs.
                 if super::covered(rel, entries)
                     && let CopyDecision::CloneDir(root) =
-                        classify_one(project_dir, rel, extra_copy, &[], &mut manifest_cache)
+                        classify_one(project_dir, rel, extra_copy, &[], never_copy, &mut manifest_cache)
                     && !super::covered(&root, entries)
                     && super::entry_beneath(&root, entries)
                 {
@@ -53,18 +63,26 @@ pub(super) fn build(project_dir: &Path, listed: &[String], entries: &[Entry], ex
 
 /// The include-file plan. Every path still goes through [`copy_policy::classify`].
 /// Unlisted trees are not passed in, so measuring skips cannot walk them.
-pub(super) fn build_included(chosen: &[(String, crate::worktree_include::Choice)], entries: &[Entry]) -> CopyPlan {
+pub(super) fn build_included(
+    chosen: &[(String, crate::worktree_include::Choice)],
+    entries: &[Entry],
+    never_copy: &[String],
+) -> CopyPlan {
     let mut clone_dirs = Vec::new();
     let mut kept_files = Vec::new();
     let mut skipped = Vec::new();
     for (rel, choice) in chosen {
-        match copy_policy::classify(rel, &[], entries, |_, _| false, |_| None, Some(*choice)) {
+        match copy_policy::classify(rel, &[], entries, never_copy, |_, _| false, |_| None, Some(*choice)) {
             copy_policy::CopyDecision::CloneDir(root) => {
                 clone_dirs.push(root);
                 kept_files.push(rel.clone());
             }
             copy_policy::CopyDecision::CopyFile => kept_files.push(rel.clone()),
-            copy_policy::CopyDecision::Skip => skipped.push(rel.clone()),
+            copy_policy::CopyDecision::Skip => {
+                if !never_copy.iter().any(|name| skip_copy::covers(name, rel)) {
+                    skipped.push(rel.clone());
+                }
+            }
         }
     }
     clone_dirs.sort_unstable();
@@ -78,12 +96,14 @@ fn classify_one(
     rel: &str,
     extra_copy: &[String],
     entries: &[Entry],
+    never_copy: &[String],
     manifest_cache: &mut HashMap<(String, &'static str), bool>,
 ) -> CopyDecision {
     copy_policy::classify(
         rel,
         extra_copy,
         entries,
+        never_copy,
         |prefix, manifests| {
             manifests.iter().any(|&name| {
                 *manifest_cache.entry((prefix.to_string(), name)).or_insert_with(|| {

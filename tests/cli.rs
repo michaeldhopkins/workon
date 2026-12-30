@@ -6,7 +6,7 @@ mod support;
 mod tui;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use predicates::prelude::*;
 use support::World;
@@ -105,14 +105,105 @@ fn destroy_help_lists_no_save() {
     workon(&["destroy", "--help"]).success().stdout(predicate::str::contains("--no-save"));
 }
 
-/// A bare token (no slash) is a ws_id/nickname; with no matching workspace
-/// destroy treats it as already gone, exits 0, and says so.
+/// A bare token that matches no workspace and no folder was not found.
 #[test]
-fn destroy_unknown_reference_succeeds_as_already_gone() {
+fn destroy_unknown_reference_says_it_was_not_found() {
     workon(&["destroy", "definitely-no-such-ws"])
-        .success()
+        .failure()
         .stderr(predicate::str::contains("definitely-no-such-ws"))
-        .stderr(predicate::str::contains("already gone"));
+        .stderr(predicate::str::contains("was not found"));
+}
+
+/// Closing the pipes (`workon destroy … | head`) must not stop the removal.
+#[test]
+fn teardown0_closed_output_still_removes_the_workspace() {
+    let world = World::new();
+    let proj = world.project(&[]);
+    let created = create_json(&world, &proj, "pipe");
+    let id = created["ws_id"].as_str().unwrap().to_string();
+    let dir = PathBuf::from(created["path"].as_str().unwrap());
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_workon"));
+    cmd.env_clear().envs(world.env()).current_dir(&proj).args(["destroy", &id]);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn destroy");
+    drop(child.stdout.take());
+    drop(child.stderr.take());
+    let status = child.wait().expect("wait for destroy");
+    assert!(status.success(), "a closed pipe must not fail teardown: {status}");
+    assert_removed_soon(&dir);
+}
+
+/// A name that matches nothing, and no folder of that name, was not found.
+#[test]
+fn teardown0_unknown_name_was_not_found() {
+    let world = World::new();
+    let proj = world.project(&[]);
+    let out =
+        world.workon(&proj).args(["destroy", "definitely-no-such-ws", "--json"]).assert().code(1).get_output().clone();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(report["removed"], false, "{report}");
+    assert_eq!(report["already_gone"], false, "{report}");
+    assert!(report["reason"].as_str().is_some_and(|r| r.contains("was not found")), "{report}");
+    world
+        .workon(&proj)
+        .args(["destroy", "definitely-no-such-ws"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("was not found"));
+}
+
+/// A folder sitting under the workspaces directory is found by its own name,
+/// even when no registration names it.
+#[test]
+fn teardown0_bare_directory_name_is_found() {
+    let world = World::new();
+    let proj = world.project(&[]);
+    std::fs::create_dir_all(world.worktrees().join("orphan-folder")).unwrap();
+    let out = world.workon(&proj).args(["destroy", "orphan-folder", "--json"]).assert().code(1).get_output().clone();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(report["already_gone"], false, "{report}");
+    assert!(report["reason"].as_str().is_some_and(|r| !r.contains("already gone")), "{report}");
+    assert!(world.worktrees().join("orphan-folder").is_dir(), "the folder is still there");
+}
+
+/// `rm` failing must be visible to the next command, and `list` names it.
+#[test]
+fn teardown0_failed_delete_is_shown_later() {
+    let world = World::new();
+    let proj = world.project(&[]);
+    let created = create_json(&world, &proj, "stuck");
+    let id = created["ws_id"].as_str().unwrap().to_string();
+    let dir = PathBuf::from(created["path"].as_str().unwrap());
+    // `git worktree remove` deletes the folder itself. Refuse that, so the
+    // background `rm` is what has to delete it, and its failure is visible.
+    world.stubs.set(
+        "git",
+        r#"case "$*" in *"worktree remove"*) echo 'remove refused' >&2; exit 1 ;; *) exec /usr/bin/git "$@" ;; esac"#,
+    );
+    world.stubs.set("rm", "echo permission-denied >&2; exit 1");
+
+    world.workon(&proj).args(["destroy", &id]).assert().success();
+
+    let records = world.worktrees().join(".delete-failed");
+    let start = std::time::Instant::now();
+    loop {
+        // `.writing` is the unfinished file. The next command only reads the renamed record.
+        if finished_delete_record(&records) {
+            break;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "no delete-failure record appeared");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(dir.is_dir(), "a failed delete leaves the folder");
+
+    let listed = world.workon(&proj).args(["list"]).assert().success().get_output().clone();
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+    let stderr = String::from_utf8_lossy(&listed.stderr);
+    assert!(stdout.contains("delete failed"), "list status: {stdout}");
+    assert!(!stdout.contains(".delete-failed"), "the record folder is not a workspace: {stdout}");
+    assert!(stderr.contains(&dir.display().to_string()), "next command names the folder: {stderr}");
+    assert!(stderr.contains("permission-denied") || stderr.contains("could not delete"), "{stderr}");
 }
 
 /// `--resume` is workspace-only. Guards the `requires = "workspace"` constraint
@@ -159,6 +250,24 @@ fn missing_named_config_errors_cleanly() {
 #[test]
 fn invalid_config_name_with_path_traversal_is_rejected() {
     workon(&["--config", "../etc/hosts"]).failure().stderr(predicate::str::contains("invalid config name"));
+}
+
+/// A renamed failure record whose first line is a folder that is still there.
+fn finished_delete_record(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "writing") {
+            return false;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return false;
+        };
+        text.split_once('\n')
+            .is_some_and(|(folder, error)| !error.trim().is_empty() && Path::new(folder.trim()).is_dir())
+    })
 }
 
 /// `workon create --name <name> --json` in `proj`. Returns the JSON report.
@@ -6012,15 +6121,14 @@ fn destroy_json_reports_removed_bookmark_reason_and_already_gone() {
     assert_eq!(report["reason"], serde_json::Value::Null, "{report}");
     assert_removed_soon(&clean_dir);
 
-    // 2. Destroying the same workspace again (by token and by its ~/.worktrees path) is a success that says so.
-    let again_token =
-        world.workon(&proj).args(["destroy", &clean_id, "--json"]).assert().success().get_output().clone();
-    let report_token: serde_json::Value = serde_json::from_slice(&again_token.stdout).expect("already gone token");
+    // 2. The same name, after the folder is gone, was not found. The path of a
+    //    missing workspaces-folder child is still already gone.
+    let again_token = world.workon(&proj).args(["destroy", &clean_id, "--json"]).assert().code(1).get_output().clone();
+    let report_token: serde_json::Value = serde_json::from_slice(&again_token.stdout).expect("missing token");
     assert_eq!(report_token["ws_id"], clean_id, "{report_token}");
     assert_eq!(report_token["removed"], false, "{report_token}");
-    assert_eq!(report_token["already_gone"], true, "{report_token}");
-    assert_eq!(report_token["bookmark"], serde_json::Value::Null, "{report_token}");
-    assert_eq!(report_token["reason"], serde_json::Value::Null, "{report_token}");
+    assert_eq!(report_token["already_gone"], false, "{report_token}");
+    assert!(report_token["reason"].as_str().is_some_and(|r| r.contains("was not found")), "{report_token}");
 
     let again_path = world
         .workon(&proj)
@@ -6034,13 +6142,8 @@ fn destroy_json_reports_removed_bookmark_reason_and_already_gone() {
     assert_eq!(report_path["already_gone"], true, "{report_path}");
     assert_eq!(report_path["reason"], serde_json::Value::Null, "{report_path}");
 
-    // Without --json, destroying an already-gone workspace still exits 0 and says so.
-    world
-        .workon(&proj)
-        .args(["destroy", &clean_id])
-        .assert()
-        .success()
-        .stderr(predicate::str::contains("already gone"));
+    // Without --json, a name that is not there exits 1 and says so.
+    world.workon(&proj).args(["destroy", &clean_id]).assert().code(1).stderr(predicate::str::contains("was not found"));
 
     // 3. Dirty remove -> removed: true, bookmark: "workon/<ws_id>", reason: null.
     let dirty = create_json(&world, &proj, "dirty-json");

@@ -113,7 +113,7 @@ pub(crate) fn describe_workspace(
             age_seconds: workspace_age_seconds(ws_dir),
             project: None,
             ws_dir: ws_dir.to_path_buf(),
-            status: "stale",
+            status: row_status(ws_dir, "stale"),
             for_labels: meta.for_labels,
         });
     };
@@ -125,7 +125,7 @@ pub(crate) fn describe_workspace(
     let meta = read_meta(ws_dir);
     let project_name = project_dir.file_name().map(|n| n.to_string_lossy().into_owned());
     let listed = crate::registered::listed_name(names, ws_dir, project_dir, project_name.as_deref());
-    let status = divergence.get(&project_dir_c).map_or("active", |d| d.status(listed.as_deref()));
+    let status = row_status(ws_dir, divergence.get(&project_dir_c).map_or("active", |d| d.status(listed.as_deref())));
     let ws_id = listed.unwrap_or_else(dir_basename);
     Some(WorkspaceRow {
         ws_id,
@@ -136,6 +136,15 @@ pub(crate) fn describe_workspace(
         status,
         for_labels: meta.for_labels,
     })
+}
+
+/// A folder that is still here after a failed delete says so, ahead of divergence.
+fn row_status(ws_dir: &Path, otherwise: &'static str) -> &'static str {
+    if crate::delete_failure::pending_error(ws_dir).is_some() {
+        "delete failed"
+    } else {
+        otherwise
+    }
 }
 
 fn workspace_age_seconds(ws_dir: &Path) -> u64 {

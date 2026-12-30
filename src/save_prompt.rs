@@ -316,7 +316,7 @@ where
             print_unsaved_banner(work);
         }
         if let Some(line) = not_saved_line(never_recorded.as_deref(), work.is_some()) {
-            eprintln!("{line}");
+            crate::emit!("{line}");
         }
         return Ok(SaveVerdict::NothingToLose);
     }
@@ -335,7 +335,7 @@ where
         if !save_it {
             let never_recorded = never_recorded(target, vcs, &is_ignored_generated);
             if let Some(line) = not_saved_line(never_recorded.as_deref(), true) {
-                eprintln!("{line}");
+                crate::emit!("{line}");
             }
             return Ok(SaveVerdict::NothingToLose);
         }
@@ -358,7 +358,7 @@ where
     for notice in notices {
         let clean = sanitize_single_line(&notice);
         if !clean.is_empty() {
-            eprintln!("{clean}");
+            crate::emit!("{clean}");
         }
     }
     print_kept_large_files(&moved);

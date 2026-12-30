@@ -1,6 +1,5 @@
 //! `workon for`: read or edit the `for` labels recorded in a workspace's `.workon.json`.
 
-use std::ffi::OsStr;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
@@ -45,7 +44,7 @@ fn assert_workspace_dir_in(worktrees: &Path, ws_dir: &Path) -> Result<()> {
         std::fs::canonicalize(ws_dir).with_context(|| format!("cannot resolve workspace path {}", ws_dir.display()))?;
     let refuse = || bail!("refusing to operate on {} — not a workspace under {}", target.display(), root.display());
 
-    if target.parent() == Some(root.as_path()) && target.file_name() != Some(OsStr::new(discover::KEPT_DIR)) {
+    if target.parent() == Some(root.as_path()) && !target.file_name().is_some_and(discover::is_reserved_child) {
         return Ok(());
     }
     if target.starts_with(&root) {
