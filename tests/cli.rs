@@ -6126,3 +6126,47 @@ fn old_workon_json_without_for_keeps_working() {
     assert_eq!(report["saved"], serde_json::json!([]), "{report}");
     assert_removed_soon(&ws_dir);
 }
+
+/// A project with a real `python3 -m venv` in `.venv`, or `None` without a
+/// `python3` that can make one.
+fn project_with_venv(world: &World, include: Option<&str>) -> Option<PathBuf> {
+    let proj = world.project(&[(".gitignore", ".venv/\n")]);
+    let made =
+        std::process::Command::new("python3").args(["-m", "venv", "--without-pip", ".venv"]).current_dir(&proj).status();
+    if !made.is_ok_and(|status| status.success()) {
+        eprintln!("skipped: python3 cannot make a venv here");
+        return None;
+    }
+    if let Some(include) = include {
+        std::fs::write(proj.join(".worktreeinclude"), include).unwrap();
+    }
+    Some(proj)
+}
+
+/// The workspace's `bin/python` runs as that venv's interpreter, and is the
+/// same link, or file, as the source's.
+fn assert_copied_venv_runs(include: Option<&str>) {
+    let world = World::new();
+    let Some(proj) = project_with_venv(&world, include) else {
+        return;
+    };
+    let report = create_json(&world, &proj, "");
+    let venv = Path::new(report["path"].as_str().unwrap()).join(".venv");
+    let python = venv.join("bin/python");
+    assert_eq!(std::fs::read_link(&python).ok(), std::fs::read_link(proj.join(".venv/bin/python")).ok());
+    let out = std::process::Command::new(&python).args(["-c", "import sys; print(sys.prefix)"]).output();
+    let out = out.unwrap_or_else(|err| panic!("{} does not run: {err}", python.display()));
+    assert!(out.status.success(), "{out:?}");
+    let prefix = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    assert_eq!(prefix.canonicalize().unwrap(), venv.canonicalize().unwrap());
+}
+
+#[test]
+fn a_venv_copied_by_default_runs_its_python() {
+    assert_copied_venv_runs(None);
+}
+
+#[test]
+fn a_venv_listed_in_worktreeinclude_runs_its_python() {
+    assert_copied_venv_runs(Some(".venv/\n"));
+}
