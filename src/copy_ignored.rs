@@ -1664,17 +1664,16 @@ mod tests {
         let project = repo(tmp.path(), "payload/\n");
         let payload = project.join("payload");
         std::fs::create_dir_all(&payload).unwrap();
-        let each = 20 * 1024 * 1024;
+        // Over the 64 KiB cap of the default copy, and small: a filesystem without
+        // clones writes every byte.
+        let each = 128 * 1024;
         for idx in 0..256 {
             let file = std::fs::File::create(payload.join(format!("f{idx}"))).unwrap();
             file.set_len(each).unwrap();
         }
         include_file(&project, "payload/\n");
         reset_copy_counts();
-        let started = std::time::Instant::now();
         let (_hold, ws) = fresh_ws(&project);
-        let elapsed = started.elapsed();
-        assert!(elapsed.as_secs() < 15, "copying the listed directory took {elapsed:?}");
         assert_eq!(clone_calls(), 1, "the directory is one clone");
         assert_eq!(file_copies(), 0, "files inside a cloned directory are not copied one by one");
         assert_eq!(std::fs::metadata(ws.join("payload/f0")).unwrap().len(), each);
