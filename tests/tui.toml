@@ -10,12 +10,15 @@
 # workon takes its git backend.
 programs = [
     "bundle", "createdb", "dotnet", "dropdb", "git", "id", "jj", "mise", "mix", "mysqladmin",
-    "npx", "open", "php", "pgrep","pkill", "ps", "rex", "rm", "tmux", "zellij", "zmx",
+    "npx", "open", "php", "pgrep","pkill", "ps", "rex", "sh", "tmux", "zellij", "zmx",
 ]
 
 # The commands the default layout (layouts/workon.kdl) runs in its panes. workon never runs
 # them, zellij does, but `deps::check_all` finds each on PATH and asks for its `--version`.
 layout_commands = ["branchdiff", "claude"]
+
+# What the delete script (src/background.rs) runs through `sh`, stubbed like the rest.
+script_commands = ["rm"]
 
 # Calls in src/ whose program is chosen at run time, each with why no stub can stand in for
 # it as a name. The text is the call as the rules test prints it (spaces removed).

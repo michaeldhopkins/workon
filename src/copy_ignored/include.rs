@@ -65,9 +65,9 @@ pub(super) fn copy_listed(
     let matched = list_matched(project_dir, rules.patterns())?;
     let chosen = choose(project_dir, &ignored, &matched, rules);
     let listed: Vec<String> = ignored.iter().map(|entry| entry.path.clone()).collect();
-    super::announce_left_out(never_copy, &listed);
     let mut copy_plan = plan::build_included(&chosen, entries, never_copy);
-    copy_into(project_dir, ws_dir, entries, &mut copy_plan);
+    copy_into(project_dir, ws_dir, &super::walked(entries, never_copy), &mut copy_plan);
+    super::announce_left_out(never_copy, &listed, ws_dir);
     report_skipped(project_dir, &copy_plan);
     Ok(report(project_dir, &listed, entries))
 }

@@ -13,9 +13,10 @@ fn main() -> Result<ExitCode> {
 
     // `--mux` is moved after the subcommand. See `cli::normalize_argv`.
     let cli = cli::Cli::parse_from(cli::normalize_argv(std::env::args_os()));
-    // A delete that failed after the last command is said here, before any
-    // subcommand, so `list` and the next thing the owner runs both show it.
-    workon::delete_failure::report_pending();
+    // A removal that did not finish is said here, before any
+    // subcommand, so `list` and whatever is run next both show it. `destroy` keeps the
+    // records, since it may be the one to finish one.
+    workon::removal::report_unfinished(!matches!(cli.command, Some(cli::Command::Destroy { .. })));
     mux::install(cli.mux)?;
     match cli.command {
         Some(command) => run_subcommand(command),

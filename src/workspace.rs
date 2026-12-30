@@ -375,7 +375,7 @@ pub(crate) fn find_enclosing_workspace() -> Result<PathBuf> {
     let root = std::fs::canonicalize(discover::worktrees_dir()?).ok();
     for ancestor in cwd.ancestors() {
         let Ok(canon) = std::fs::canonicalize(ancestor) else { continue };
-        if root.as_ref().is_some_and(|r| canon.parent() == Some(r.as_path())) {
+        if root.as_ref().is_some_and(|r| discover::is_workspace_folder(&canon, r)) {
             return Ok(canon);
         }
     }

@@ -74,6 +74,27 @@ pub(crate) fn remove_admin_dir(project_dir: &Path, name: &str) {
     }
 }
 
+/// Remove a worktree admin directory whose checkout is no longer there. One whose checkout
+/// is there belongs to someone else and stays.
+pub(crate) fn remove_if_checkout_gone(admin: &Path) -> Result<()> {
+    let checkout = std::fs::read_to_string(admin.join("gitdir")).ok();
+    if checkout.is_some_and(|line| admin.join(line.trim_end_matches(['\r', '\n'])).exists()) {
+        return Ok(());
+    }
+    match std::fs::remove_dir_all(admin) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+            Err(err).with_context(|| format!("cannot remove {}", admin.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// [`remove_if_checkout_gone`] for the entry called `name` in `project_dir`.
+pub(crate) fn remove_admin_dir_if_checkout_gone(project_dir: &Path, name: &str) -> Result<()> {
+    let git_dir = crate::discover::git_common_dir(project_dir);
+    git_dir.map_or(Ok(()), |git_dir| remove_if_checkout_gone(&git_dir.join("worktrees").join(name)))
+}
+
 #[cfg(test)]
 mod tests {
     use std::process::{Command, Stdio};

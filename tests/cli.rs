@@ -3,10 +3,11 @@
 //! they share the harness.
 
 mod support;
+mod teardown;
 mod tui;
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use predicates::prelude::*;
 use support::World;
@@ -114,98 +115,6 @@ fn destroy_unknown_reference_says_it_was_not_found() {
         .stderr(predicate::str::contains("was not found"));
 }
 
-/// Closing the pipes (`workon destroy … | head`) must not stop the removal.
-#[test]
-fn teardown0_closed_output_still_removes_the_workspace() {
-    let world = World::new();
-    let proj = world.project(&[]);
-    let created = create_json(&world, &proj, "pipe");
-    let id = created["ws_id"].as_str().unwrap().to_string();
-    let dir = PathBuf::from(created["path"].as_str().unwrap());
-
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_workon"));
-    cmd.env_clear().envs(world.env()).current_dir(&proj).args(["destroy", &id]);
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().expect("spawn destroy");
-    drop(child.stdout.take());
-    drop(child.stderr.take());
-    let status = child.wait().expect("wait for destroy");
-    assert!(status.success(), "a closed pipe must not fail teardown: {status}");
-    assert_removed_soon(&dir);
-}
-
-/// A name that matches nothing, and no folder of that name, was not found.
-#[test]
-fn teardown0_unknown_name_was_not_found() {
-    let world = World::new();
-    let proj = world.project(&[]);
-    let out =
-        world.workon(&proj).args(["destroy", "definitely-no-such-ws", "--json"]).assert().code(1).get_output().clone();
-    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
-    assert_eq!(report["removed"], false, "{report}");
-    assert_eq!(report["already_gone"], false, "{report}");
-    assert!(report["reason"].as_str().is_some_and(|r| r.contains("was not found")), "{report}");
-    world
-        .workon(&proj)
-        .args(["destroy", "definitely-no-such-ws"])
-        .assert()
-        .code(1)
-        .stderr(predicate::str::contains("was not found"));
-}
-
-/// A folder sitting under the workspaces directory is found by its own name,
-/// even when no registration names it.
-#[test]
-fn teardown0_bare_directory_name_is_found() {
-    let world = World::new();
-    let proj = world.project(&[]);
-    std::fs::create_dir_all(world.worktrees().join("orphan-folder")).unwrap();
-    let out = world.workon(&proj).args(["destroy", "orphan-folder", "--json"]).assert().code(1).get_output().clone();
-    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
-    assert_eq!(report["already_gone"], false, "{report}");
-    assert!(report["reason"].as_str().is_some_and(|r| !r.contains("already gone")), "{report}");
-    assert!(world.worktrees().join("orphan-folder").is_dir(), "the folder is still there");
-}
-
-/// `rm` failing must be visible to the next command, and `list` names it.
-#[test]
-fn teardown0_failed_delete_is_shown_later() {
-    let world = World::new();
-    let proj = world.project(&[]);
-    let created = create_json(&world, &proj, "stuck");
-    let id = created["ws_id"].as_str().unwrap().to_string();
-    let dir = PathBuf::from(created["path"].as_str().unwrap());
-    // `git worktree remove` deletes the folder itself. Refuse that, so the
-    // background `rm` is what has to delete it, and its failure is visible.
-    world.stubs.set(
-        "git",
-        r#"case "$*" in *"worktree remove"*) echo 'remove refused' >&2; exit 1 ;; *) exec /usr/bin/git "$@" ;; esac"#,
-    );
-    world.stubs.set("rm", "echo permission-denied >&2; exit 1");
-
-    world.workon(&proj).args(["destroy", &id]).assert().success();
-
-    let records = world.worktrees().join(".delete-failed");
-    let start = std::time::Instant::now();
-    loop {
-        // `.writing` is the unfinished file. The next command only reads the renamed record.
-        if finished_delete_record(&records) {
-            break;
-        }
-        assert!(start.elapsed() < std::time::Duration::from_secs(10), "no delete-failure record appeared");
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(dir.is_dir(), "a failed delete leaves the folder");
-
-    let listed = world.workon(&proj).args(["list"]).assert().success().get_output().clone();
-    let stdout = String::from_utf8_lossy(&listed.stdout);
-    let stderr = String::from_utf8_lossy(&listed.stderr);
-    assert!(stdout.contains("delete failed"), "list status: {stdout}");
-    assert!(!stdout.contains(".delete-failed"), "the record folder is not a workspace: {stdout}");
-    assert!(stderr.contains(&dir.display().to_string()), "next command names the folder: {stderr}");
-    assert!(stderr.contains("permission-denied") || stderr.contains("could not delete"), "{stderr}");
-}
-
 /// `--resume` is workspace-only. Guards the `requires = "workspace"` constraint
 /// across the change of `-w` from an optional-value arg to a plain bool flag.
 #[test]
@@ -253,23 +162,6 @@ fn invalid_config_name_with_path_traversal_is_rejected() {
 }
 
 /// A renamed failure record whose first line is a folder that is still there.
-fn finished_delete_record(dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        let path = entry.path();
-        if path.extension().is_some_and(|ext| ext == "writing") {
-            return false;
-        }
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return false;
-        };
-        text.split_once('\n')
-            .is_some_and(|(folder, error)| !error.trim().is_empty() && Path::new(folder.trim()).is_dir())
-    })
-}
-
 /// `workon create --name <name> --json` in `proj`. Returns the JSON report.
 fn create_json(world: &World, proj: &Path, name: &str) -> serde_json::Value {
     let out =
@@ -1539,8 +1431,17 @@ fn jj_in(world: &World, dir: &Path, args: &[&str]) -> String {
 /// `destroy` removes the directory with a background `rm -rf`.
 fn assert_removed_soon(dir: &Path) {
     let start = std::time::Instant::now();
+    // The delete drops its record after the folder, and `destroy` still waits on it until then.
+    let left: Vec<PathBuf> = dir
+        .parent()
+        .zip(dir.file_name())
+        .map(|(parent, name)| {
+            let record = format!("{}.json", name.to_string_lossy());
+            vec![parent.join(".deleting").join(name), parent.join(".teardown").join(record)]
+        })
+        .unwrap_or_default();
     loop {
-        if !dir.exists() {
+        if !dir.exists() && !left.iter().any(|path| path.exists()) {
             return;
         }
         assert!(start.elapsed() < std::time::Duration::from_secs(10), "{} was never removed", dir.display());
@@ -2486,7 +2387,7 @@ fn a_kept_workspace_lists_each_unrecorded_file_and_how_to_look_or_delete() {
             "Error: cannot record workspace {folder}: untracked files not snapshotted by jj (the workspace was kept):\n    \
              one.txt\n    two words.txt\n\
              Look at the files: cd {folder}\n\
-             Delete the workspace and these files: workon destroy {ws_id} --no-save\n"
+             Delete the workspace and these files: workon destroy {folder} --no-save\n"
         )
     );
 
@@ -2502,6 +2403,7 @@ fn a_kept_workspace_hint_names_the_multiplexer_in_use() {
     write_jj_user_config(&repo.world, "[snapshot]\nauto-track = \"none()\"\n");
     let (ws_id, ws_dir) = jj_create_named(&repo, "footer", Some("main"));
     std::fs::write(ws_dir.join("one.txt"), "1\n").unwrap();
+    let folder = std::fs::canonicalize(&ws_dir).unwrap().display().to_string();
 
     for (flag, from_env) in [("rex", ""), ("zellij", "rex")] {
         repo.world
@@ -2510,7 +2412,7 @@ fn a_kept_workspace_hint_names_the_multiplexer_in_use() {
             .args(["destroy", &ws_id, "--mux", flag])
             .assert()
             .failure()
-            .stderr(predicate::str::contains(format!("workon destroy {ws_id} --no-save --mux {flag}\n")));
+            .stderr(predicate::str::contains(format!("workon destroy {folder} --no-save --mux {flag}\n")));
     }
 }
 
@@ -5134,9 +5036,12 @@ fn destroy_no_save_in_a_git_worktree_does_not_point_at_jj() {
 
     let out = world.workon(&proj).args(["destroy", "--no-save", ws_dir.to_str().unwrap()]).assert().success();
     let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
-    let line =
-        "Not saved. Uncommitted and untracked files can't be recovered. Unbranched commits: git fsck --lost-found\n";
-    assert!(stderr.contains(line), "{stderr}");
+    let project = std::fs::canonicalize(&proj).unwrap();
+    let line = format!(
+        "Not saved. Uncommitted and untracked files can't be recovered. Unbranched commits: git -C {} fsck --lost-found\n",
+        project.display()
+    );
+    assert!(stderr.contains(&line), "{stderr}");
     assert!(!stderr.contains("jj log"), "{stderr}");
 }
 

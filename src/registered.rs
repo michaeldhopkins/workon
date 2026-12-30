@@ -71,10 +71,10 @@ pub(crate) struct Unmanaged {
 pub(crate) fn identity(project_dir: &Path, project_name: &str, ws_dir: &Path) -> Result<String> {
     if project_dir.join(".jj").is_dir() {
         let regs = list_registered(project_dir)?;
-        if let Some(name) = name_from(&regs, ws_dir)? {
+        if let Some(name) = name_from(project_dir, &regs, ws_dir)? {
             return Ok(name);
         }
-        if let Some(resolved) = crate::renamed::resolve_jj_identity(&regs, project_name, ws_dir)? {
+        if let Some(resolved) = crate::renamed::resolve_jj_identity(&regs, project_dir, project_name, ws_dir)? {
             return Ok(resolved.ws_id);
         }
         // No registration left: only a direct child of ~/.worktrees keeps its own name.
@@ -94,11 +94,11 @@ pub(crate) fn identity(project_dir: &Path, project_name: &str, ws_dir: &Path) ->
 /// Jj's name at `ws_dir`, or `None` for an unregistered direct child of `~/.worktrees`.
 pub(crate) fn name_to_forget(project_dir: &Path, ws_dir: &Path) -> Result<Option<String>> {
     let regs = list_registered(project_dir)?;
-    if let Some(name) = name_from(&regs, ws_dir)? {
+    if let Some(name) = name_from(project_dir, &regs, ws_dir)? {
         return Ok(Some(name));
     }
     let project_name = project_dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if let Some(resolved) = crate::renamed::resolve_jj_identity(&regs, project_name, ws_dir)? {
+    if let Some(resolved) = crate::renamed::resolve_jj_identity(&regs, project_dir, project_name, ws_dir)? {
         return Ok(resolved.forget_name);
     }
     if discover::is_worktree_dir(ws_dir) {
@@ -191,7 +191,7 @@ fn known_at(reg: Registered) -> Option<Known> {
     Some(Known { name: reg.name, root: canonical(&reg.root?), nickname: None })
 }
 
-fn list_registered(project: &Path) -> Result<Vec<Registered>> {
+pub(crate) fn list_registered(project: &Path) -> Result<Vec<Registered>> {
     if !project.join(".jj").is_dir() {
         return Ok(Vec::new());
     }
@@ -244,11 +244,11 @@ fn parse_root_field(raw: &str) -> Option<(Option<PathBuf>, bool)> {
 }
 
 pub(crate) fn name_at_root(project_dir: &Path, ws_dir: &Path) -> Result<Option<String>> {
-    name_from(&list_registered(project_dir)?, ws_dir)
+    name_from(project_dir, &list_registered(project_dir)?, ws_dir)
 }
 
 /// The one exact registration at `ws_dir`. Inexact or several names are a refusal.
-fn name_from(regs: &[Registered], ws_dir: &Path) -> Result<Option<String>> {
+fn name_from(project: &Path, regs: &[Registered], ws_dir: &Path) -> Result<Option<String>> {
     let wanted = canonical(ws_dir);
     let hits: Vec<&Registered> = regs
         .iter()
@@ -256,7 +256,7 @@ fn name_from(regs: &[Registered], ws_dir: &Path) -> Result<Option<String>> {
         .collect();
     let inexact: Vec<&str> = hits.iter().filter(|reg| !reg.exact).map(|reg| reg.name.as_str()).collect();
     if !inexact.is_empty() {
-        bail!(forget_hint::inexact_root(&wanted, &inexact));
+        bail!(forget_hint::inexact_root(project, &wanted, &inexact));
     }
     let known: Vec<Known> =
         hits.iter().map(|reg| Known { name: reg.name.clone(), root: wanted.clone(), nickname: None }).collect();
@@ -265,7 +265,7 @@ fn name_from(regs: &[Registered], ws_dir: &Path) -> Result<Option<String>> {
         Found::None => Ok(None),
         Found::Many(hits) => {
             let names: Vec<_> = hits.iter().map(|hit| hit.name.as_str()).collect();
-            bail!(forget_hint::several_names(&wanted, &names))
+            bail!(forget_hint::several_names(project, &wanted, &names))
         }
     }
 }
@@ -476,14 +476,14 @@ mod tests {
         let dir = std::fs::canonicalize(tmp.path()).unwrap().join("ws");
         std::fs::create_dir(&dir).unwrap();
         let exact = Registered { name: "kept".into(), root: Some(dir.clone()), exact: true };
-        assert_eq!(name_from(&[exact], &dir).unwrap().as_deref(), Some("kept"));
+        assert_eq!(name_from(Path::new("/p"), &[exact], &dir).unwrap().as_deref(), Some("kept"));
         let inexact = Registered { name: "bad".into(), root: Some(dir.clone()), exact: false };
-        let err = name_from(&[inexact], &dir).unwrap_err().to_string();
+        let err = name_from(Path::new("/p"), &[inexact], &dir).unwrap_err().to_string();
         assert_eq!(
             err,
             format!(
                 "can't safely delete {path}: jj reports this workspace's path differently from how it appears on disk, \
-                 usually because the folder name isn't valid UTF-8. To remove it yourself:\n  jj workspace forget bad\n  then delete {path}",
+                 usually because the folder name isn't valid UTF-8. To remove it yourself:\n  jj -R /p workspace forget bad\n  then delete {path}",
                 path = dir.display()
             )
         );
@@ -496,11 +496,11 @@ mod tests {
             Registered { name: "beta".into(), root: Some(dir.clone()), exact: true },
             Registered { name: "alpha".into(), root: Some(dir.clone()), exact: true },
         ];
-        let err = name_from(&regs, &dir).unwrap_err().to_string();
+        let err = name_from(Path::new("/p"), &regs, &dir).unwrap_err().to_string();
         assert_eq!(
             err,
             "/worktrees/same is registered as more than one jj workspace (alpha, beta). \
-             Forget the one you don't want, then run destroy again:\n  jj workspace forget alpha\n  jj workspace forget beta"
+             Forget the one you don't want, then run destroy again:\n  jj -R /p workspace forget alpha\n  jj -R /p workspace forget beta"
         );
     }
 
@@ -612,11 +612,11 @@ mod tests {
                 Registered { name: a.clone(), root: Some(root.clone()), exact: true },
                 Registered { name: b.clone(), root: Some(root.clone()), exact: true },
             ];
-            let err = name_from(&regs, &root).unwrap_err().to_string();
+            let err = name_from(Path::new("/p"), &regs, &root).unwrap_err().to_string();
             let mut names = [a.as_str(), b.as_str()];
             names.sort_unstable();
             let want = format!(
-                "{} is registered as more than one jj workspace ({a}, {b}). Forget the one you don't want, then run destroy again:\n  jj workspace forget {a}\n  jj workspace forget {b}",
+                "{} is registered as more than one jj workspace ({a}, {b}). Forget the one you don't want, then run destroy again:\n  jj -R /p workspace forget {a}\n  jj -R /p workspace forget {b}",
                 root.display(),
                 a = names[0],
                 b = names[1],

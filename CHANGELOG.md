@@ -4,10 +4,14 @@
 
 ### Fixes
 
-- `workon destroy` finishes when its output is closed, as in `destroy … | head`. A second destroy finishes a workspace that was already forgotten after its work was saved. When that work cannot be shown to be saved, the workspace stays, and the message says how to look at the files and then run `workon destroy ID --no-save`.
-- A background delete that fails is reported by the next `workon` command, and `workon list` shows that workspace as `delete failed`.
-- `workon destroy NAME` finds a folder of that name under the workspaces folder. A name that is not there says it was not found.
-- A repository can list paths in `.workon-nocopy`, one relative path per line and no globs. Those paths are never copied into a workspace, even when `.worktreeinclude` or a project `copy` entry would take them. workon prints `Left out <path> (named in .workon-nocopy)` for each one it leaves. A file it cannot read or parse copies no gitignored files.
+- A `workon destroy` that was stopped partway, by a crash or a delete that failed, is finished by running it again. The folder is moved to `~/.worktrees/.deleting/` before the repository forgets the workspace, and a file written there afterwards is not deleted without `--no-save`. Every command names an unfinished removal and the command that finishes it.
+- `workon destroy` finishes when its output is closed, as in `destroy … | head`.
+- Saving again in a git worktree moves the `workon/<ws_id>` branch forward instead of failing because it exists.
+- `workon run --command` waits for a new zellij session's shell before typing. zellij dropped text sent earlier and reported success.
+- `workon destroy NAME` finds a folder of that name under the workspaces folder, including one that starts with a dot. A name that is not there says it was not found.
+- The commands `workon` prints work from any directory: they give paths, and `jj` and `git` commands name the project.
+- A git worktree whose entry under `.git/worktrees` is gone can be removed with `--no-save`.
+- A repository can list paths in `.workon-nocopy`, one relative path per line and no globs. Those paths are never copied into a workspace, however deep, even when `.worktreeinclude` or a project `copy` entry would take them. workon prints `Left out <path> (named in .workon-nocopy)` for each one it leaves. A file it cannot read or parse, or a name with `[` that is not there, copies no gitignored files.
 
 ## [0.34.0] - 2026-12-30
 

@@ -66,7 +66,7 @@ impl SaveVerdict {
             Self::SavedAndMoved(names, moved) => Ok((names, moved)),
             Self::NothingToLose => Ok((Vec::new(), Vec::new())),
             Self::Unknown(reason) => {
-                let err = anyhow::anyhow!("{reason}\n{}", kept_footer(target.ws_id, target.ws_dir));
+                let err = anyhow::anyhow!("{reason}\n{}", kept_footer(target.ws_dir, target.ws_dir));
                 Err((reason, err))
             }
             Self::Refused(reason) => {
@@ -315,7 +315,7 @@ where
         if let Some(work) = &work {
             print_unsaved_banner(work);
         }
-        if let Some(line) = not_saved_line(never_recorded.as_deref(), work.is_some()) {
+        if let Some(line) = not_saved_line(target.project_dir, never_recorded.as_deref(), work.is_some()) {
             crate::emit!("{line}");
         }
         return Ok(SaveVerdict::NothingToLose);
@@ -334,7 +334,7 @@ where
             confirm_unchanged_prompt(work, target, vcs, &is_ignored_generated, ask_save, &ws_display)?;
         if !save_it {
             let never_recorded = never_recorded(target, vcs, &is_ignored_generated);
-            if let Some(line) = not_saved_line(never_recorded.as_deref(), true) {
+            if let Some(line) = not_saved_line(target.project_dir, never_recorded.as_deref(), true) {
                 crate::emit!("{line}");
             }
             return Ok(SaveVerdict::NothingToLose);
@@ -528,7 +528,10 @@ mod tests {
         fn save_work(&self, _: &str, _: Option<&str>, _: &Path, _: &Path, _: bool) -> Result<String> {
             self.save_err.map_or_else(|| Ok("Bookmarked as workon/ws-1".into()), |msg| anyhow::bail!("{msg}"))
         }
-        fn forget_workspace(&self, _: &str, _: &Path, _: &Path) -> Result<()> {
+        fn forget_target(&self, _: &Path, _: &Path) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn forget_workspace(&self, _: &Path, _: &str) -> Result<()> {
             Ok(())
         }
         fn ignore_generated_file(&self, _: &Path, _: &Path, _: &str) {}

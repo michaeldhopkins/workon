@@ -26,18 +26,22 @@ pub fn worktrees_dir() -> Result<PathBuf> {
     Ok(crate::home::home_dir()?.join(".worktrees"))
 }
 
-/// Classify a CLI reference. A value containing `/` or starting with `.`/`~` is
-/// a path; anything else is a bare token (ws_id or nickname). `None` means cwd.
+/// Classify a CLI reference. A value containing `/`, starting with `~`, naming `.`
+/// or `..`, or starting with `.` and present in the current directory is a path;
+/// anything else is a bare token (ws_id, nickname or folder name). `None` means cwd.
 pub fn classify_ref(reference: Option<&str>) -> WsRef {
     match reference {
         None => WsRef::Cwd,
         Some(s) if looks_like_path(s) => WsRef::Path(PathBuf::from(s)),
+        // A project whose name starts with a dot has workspace folders that do too, so such
+        // a name is a path only when something of that name is in the current directory.
+        Some(s) if s.starts_with('.') && Path::new(s).exists() => WsRef::Path(PathBuf::from(s)),
         Some(s) => WsRef::Token(s.to_string()),
     }
 }
 
 fn looks_like_path(s: &str) -> bool {
-    s.contains('/') || s.starts_with('.') || s.starts_with('~')
+    s.contains('/') || s.starts_with('~') || s == "." || s == ".."
 }
 
 /// Recover the ws_id from a worktree dir by stripping the `<project_name>-`
@@ -269,15 +273,20 @@ pub fn list_worktree_dirs() -> Result<Vec<PathBuf>> {
 /// Where `destroy` moves files too large to save. It is not a workspace.
 pub(crate) const KEPT_DIR: &str = ".kept";
 
-/// Failure records for a background delete that did not finish. Not a workspace.
-pub(crate) const DELETE_FAILED_DIR: &str = ".delete-failed";
+/// Workspace folders on their way out. Not a workspace.
+pub(crate) const DELETING_DIR: &str = ".deleting";
 
-/// Proof that a workspace was cleared for deletion. Not a workspace.
-pub(crate) const CLEARED_DIR: &str = ".cleared";
+/// The records of those removals. Not a workspace.
+pub(crate) const REMOVALS_DIR: &str = ".teardown";
 
-/// `.kept`, `.delete-failed`, and `.cleared` are workon's own folders.
+/// A direct child of the workspaces folder `root` that is not one of workon's own.
+pub(crate) fn is_workspace_folder(dir: &Path, root: &Path) -> bool {
+    dir.parent() == Some(root) && !dir.file_name().is_some_and(is_reserved_child)
+}
+
+/// `.kept`, `.deleting`, and `.teardown` are workon's own folders.
 pub(crate) fn is_reserved_child(name: &std::ffi::OsStr) -> bool {
-    name == KEPT_DIR || name == DELETE_FAILED_DIR || name == CLEARED_DIR
+    name == KEPT_DIR || name == DELETING_DIR || name == REMOVALS_DIR
 }
 
 /// Immediate subdirectories of `root` other than workon's own folders, sorted. Empty if `root` is missing.
@@ -344,9 +353,7 @@ fn assert_under(worktrees: &Path, ws_dir: &Path) -> Result<()> {
 /// `target` is below `root` and is not `root` itself. `Path::starts_with`
 /// compares whole components, so `/w/worktrees-evil` is not inside `/w/worktrees`.
 fn is_reserved_area(root: &Path, target: &Path) -> bool {
-    target.starts_with(root.join(KEPT_DIR))
-        || target.starts_with(root.join(DELETE_FAILED_DIR))
-        || target.starts_with(root.join(CLEARED_DIR))
+    [KEPT_DIR, DELETING_DIR, REMOVALS_DIR].iter().any(|reserved| target.starts_with(root.join(reserved)))
 }
 
 fn is_strictly_inside(target: &Path, root: &Path) -> bool {

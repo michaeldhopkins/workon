@@ -122,7 +122,12 @@ pub trait Vcs: Send + Sync {
         ws_dir: &Path,
         include_working_copy: bool,
     ) -> Result<String>;
-    fn forget_workspace(&self, ws_id: &str, project_dir: &Path, ws_dir: &Path) -> Result<()>;
+    /// What [`Vcs::forget_workspace`] takes for `ws_dir`, read while the folder is there.
+    fn forget_target(&self, project_dir: &Path, ws_dir: &Path) -> Result<Option<String>>;
+
+    /// Have the repository forget a workspace whose folder has been moved away. Doing it
+    /// again is not an error, and a registration whose folder is there is left alone.
+    fn forget_workspace(&self, project_dir: &Path, target: &str) -> Result<()>;
 
     /// Stranded non-empty commits that **this workspace** abandoned off its
     /// stack and that are still unsaved (no branch, tag, or remote reaches
@@ -215,6 +220,14 @@ pub(crate) fn detect_git_remote(project_dir: &Path) -> String {
     names.first().map(|s| (*s).to_string()).unwrap_or_else(|| "origin".into())
 }
 
+/// Forget `ws` as a removal does: after its folder has gone.
+#[cfg(test)]
+pub(crate) fn forget_removed(vcs: &dyn Vcs, project: &Path, ws: &Path) -> Result<()> {
+    let target = vcs.forget_target(project, ws)?;
+    let _ = std::fs::remove_dir_all(ws);
+    target.map_or(Ok(()), |target| vcs.forget_workspace(project, &target))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,7 +254,10 @@ mod tests {
         fn save_work(&self, _: &str, _: Option<&str>, _: &Path, _: &Path, _: bool) -> Result<String> {
             Ok(String::new())
         }
-        fn forget_workspace(&self, _: &str, _: &Path, _: &Path) -> Result<()> {
+        fn forget_target(&self, _: &Path, _: &Path) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn forget_workspace(&self, _: &Path, _: &str) -> Result<()> {
             Ok(())
         }
         fn ignore_generated_file(&self, _: &Path, _: &Path, _: &str) {}

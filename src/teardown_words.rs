@@ -41,18 +41,20 @@ pub(crate) fn file_lines(files: &[String]) -> String {
         .collect()
 }
 
-/// How to review a kept workspace, or delete it anyway.
-pub(crate) fn kept_footer(ws_id: &str, ws_dir: &Path) -> String {
-    let destroy = format!("workon destroy {} --no-save", shell_word(ws_id));
+/// How to review a kept workspace, or delete it anyway. `files` is where they are now, and
+/// `reference` the path `destroy` takes: a path still answers after the repository has
+/// forgotten the workspace, when its id no longer does.
+pub(crate) fn kept_footer(files: &Path, reference: &Path) -> String {
+    let destroy = format!("workon destroy {} --no-save", shell_word(&reference.display().to_string()));
     format!(
         "Look at the files: cd {}\nDelete the workspace and these files: {}",
-        shell_word(&ws_dir.display().to_string()),
+        shell_word(&files.display().to_string()),
         crate::mux::current().command(&destroy)
     )
 }
 
 /// `text` as one shell word, quoted only when a shell would otherwise split or expand it.
-fn shell_word(text: &str) -> String {
+pub(crate) fn shell_word(text: &str) -> String {
     let text = sanitize_single_line(text);
     if text.chars().all(|c| c.is_alphanumeric() || "/._-+,:@=".contains(c)) {
         return text;
@@ -62,7 +64,8 @@ fn shell_word(text: &str) -> String {
 
 /// What is gone for good after deleting without saving. `never_recorded` is `None`
 /// where the backend keeps no record of uncommitted files.
-pub(crate) fn not_saved_line(never_recorded: Option<&[String]>, had_unsaved: bool) -> Option<String> {
+pub(crate) fn not_saved_line(project: &Path, never_recorded: Option<&[String]>, had_unsaved: bool) -> Option<String> {
+    let project = shell_word(&project.display().to_string());
     match never_recorded {
         Some(files) if !files.is_empty() => {
             let names: Vec<String> = files.iter().map(|f| sanitize_single_line(f)).collect();
@@ -71,11 +74,12 @@ pub(crate) fn not_saved_line(never_recorded: Option<&[String]>, had_unsaved: boo
                 names.join(", ")
             ))
         }
-        Some(_) => had_unsaved.then(|| "Not saved. Recover later with: jj log".to_string()),
+        Some(_) => had_unsaved.then(|| format!("Not saved. Recover later with: jj -R {project} log")),
         None => had_unsaved.then(|| {
-            "Not saved. Uncommitted and untracked files can't be recovered. Unbranched commits: \
-             git fsck --lost-found"
-                .to_string()
+            format!(
+                "Not saved. Uncommitted and untracked files can't be recovered. Unbranched commits: \
+                 git -C {project} fsck --lost-found"
+            )
         }),
     }
 }
@@ -142,7 +146,7 @@ mod tests {
 
     #[test]
     fn an_empty_list_of_unrecorded_files_names_none() {
-        assert_eq!(not_saved_line(Some(&[]), false), None);
+        assert_eq!(not_saved_line(Path::new("/p"), Some(&[]), false), None);
     }
 
     #[test]

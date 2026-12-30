@@ -44,6 +44,21 @@ fn hash_regular_paths(ws_dir: &Path, paths: &[&str], hasher: &mut Sha256) -> Res
     Ok(())
 }
 
+/// Point branch `name` at `commit`. A branch already there or behind it is moved forward,
+/// so saving again after a removal that stopped succeeds; one that holds anything else is
+/// refused.
+fn branch_at(project_dir: &Path, name: &str, commit: &str) -> Result<()> {
+    let Err(err) = record::run_git_one_line(project_dir, &["branch", name, commit]) else {
+        return Ok(());
+    };
+    let branch = format!("refs/heads/{name}");
+    if record::run_git_one_line(project_dir, &["merge-base", "--is-ancestor", &branch, commit]).is_err() {
+        return Err(err);
+    }
+    record::run_git_one_line(project_dir, &["branch", "-f", name, commit])?;
+    Ok(())
+}
+
 impl Vcs for GitBackend {
     fn detect_trunk(&self, project_dir: &Path) -> Result<String> {
         let remote = detect_git_remote(project_dir);
@@ -203,7 +218,7 @@ impl Vcs for GitBackend {
         let hash = hash_raw.trim();
         parse::validate_hex_id(hash, "git HEAD")?;
 
-        record::run_git_one_line(project_dir, &["branch", &format!("workon/{ws_id}"), hash])?;
+        branch_at(project_dir, &format!("workon/{ws_id}"), hash)?;
 
         Ok(format!("Saved as branch workon/{}", record::sanitize_single_line(ws_id)))
     }
@@ -249,7 +264,7 @@ impl Vcs for GitBackend {
 
     fn save_stranded(&self, project_dir: &Path, ws_id: &str, commit_id: &str) -> Result<String> {
         let name = format!("workon/{ws_id}-{commit_id}");
-        record::run_git_one_line(project_dir, &["branch", &name, commit_id])?;
+        branch_at(project_dir, &name, commit_id)?;
         Ok(format!(
             "Saved stranded commit {} as branch {}",
             record::sanitize_single_line(commit_id),
@@ -257,13 +272,12 @@ impl Vcs for GitBackend {
         ))
     }
 
-    fn forget_workspace(&self, _ws_id: &str, project_dir: &Path, ws_dir: &Path) -> Result<()> {
-        let admin_dir = crate::renamed::git_worktree_admin_dir(project_dir, ws_dir);
-        if run_git(project_dir, &["worktree", "remove", "--force", &path_str(ws_dir)]).is_err()
-            && let Some(admin) = admin_dir
-        {
-            let _ = std::fs::remove_dir_all(admin);
-        }
+    fn forget_target(&self, project_dir: &Path, ws_dir: &Path) -> Result<Option<String>> {
+        Ok(crate::renamed::git_worktree_admin_dir(project_dir, ws_dir).map(|admin| path_str(&admin)))
+    }
+
+    fn forget_workspace(&self, _project_dir: &Path, admin: &str) -> Result<()> {
+        super::git_link::remove_if_checkout_gone(Path::new(admin))?;
         crate::emit!("Removed git worktree");
         Ok(())
     }
@@ -467,7 +481,7 @@ mod tests {
         backend.create_workspace(&repo, &ws_dir, "ws-test", "master").unwrap();
         assert!(ws_dir.join("README.md").exists());
 
-        backend.forget_workspace("ws-test", &repo, &ws_dir).unwrap();
+        super::super::forget_removed(&backend, &repo, &ws_dir).unwrap();
     }
 
     /// The git analog of the jj no-commits guard: when the trunk ref can't be
@@ -543,7 +557,7 @@ mod tests {
 
         assert!(ws_dir.join("README.md").exists());
 
-        backend.forget_workspace("ws-test", &repo, &ws_dir).unwrap();
+        super::super::forget_removed(&backend, &repo, &ws_dir).unwrap();
         assert!(!ws_dir.exists());
     }
 
@@ -621,7 +635,7 @@ mod tests {
         let branches = String::from_utf8_lossy(&output.stdout);
         assert!(branches.contains("workon/ws-abc123"), "branch should exist in main repo");
 
-        backend.forget_workspace("ws-abc123", &repo, &ws_dir).unwrap();
+        super::super::forget_removed(&backend, &repo, &ws_dir).unwrap();
     }
 
     fn git_c(dir: &Path, args: &[&str]) {
@@ -655,7 +669,7 @@ mod tests {
             "unnamed committed work should be detected, got {facts:?}"
         );
 
-        backend.forget_workspace("ws-x", &repo, &ws).unwrap();
+        super::super::forget_removed(&backend, &repo, &ws).unwrap();
     }
 
     /// Branch-aware: committed work that's been put on a branch is saved, so it
@@ -677,7 +691,7 @@ mod tests {
         let facts = backend.inspect_workspace("ws-x", Some(&base), &repo, &ws).unwrap();
         assert!(facts.unbranched_commits.is_empty() && facts.status_paths.is_empty(), "work on a branch is saved");
 
-        backend.forget_workspace("ws-x", &repo, &ws).unwrap();
+        super::super::forget_removed(&backend, &repo, &ws).unwrap();
     }
 
     /// save_work must handle a clean tree (work already committed) without
@@ -701,7 +715,7 @@ mod tests {
         let branch_sha = run_git_utf8(&repo, &["rev-parse", "workon/ws-y"]).unwrap();
         assert_eq!(branch_sha.trim(), head.trim(), "branch should point at the committed work");
 
-        backend.forget_workspace("ws-y", &repo, &ws).unwrap();
+        super::super::forget_removed(&backend, &repo, &ws).unwrap();
     }
 
     /// Commit work on a worktree's detached HEAD, then move HEAD off it — the
@@ -764,7 +778,7 @@ mod tests {
             "a branched commit is saved, not stranded"
         );
 
-        backend.forget_workspace("ws-r", &repo, &ws).unwrap();
+        super::super::forget_removed(&backend, &repo, &ws).unwrap();
     }
 
     /// No double-counting: a commit still on the current HEAD stack (HEAD ahead,
@@ -792,7 +806,7 @@ mod tests {
             "stranded_work must not also claim the current stack (would double-branch)"
         );
 
-        backend.forget_workspace("ws-c", &repo, &ws).unwrap();
+        super::super::forget_removed(&backend, &repo, &ws).unwrap();
     }
 
     #[test]
@@ -810,7 +824,7 @@ mod tests {
         let branches = run_git_utf8(&repo, &["branch", "--list", &format!("workon/ws-s-{}", s[0].id)]).unwrap();
         assert!(branches.contains("workon/ws-s-"), "branch should exist, got {branches:?}");
 
-        backend.forget_workspace("ws-s", &repo, &ws).unwrap();
+        super::super::forget_removed(&backend, &repo, &ws).unwrap();
     }
 
     #[test]
@@ -838,7 +852,7 @@ mod tests {
         let s = backend.stranded_work("ws-tag", None, &repo, &ws).unwrap();
         assert_eq!(s.len(), 1, "{s:?}");
         assert_eq!(s[0].summary, "orphan root");
-        backend.forget_workspace("ws-tag", &repo, &ws).unwrap();
+        super::super::forget_removed(&backend, &repo, &ws).unwrap();
     }
 
     #[test]
@@ -887,7 +901,7 @@ mod tests {
             assert!(backend.workspace_state("ws-state", &repo, &ws).is_err());
         }
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
-        backend.forget_workspace("ws-state", &repo, &ws).unwrap();
+        super::super::forget_removed(&backend, &repo, &ws).unwrap();
     }
 
     /// Finding 2: workspace_state handles a tracked file replaced by a directory
@@ -920,8 +934,8 @@ mod tests {
         std::fs::write(ws2.join("extra.txt"), "edited\n").unwrap();
         assert_ne!(s_du, backend.workspace_state("ws-du", &repo, &ws2).unwrap());
 
-        backend.forget_workspace("ws-dir", &repo, &ws).unwrap();
-        backend.forget_workspace("ws-du", &repo, &ws2).unwrap();
+        super::super::forget_removed(&backend, &repo, &ws).unwrap();
+        super::super::forget_removed(&backend, &repo, &ws2).unwrap();
     }
 
     fn workspace(tmp: &Path, ws_id: &str) -> (std::path::PathBuf, std::path::PathBuf) {

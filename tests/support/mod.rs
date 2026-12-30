@@ -15,7 +15,7 @@ use std::process::{Command, Stdio};
 pub fn programs() -> Vec<String> {
     let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/tui.toml")).expect("tui.toml");
     let manifest: toml::Value = toml::from_str(&text).expect("tui.toml parses");
-    let mut names: Vec<String> = ["programs", "layout_commands"]
+    let mut names: Vec<String> = ["programs", "layout_commands", "script_commands"]
         .iter()
         .flat_map(|key| manifest[key].as_array().expect("a list").clone())
         .map(|p| p.as_str().expect("a program name").to_string())
@@ -30,6 +30,7 @@ fn default_body(name: &str) -> &'static str {
     match name {
         "git" => "exec /usr/bin/git \"$@\"",
         "rm" => "exec /bin/rm \"$@\"",
+        "sh" => "exec /bin/sh \"$@\"",
         // Failing `jj --version` reads as "jj is not installed", so workon takes its git
         // backend and no fake jj ever answers a real jj question.
         "jj" => "exit 1",
@@ -37,7 +38,8 @@ fn default_body(name: &str) -> &'static str {
             "case \"$1\" in\n\
              --version) echo 'zellij 0.43.1' ;;\n\
              list-sessions) echo 'No active zellij sessions found.' >&2; exit 1 ;;\n\
-             esac"
+             esac\n\
+             [ \"$4\" != dump-screen ] || echo '$ '"
         }
         "branchdiff" => "[ \"$1\" = --version ] && echo 'branchdiff 0.60.0'; exit 0",
         "claude" => "[ \"$1\" = --version ] && echo '2.1.0 (Claude Code)'; exit 0",
@@ -72,7 +74,6 @@ impl Stubs {
 
     /// Replace what `name` does after recording its call (a shell snippet; `$@` is its argv).
     pub fn set(&self, name: &str, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
         // One line per call: the working directory, then each argument, separated by US
         // (0x1f). Built in a temp file and appended in one go, so a reader never sees half a call.
         let log = self.dir.path().join(format!("{name}.calls"));
@@ -85,15 +86,16 @@ impl Stubs {
         let path = self.dir.path().join(name);
         // Written by a short-lived `sh`, not this process: a stub open for writing here can be
         // inherited by a sibling test thread's fork, and the built binary execs it without
-        // retry, so Linux would answer ETXTBSY ("Text file busy").
+        // retry, so Linux would answer ETXTBSY ("Text file busy"). Renamed into place: a stub
+        // still running reads its script as it goes, and would run a rewritten one.
+        let write = "printf %s \"$WORKON_STUB\" > \"$1.new\" && /bin/chmod 755 \"$1.new\" && /bin/mv \"$1.new\" \"$1\"";
         let status = Command::new("/bin/sh")
-            .args(["-c", "printf %s \"$WORKON_STUB\" > \"$1\"", "workon stub writer"])
+            .args(["-c", write, "workon stub writer"])
             .arg(&path)
             .env("WORKON_STUB", script)
             .status()
             .expect("a stub writer");
         assert!(status.success(), "writing the {name} stub: {status}");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("executable");
     }
 
     /// Take `name` off the stub PATH, as on a machine that does not have it. The host's

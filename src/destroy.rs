@@ -12,7 +12,9 @@ use crate::generated::read_meta;
 use crate::mux;
 use crate::predestroy::Gate;
 use crate::registered::{self, TokenLookup};
+use crate::removal::{self, Pending, Plan, Removal};
 use crate::save_prompt::{resolve_unsaved_work, SaveMode, TeardownTarget};
+use crate::teardown_words::shell_word;
 use crate::vcs::record::sanitize_single_line;
 use crate::vcs::Vcs;
 use crate::workspace::{self, Workspace};
@@ -59,63 +61,53 @@ pub(crate) fn teardown_detailed(
     let target =
         TeardownTarget { ws_id: &ws.ws_id, base: ws.base.as_deref(), project_dir: &ws.project_dir, ws_dir: &ws_dir };
     let verdict = resolve_unsaved_work(&target, &save, vcs, gate);
-    let blocked = matches!(
-        &verdict,
-        crate::save_prompt::SaveVerdict::Unknown(reason) if crate::resume::recording_is_blocked(reason)
-    );
-    let finish_blocked = blocked
-        && matches!(
-            crate::resume::after_blocked(crate::cleared::matches_disk(&ws_dir, &ws.ws_id)),
-            crate::resume::AfterBlocked::Finish
-        );
-    let verdict = if finish_blocked { crate::save_prompt::SaveVerdict::NothingToLose } else { verdict };
     let (saved, kept) = verdict.into_saved_and_moved_or_reason(&target).map_err(|(reason, err)| TeardownFailure {
         reason,
         saved: Vec::new(),
         err,
     })?;
-    // Proof for a later process, written before forget. A crash between those
-    // two leaves the record so the next destroy can finish. The record is not
-    // consulted while recording still works.
-    if !finish_blocked {
-        crate::cleared::write(&ws_dir, &ws.ws_id);
+    match remove_saved(ws, &ws_dir, session_id, vcs) {
+        Ok(dropped) => Ok(TeardownOutcome { saved, dropped, kept }),
+        Err(err) => Err(TeardownFailure { reason: err.to_string(), saved, err }),
     }
+}
+
+/// Everything after the work is safe: record the removal, move the folder aside, have the
+/// repository forget it, drop its databases, and delete it. A failure before the delete
+/// leaves the folder where it was.
+fn remove_saved(ws: &Workspace, ws_dir: &Path, session_id: Option<&str>, vcs: &dyn Vcs) -> Result<Vec<String>> {
+    let meta_resources = read_meta(ws_dir).resources_or_legacy();
+    let plan = Plan {
+        ws_id: ws.ws_id.clone(),
+        name: ws.name.clone(),
+        project: ws.project_dir.clone(),
+        folder: ws_dir.to_path_buf(),
+        forget: vcs.forget_target(&ws.project_dir, ws_dir)?,
+        resources: if meta_resources.is_empty() { ws.resources.clone() } else { meta_resources },
+    };
     crate::emit!("");
     crate::emit!("Cleaning up workspace {}...", sanitize_single_line(&ws.ws_id));
     if let Some(sid) = session_id {
+        let resume = mux::current().command(&format!("workon -w --resume {sid}"));
         crate::emit!("Agent session: {sid}");
-        crate::emit!("  Resume with: {}", mux::current().command(&format!("workon -w --resume {sid}")));
+        crate::emit!("  Resume with: cd {} && {resume}", shell_word(&ws.project_dir.display().to_string()));
     }
 
-    let meta_resources = read_meta(&ws_dir).resources_or_legacy();
-    let resources = if meta_resources.is_empty() { &ws.resources } else { &meta_resources };
-
-    if let Err(err) = vcs.forget_workspace(&ws.ws_id, &ws.project_dir, &ws_dir) {
-        let reason = err.to_string();
-        return Err(TeardownFailure { reason, saved, err });
+    let removal = Removal::begin(plan)?;
+    if let Err(err) = removal.move_aside() {
+        removal.discard();
+        return Err(err.context("the workspace was kept"));
     }
-
-    let mut dropped = Vec::new();
-    for resource in resources {
-        resource.teardown();
-        dropped.push(resource.db_name().to_string());
+    if let Err(err) = removal.forget(vcs) {
+        return match removal.restore() {
+            Ok(()) => Err(err),
+            Err(stuck) => Err(err.context(format!("{stuck:#}"))),
+        };
     }
-
-    // Spawn rm -rf in the background so the user gets their shell back
-    // immediately. The OS will finish the deletion asynchronously.
-    match crate::background::remove_dir_in_background(&ws_dir) {
-        Ok(_) => crate::emit!("Removing workspace directory in background"),
-        Err(err) => {
-            if std::fs::remove_dir_all(&ws_dir).is_ok() {
-                crate::cleared::remove(&ws_dir);
-                crate::emit!("Removed workspace directory");
-            } else {
-                crate::emit!("could not delete {}: {err}", ws_dir.display());
-            }
-        }
-    }
-
-    Ok(TeardownOutcome { saved, dropped, kept })
+    let dropped = removal.drop_databases();
+    removal.delete(false)?;
+    crate::emit!("Removing workspace directory in background");
+    Ok(dropped)
 }
 
 /// Single JSON object printed by `workon destroy --json` on every outcome:
@@ -208,6 +200,14 @@ pub fn cmd_destroy(reference: Option<&str>, no_save: bool, json: bool) -> Result
 
 fn execute_destroy(reference: Option<&str>, no_save: bool) -> DestroyOutcome {
     let fallback_id = reference.map(String::from);
+    match removal::find(reference) {
+        Ok(Some(pending)) => return finish_recorded(pending, no_save),
+        Ok(None) => {}
+        Err(err) => {
+            let reason = err.to_string();
+            return DestroyOutcome::Kept { report: DestroyReport::kept(fallback_id, reason, Vec::new()), err };
+        }
+    }
     let target = match resolve_for_destroy(reference) {
         Ok(t) => t,
         Err(err) => {
@@ -252,6 +252,19 @@ fn execute_destroy(reference: Option<&str>, no_save: bool) -> DestroyOutcome {
         }
         Err(TeardownFailure { reason, saved, err }) => {
             DestroyOutcome::Kept { report: DestroyReport::kept(Some(ws_id), reason, saved), err }
+        }
+    }
+}
+
+/// Carry on a removal an earlier `destroy` recorded and did not finish.
+fn finish_recorded(pending: Pending, no_save: bool) -> DestroyOutcome {
+    let ws_id = pending.ws_id().to_string();
+    match removal::finish(pending, no_save) {
+        Ok(Some(dropped)) => DestroyOutcome::Removed(DestroyReport::removed(ws_id, Vec::new(), dropped, Vec::new())),
+        Ok(None) => DestroyOutcome::AlreadyGone(DestroyReport::already_gone(ws_id)),
+        Err(err) => {
+            let reason = err.to_string();
+            DestroyOutcome::Kept { report: DestroyReport::kept(Some(ws_id), reason, Vec::new()), err }
         }
     }
 }
@@ -375,8 +388,8 @@ mod tests {
         // Typos outside worktrees, `.kept`, nested paths, and `..` traversals are rejected.
         assert_eq!(missing_worktree_child(&worktrees, &project, Path::new("./proj-ws-abc")), None);
         assert_eq!(missing_worktree_child(&worktrees, &project, &worktrees.join(discover::KEPT_DIR)), None);
-        assert_eq!(missing_worktree_child(&worktrees, &project, &worktrees.join(discover::DELETE_FAILED_DIR)), None);
-        assert_eq!(missing_worktree_child(&worktrees, &project, &worktrees.join(discover::CLEARED_DIR)), None);
+        assert_eq!(missing_worktree_child(&worktrees, &project, &worktrees.join(discover::DELETING_DIR)), None);
+        assert_eq!(missing_worktree_child(&worktrees, &project, &worktrees.join(discover::REMOVALS_DIR)), None);
         assert_eq!(missing_worktree_child(&worktrees, &project, &worktrees.join("proj-ws-abc/sub")), None);
         assert_eq!(missing_worktree_child(&worktrees, &project, &worktrees.join("a/../proj-ws-abc")), None);
         assert_eq!(missing_worktree_child(&worktrees, &project, &base.join("other/proj-ws-abc")), None);
@@ -459,7 +472,10 @@ mod tests {
             self.saves.fetch_add(1, Ordering::SeqCst);
             Ok("Bookmarked as workon/ws-1".into())
         }
-        fn forget_workspace(&self, _: &str, _: &Path, _: &Path) -> Result<()> {
+        fn forget_target(&self, _: &Path, _: &Path) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn forget_workspace(&self, _: &Path, _: &str) -> Result<()> {
             Ok(())
         }
         fn ignore_generated_file(&self, _: &Path, _: &Path, _: &str) {}
@@ -509,32 +525,15 @@ mod tests {
     }
 
     #[test]
-    fn a_blocked_record_with_clearance_finishes_the_delete() {
-        let (_tmp, ws) = fresh_workspace();
-        crate::cleared::write(&ws.ws_dir, &ws.ws_id);
-        let vcs = Script::err("Error: the workspace doesn't have a working-copy commit");
-        assert_removed(&ws.ws_dir, teardown_detailed(&ws, None, SaveMode::Save, &vcs, &Gate::Open));
-    }
-
-    #[test]
-    fn a_blocked_record_without_clearance_keeps_the_directory() {
+    fn a_workspace_that_cannot_be_recorded_is_kept() {
         let (_tmp, ws) = fresh_workspace();
         let vcs = Script::err("Error: the workspace doesn't have a working-copy commit");
         assert_kept(&ws.ws_dir, teardown_detailed(&ws, None, SaveMode::Save, &vcs, &Gate::Open));
     }
 
     #[test]
-    fn a_lock_timeout_stays_kept_even_with_clearance() {
+    fn unsaved_work_is_saved_once_before_the_folder_goes() {
         let (_tmp, ws) = fresh_workspace();
-        crate::cleared::write(&ws.ws_dir, &ws.ws_id);
-        let vcs = Script::err("Error: timed out holding the lock");
-        assert_kept(&ws.ws_dir, teardown_detailed(&ws, None, SaveMode::Save, &vcs, &Gate::Open));
-    }
-
-    #[test]
-    fn clearance_does_not_skip_a_save_that_can_still_be_recorded() {
-        let (_tmp, ws) = fresh_workspace();
-        crate::cleared::write(&ws.ws_dir, &ws.ws_id);
         let vcs = Script::dirty_note();
         assert_removed(&ws.ws_dir, teardown_detailed(&ws, None, SaveMode::Save, &vcs, &Gate::Open));
         assert_eq!(vcs.saves.load(Ordering::SeqCst), 1);

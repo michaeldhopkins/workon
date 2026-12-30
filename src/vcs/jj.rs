@@ -288,12 +288,20 @@ impl Vcs for JjBackend {
         Ok(format!("Bookmarked as {}", record::sanitize_single_line(&bookmark)))
     }
 
-    fn forget_workspace(&self, _ws_id: &str, project_dir: &Path, ws_dir: &Path) -> Result<()> {
-        let Some(name) = crate::registered::name_to_forget(project_dir, ws_dir)? else { return Ok(()) };
-        record::run_jj_clean(project_dir, &["workspace", "forget"], &["--", &name])?;
-        git_link::remove_admin_dir(project_dir, &name);
-        crate::emit!("Forgot jj workspace {name}");
-        Ok(())
+    fn forget_target(&self, project_dir: &Path, ws_dir: &Path) -> Result<Option<String>> {
+        crate::registered::name_to_forget(project_dir, ws_dir)
+    }
+
+    fn forget_workspace(&self, project_dir: &Path, name: &str) -> Result<()> {
+        let regs = crate::registered::list_registered(project_dir)?;
+        if let Some(reg) = regs.into_iter().find(|reg| reg.name == name) {
+            if reg.root.is_some_and(|root| root.exists()) {
+                return Ok(());
+            }
+            record::run_jj_clean(project_dir, &["workspace", "forget"], &["--", name])?;
+            crate::emit!("Forgot jj workspace {name}");
+        }
+        git_link::remove_admin_dir_if_checkout_gone(project_dir, name)
     }
 
     fn stranded_work(
@@ -598,7 +606,7 @@ mod tests {
         let git_entry = repo.join(".git/worktrees/ws-gone");
         std::fs::create_dir_all(&git_entry).unwrap();
 
-        JjBackend.forget_workspace("ws-gone", &repo, &ws).unwrap();
+        super::super::forget_removed(&JjBackend, &repo, &ws).unwrap();
 
         assert!(!workspace_names(&repo).contains("ws-gone"), "{}", workspace_names(&repo));
         assert!(!git_entry.exists());
@@ -1127,12 +1135,12 @@ mod tests {
         assert!(link("inner-ws").is_dir());
         assert!(link("outer-ws").is_dir());
 
-        JjBackend.forget_workspace("inner-ws", &repo, &inner).unwrap();
+        super::super::forget_removed(&JjBackend, &repo, &inner).unwrap();
         assert!(!link("inner-ws").exists(), "the inner git link is removed");
         assert!(link("outer-ws").is_dir(), "the outer git link stays until that workspace is destroyed");
         assert_eq!(git_head(&outer), base);
 
-        JjBackend.forget_workspace("outer-ws", &repo, &outer).unwrap();
+        super::super::forget_removed(&JjBackend, &repo, &outer).unwrap();
         assert!(!link("outer-ws").exists(), "the outer git link is removed");
 
         let dead = tmp.path().join("dead");
@@ -1142,7 +1150,7 @@ mod tests {
         std::fs::write(dead.join(".git"), format!("gitdir: {}\n", bogus.display())).unwrap();
         let _ = std::fs::remove_dir_all(link("dead-ws"));
         assert_eq!(crate::discover::project_of(&dead).unwrap(), std::fs::canonicalize(&repo).unwrap());
-        JjBackend.forget_workspace("dead-ws", &repo, &dead).unwrap();
+        super::super::forget_removed(&JjBackend, &repo, &dead).unwrap();
         assert!(!workspace_names(&repo).contains("dead-ws"), "{}", workspace_names(&repo));
         assert!(!link("dead-ws").exists());
         assert!(!bogus.exists());

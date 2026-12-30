@@ -62,8 +62,21 @@ pub(crate) fn project_of_dir(ws_dir: &Path) -> Result<PathBuf> {
 pub(crate) fn project_of(ws_dir: &Path, origin_dir: Option<&Path>) -> Result<PathBuf> {
     match discover::project_of(ws_dir) {
         Ok(project) => Ok(project),
-        Err(err) => jj_project_via_origin(ws_dir, origin_dir).ok_or(err),
+        Err(err) => {
+            jj_project_via_origin(ws_dir, origin_dir).or_else(|| project_of_unlinked_worktree(ws_dir)).ok_or(err)
+        }
     }
+}
+
+/// The project of a git worktree whose entry under `.git/worktrees` is already gone: its
+/// `.git` file still says where that entry was. Only `--no-save` gets further than this,
+/// since nothing can be saved from such a folder.
+fn project_of_unlinked_worktree(ws_dir: &Path) -> Option<PathBuf> {
+    let admin = worktree_git_dir(ws_dir)?;
+    let worktrees = admin.parent().filter(|_| !admin.exists())?;
+    let common = worktrees.parent().filter(|_| worktrees.ends_with("worktrees"))?;
+    let is_repository = common.ends_with(".git") && common.join("objects").is_dir();
+    common.parent().filter(|_| is_repository).map(Path::to_path_buf)
 }
 
 fn jj_project_via_origin(ws_dir: &Path, origin_dir: Option<&Path>) -> Option<PathBuf> {
@@ -179,6 +192,7 @@ fn canonicalize_missing(path: &Path) -> PathBuf {
 /// (jj 0.46+), then by recorded `ws_id` against a rootless registration (jj
 /// 0.45), or recognizes an already-forgotten workspace.
 pub(crate) fn select_renamed_jj_name(
+    project: &Path,
     regs: &[Registered],
     origin_canon: Option<&Path>,
     candidate_id: Option<&str>,
@@ -190,7 +204,7 @@ pub(crate) fn select_renamed_jj_name(
             .collect();
         let inexact: Vec<&str> = hits.iter().filter(|reg| !reg.exact).map(|reg| reg.name.as_str()).collect();
         if !inexact.is_empty() {
-            bail!(forget_hint::inexact_root(origin, &inexact));
+            bail!(forget_hint::inexact_root(project, origin, &inexact));
         }
         match hits.as_slice() {
             [one] => {
@@ -199,7 +213,7 @@ pub(crate) fn select_renamed_jj_name(
             [] => {}
             many => {
                 let names: Vec<&str> = many.iter().map(|reg| reg.name.as_str()).collect();
-                bail!(forget_hint::several_names(origin, &names));
+                bail!(forget_hint::several_names(project, origin, &names));
             }
         }
     }
@@ -210,7 +224,7 @@ pub(crate) fn select_renamed_jj_name(
     let by_name: Vec<&Registered> = regs.iter().filter(|reg| reg.name == cand).collect();
     match by_name.as_slice() {
         [] => Ok(Some(ResolvedJj { ws_id: cand.to_string(), forget_name: None })),
-        [one] if !one.exact => bail!(forget_hint::inexact_root(Path::new(cand), &[one.name.as_str()])),
+        [one] if !one.exact => bail!(forget_hint::inexact_root(project, Path::new(cand), &[one.name.as_str()])),
         [one] if one.root.is_none() => {
             Ok(Some(ResolvedJj { ws_id: one.name.clone(), forget_name: Some(one.name.clone()) }))
         }
@@ -226,6 +240,7 @@ pub(crate) fn select_renamed_jj_name(
 /// record and `jj workspace list`.
 pub(crate) fn resolve_jj_identity(
     regs: &[Registered],
+    project: &Path,
     project_name: &str,
     ws_dir: &Path,
 ) -> Result<Option<ResolvedJj>> {
@@ -237,7 +252,7 @@ pub(crate) fn resolve_jj_identity(
     let candidate_id = record
         .ws_id
         .or_else(|| record.origin_dir.as_deref().and_then(|origin| discover::ws_id_of(origin, project_name)));
-    select_renamed_jj_name(regs, origin_canon.as_deref(), candidate_id.as_deref())
+    select_renamed_jj_name(project, regs, origin_canon.as_deref(), candidate_id.as_deref())
 }
 
 /// Resolve a renamed git-only worktree's `ws_id` from `.workon.json` or its
@@ -278,8 +293,8 @@ fn assert_destroy_allowed_in(worktrees: &Path, project_dir: &Path, ws_dir: &Path
     if same_path(&target, &project)
         || same_path(&target, &root)
         || target.starts_with(root.join(discover::KEPT_DIR))
-        || target.starts_with(root.join(discover::DELETE_FAILED_DIR))
-        || target.starts_with(root.join(discover::CLEARED_DIR))
+        || target.starts_with(root.join(discover::DELETING_DIR))
+        || target.starts_with(root.join(discover::REMOVALS_DIR))
     {
         return refuse();
     }
@@ -356,27 +371,28 @@ mod tests {
         let origin = Path::new("/wt/proj-ws-1");
         let regs = vec![reg("default", Some("/proj")), reg("ws-1", Some("/wt/proj-ws-1"))];
         assert_eq!(
-            select_renamed_jj_name(&regs, Some(origin), Some("ws-1")).unwrap(),
+            select_renamed_jj_name(Path::new("/p"), &regs, Some(origin), Some("ws-1")).unwrap(),
             Some(ResolvedJj { ws_id: "ws-1".into(), forget_name: Some("ws-1".into()) })
         );
 
         // jj 0.45.1: unreachable root comes back as None.
         let regs_45 = vec![reg("default", Some("/proj")), reg("ws-1", None)];
         assert_eq!(
-            select_renamed_jj_name(&regs_45, Some(origin), Some("ws-1")).unwrap(),
+            select_renamed_jj_name(Path::new("/p"), &regs_45, Some(origin), Some("ws-1")).unwrap(),
             Some(ResolvedJj { ws_id: "ws-1".into(), forget_name: Some("ws-1".into()) })
         );
 
         // Already forgotten: keeps ws_id, skips jj workspace forget.
         let regs_gone = vec![reg("default", Some("/proj"))];
         assert_eq!(
-            select_renamed_jj_name(&regs_gone, Some(origin), Some("ws-1")).unwrap(),
+            select_renamed_jj_name(Path::new("/p"), &regs_gone, Some(origin), Some("ws-1")).unwrap(),
             Some(ResolvedJj { ws_id: "ws-1".into(), forget_name: None })
         );
 
         // Registered at a different path: refused so we never forget another workspace.
         let regs_other = vec![reg("ws-1", Some("/other/live"))];
-        let err = select_renamed_jj_name(&regs_other, Some(origin), Some("ws-1")).unwrap_err().to_string();
+        let err =
+            select_renamed_jj_name(Path::new("/p"), &regs_other, Some(origin), Some("ws-1")).unwrap_err().to_string();
         assert!(err.contains("registered at /other/live"), "{err}");
     }
 
@@ -436,11 +452,11 @@ mod tests {
                 reg(&other, Some("/wt/proj-other")),
                 reg(&ws, Some(origin.to_str().unwrap())),
             ];
-            let got = select_renamed_jj_name(&regs_rooted, Some(&origin), None).unwrap();
+            let got = select_renamed_jj_name(Path::new("/p"), &regs_rooted, Some(&origin), None).unwrap();
             prop_assert_eq!(got, Some(ResolvedJj { ws_id: ws.clone(), forget_name: Some(ws.clone()) }));
 
             let regs_unrooted = vec![reg(&other, Some("/wt/proj-other")), reg(&ws, None)];
-            let got_45 = select_renamed_jj_name(&regs_unrooted, Some(&origin), Some(&ws)).unwrap();
+            let got_45 = select_renamed_jj_name(Path::new("/p"), &regs_unrooted, Some(&origin), Some(&ws)).unwrap();
             prop_assert_eq!(got_45, Some(ResolvedJj { ws_id: ws.clone(), forget_name: Some(ws) }));
         }
     }

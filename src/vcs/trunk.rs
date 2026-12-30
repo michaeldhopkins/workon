@@ -126,8 +126,11 @@ impl Vcs for PinnedBase {
     ) -> Result<String> {
         self.inner.save_work(ws_id, base, project_dir, ws_dir, include_working_copy)
     }
-    fn forget_workspace(&self, ws_id: &str, project_dir: &Path, ws_dir: &Path) -> Result<()> {
-        self.inner.forget_workspace(ws_id, project_dir, ws_dir)
+    fn forget_target(&self, project_dir: &Path, ws_dir: &Path) -> Result<Option<String>> {
+        self.inner.forget_target(project_dir, ws_dir)
+    }
+    fn forget_workspace(&self, project_dir: &Path, target: &str) -> Result<()> {
+        self.inner.forget_workspace(project_dir, target)
     }
     fn stranded_work(
         &self,

@@ -139,7 +139,6 @@ fn copy_builtin(
     never_copy: &[String],
 ) -> Result<Vec<SkipHit>> {
     let listed = enumerate_gitignored_files(project_dir)?;
-    announce_left_out(never_copy, &listed);
     let mut copy_plan = plan::build(project_dir, &listed, entries, extra_copy, never_copy);
     seal::keep_inside(ws_dir, &mut copy_plan);
     if !copy_plan.kept_files.is_empty() || !copy_plan.clone_dirs.is_empty() {
@@ -148,8 +147,9 @@ fn copy_builtin(
         }
         let cancelled = AtomicBool::new(false);
         let silent = AtomicBool::new(false);
-        execute_plan(project_dir, ws_dir, &copy_plan, &cancelled, &silent, entries);
+        execute_plan(project_dir, ws_dir, &copy_plan, &cancelled, &silent, &walked(entries, never_copy));
     }
+    announce_left_out(never_copy, &listed, ws_dir);
     if !copy_plan.skipped.is_empty() {
         let (count, bytes) = plan::measure_skipped(project_dir, &copy_plan.skipped);
         if count > 0 {
@@ -176,8 +176,15 @@ fn covered(path: &str, entries: &[Entry]) -> bool {
     entries.iter().any(|entry| skip_copy::covers(&entry.path, path))
 }
 
-fn announce_left_out(names: &[String], paths: &[String]) {
-    for name in crate::nocopy::left_out(names, paths) {
+/// The paths the copy walks around: the user's skips and the repository's refusals, so a
+/// cloned folder is entered, not cloned whole, when either lies beneath it.
+fn walked(entries: &[Entry], never_copy: &[String]) -> Vec<Entry> {
+    let refused = never_copy.iter().map(|path| Entry { path: path.clone(), from_flag: false });
+    entries.iter().cloned().chain(refused).collect()
+}
+
+fn announce_left_out(names: &[String], paths: &[String], ws_dir: &Path) {
+    for name in crate::nocopy::left_out(names, paths, ws_dir) {
         eprintln!("{}", crate::nocopy::refusal_line(name));
     }
 }
@@ -941,21 +948,22 @@ mod tests {
         assert!(!stderr.contains("Cloning 3") && !stderr.contains("Cloned 3"), "{stderr}");
     }
 
-    /// An ignored directory that is not a dependency tree and not configuration
-    /// stays behind. There is no size cap: a cap large enough for `node_modules`
-    /// would still admit a transcript dump, and build output is already excluded.
+    /// A named folder deep inside a tree that is copied whole still stays behind.
     #[test]
-    fn teardown0_transcripts_are_not_copied() {
+    fn a_named_folder_inside_a_copied_tree_stays_behind() {
         let tmp = tempfile::tempdir().unwrap();
-        let project = repo(tmp.path(), "transcripts/\n");
-        write(&project.join("transcripts/session.jsonl"), "private\n");
+        let project = repo(tmp.path(), "node_modules/\n");
+        write(&project.join("node_modules/pkg/index.js"), "pkg\n");
+        write(&project.join("node_modules/pkg/private/session.jsonl"), "private\n");
+        write(&project.join(".workon-nocopy"), "node_modules/pkg/private\n");
         let (_hold, ws) = copied(&project, &[]);
-        assert!(!ws.join("transcripts").exists(), "an ignored transcript directory is not copied");
+        assert!(ws.join("node_modules/pkg/index.js").is_file(), "the rest of the tree is copied");
+        assert!(!ws.join("node_modules/pkg/private").exists(), "the named folder is not");
     }
 
     /// A repository names folders that are never copied, ahead of the allowlist.
     #[test]
-    fn teardown0_nocopy_leaves_the_named_folder() {
+    fn nocopy_leaves_the_named_folder() {
         const CHILD: &str = "WORKON_TEST_NOCOPY_LINE";
         if std::env::var_os(CHILD).is_some() {
             let (project, ws) = child_copy_paths();
@@ -969,8 +977,7 @@ mod tests {
         write(&project.join(".workon-nocopy"), "node_modules\n");
         let ws = tmp.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
-        let stderr =
-            captured_notice("copy_ignored::tests::teardown0_nocopy_leaves_the_named_folder", CHILD, &project, &ws);
+        let stderr = captured_notice("copy_ignored::tests::nocopy_leaves_the_named_folder", CHILD, &project, &ws);
         assert!(!ws.join("node_modules").exists(), "the named folder stays behind: {stderr}");
         assert_eq!(std::fs::read_to_string(ws.join(".env")).unwrap(), "KEY=1\n");
         assert!(stderr.contains("Left out node_modules (named in .workon-nocopy)"), "{stderr}");
@@ -978,7 +985,7 @@ mod tests {
 
     /// `.worktreeinclude` cannot override a folder the repository refused.
     #[test]
-    fn teardown0_include_cannot_override_nocopy() {
+    fn include_cannot_override_nocopy() {
         let tmp = tempfile::tempdir().unwrap();
         let project = repo(tmp.path(), "node_modules/\n");
         write(&project.join("node_modules/pkg/index.js"), "pkg\n");
@@ -990,7 +997,7 @@ mod tests {
 
     /// A never-copy file that cannot be understood copies nothing.
     #[test]
-    fn teardown0_bad_nocopy_copies_nothing() {
+    fn bad_nocopy_copies_nothing() {
         let tmp = tempfile::tempdir().unwrap();
         let project = repo(tmp.path(), ".env\n");
         write(&project.join(".env"), "KEY=1\n");
