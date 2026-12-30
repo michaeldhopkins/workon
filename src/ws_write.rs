@@ -23,11 +23,17 @@ pub(crate) fn write(ws_dir: &Path, path: &Path, bytes: &[u8], new_mode: u32) -> 
         .parent()
         .filter(|parent| lies_within(ws_dir, parent))
         .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "its folder leads outside the workspace"))?;
-    let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
-    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(new_mode));
+    let builder = {
+        let mut builder = tempfile::Builder::new();
+        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(new_mode));
+        builder
+    };
     #[cfg(not(unix))]
-    let _ = new_mode;
+    let builder = {
+        let _ = new_mode;
+        tempfile::Builder::new()
+    };
     let mut file = builder.tempfile_in(parent)?;
     file.write_all(bytes)?;
     if let Ok(before) = std::fs::metadata(path)
