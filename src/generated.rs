@@ -265,6 +265,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_record_that_is_a_link_is_never_updated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        write_meta(&real, &WorkspaceMeta::default()).unwrap();
+        std::os::unix::fs::symlink(real.join(WORKON_JSON), tmp.path().join(WORKON_JSON)).unwrap();
+        let refused = read_modifiable_meta(tmp.path()).err().map(|err| err.to_string());
+        assert!(refused.is_some_and(|message| message.contains("not a regular file")));
+    }
+
+    #[test]
     fn a_missing_record_can_be_started_and_an_unreachable_one_cannot() {
         let tmp = tempfile::tempdir().unwrap();
         assert!(read_modifiable_meta(tmp.path()).is_ok());
