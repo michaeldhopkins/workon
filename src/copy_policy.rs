@@ -635,7 +635,7 @@ mod tests {
             let never = vec![name.clone()];
             let got = classify(
                 &rel,
-                &[name.clone()],
+                std::slice::from_ref(&name),
                 &[],
                 &never,
                 no_manifest,
