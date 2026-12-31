@@ -131,6 +131,34 @@ fn a_local_remote_is_not_somewhere_else() {
     assert_eq!(listed(&world, &proj, &second), Value::Null);
 }
 
+#[test]
+fn an_address_that_leads_back_here_is_not_somewhere_else() {
+    let here = [
+        "ssh://localhost/srv/r",
+        "ssh://me@[::1]:22/srv/r",
+        "git@127.0.0.1:r",
+        "https://Sub.LocalHost./r",
+        "git://127.1/r",
+        "ssh://0.0.0.0/r",
+    ];
+    for url in here {
+        let (world, proj, dir) = git_folder();
+        let clone = cloned(&world, &proj, &dir);
+        world.git(&clone, &["remote", "set-url", "origin", url]);
+        assert_eq!(listed(&world, &proj, &dir), Value::Null, "{url}");
+    }
+}
+
+#[test]
+fn an_address_rewritten_to_a_folder_here_is_not_somewhere_else() {
+    for rewrite in ["url./srv/.insteadOf", "url./srv/.pushInsteadOf"] {
+        let (world, proj, dir) = git_folder();
+        cloned(&world, &proj, &dir);
+        world.git(&proj, &["config", "--global", rewrite, "https://example.invalid/"]);
+        assert_eq!(listed(&world, &proj, &dir), Value::Null, "{rewrite}");
+    }
+}
+
 /// A clean clone at `vendor/lib` of a repository that says it is on another machine.
 fn cloned(world: &World, proj: &Path, dir: &Path) -> PathBuf {
     let clone = super::ignored::vendored(world, proj, dir);

@@ -2,6 +2,7 @@
 //! "it does". Its own configuration never gets to run anything: files are compared from a
 //! throwaway git directory.
 
+use std::net::IpAddr;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -106,15 +107,39 @@ fn is_gits_own_setting(key: &str) -> bool {
         || (key.starts_with("branch.") && OF_A_BRANCH.iter().any(|end| key.ends_with(end)))
 }
 
+/// Whether `host` names this machine, or cannot be told not to. A name that only the
+/// machine's own lookups turn into this one is not seen.
+fn is_this_machine(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    // A number not written the usual way still reaches what it spells.
+    let numbers = host.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.');
+    match host.parse::<IpAddr>() {
+        Ok(address) => address.to_canonical().is_loopback() || address.is_unspecified(),
+        Err(_) => numbers || host == "localhost" || host.ends_with(".localhost") || host.contains('%'),
+    }
+}
+
+/// The host of `user@host:port/…`, with or without its brackets.
+fn host_of(address: &str) -> &str {
+    let authority = address.split('/').next().unwrap_or_default();
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    match host.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or_default(),
+        None => host.split(':').next().unwrap_or_default(),
+    }
+}
+
 /// A remote on another machine, whose remote-tracking refs are taken at their word.
 fn is_network(url: &str) -> bool {
-    match url.split_once("://") {
-        Some((scheme, _)) => matches!(scheme, "https" | "http" | "ssh" | "git"),
+    let address = match url.split_once("://") {
+        Some((scheme, address)) => matches!(scheme, "https" | "http" | "ssh" | "git").then_some(address),
         // `helper::path` hands the address to a program, which may read a local folder.
         None => url
             .split_once(':')
-            .is_some_and(|(host, rest)| host.len() > 1 && !host.contains('/') && !rest.starts_with(':')),
-    }
+            .is_some_and(|(host, rest)| host.len() > 1 && !host.contains('/') && !rest.starts_with(':'))
+            .then_some(url),
+    };
+    address.is_some_and(|address| !is_this_machine(host_of(address)))
 }
 
 fn check(repository: &Path) -> Result<bool> {
@@ -146,7 +171,8 @@ fn check(repository: &Path) -> Result<bool> {
     if !git(&["config", "--local", "--name-only", "--list"])?.lines().all(is_gits_own_setting) {
         return Ok(false);
     }
-    let remotes = git(&["config", "--local", "--get-regexp", r"^remote\..*\.url$"])?;
+    // As git would use them: `insteadOf` and `pushInsteadOf` applied.
+    let remotes = git(&["remote", "-v"])?;
     let refs = git(&["for-each-ref", "--format=%(refname) %(objecttype) %(objectname)"])?;
     let refs: Vec<(&str, &str, &str)> = refs
         .lines()
@@ -157,12 +183,15 @@ fn check(repository: &Path) -> Result<bool> {
         .collect();
     // Only another machine counts: a folder here may be the next one removed.
     let mut elsewhere = Vec::new();
+    if remotes.is_empty() {
+        return Ok(false);
+    }
     for line in remotes.lines() {
-        let (key, url) = line.split_once(' ').context("an unreadable remote")?;
+        let (name, rest) = line.split_once('\t').context("an unreadable remote")?;
+        let (url, _) = rest.rsplit_once(" (").context("an unreadable remote")?;
         if !is_network(url) {
             return Ok(false);
         }
-        let name = key.trim_start_matches("remote.").trim_end_matches(".url");
         elsewhere.push(format!("refs/remotes/{name}/"));
     }
     // A tracking ref left by a remote that is no longer named says nothing about where it was.
