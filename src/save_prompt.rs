@@ -1,5 +1,6 @@
 //! Teardown's single decision gate for unsaved work, and its default-yes prompt.
 
+use std::cell::Cell;
 use std::path::Path;
 
 use anyhow::Result;
@@ -7,6 +8,7 @@ use anyhow::Result;
 pub(crate) use crate::evaluate::evaluate_workspace;
 use crate::kept::Moved;
 use crate::predestroy::Gate;
+use crate::removal::Stamp;
 use crate::teardown_words::{
     file_lines, kept_footer, not_saved_line, print_asking_again, print_kept_large_files, print_too_large,
     print_unsaved_banner, should_save,
@@ -37,6 +39,16 @@ pub(crate) struct TeardownTarget<'a> {
     pub base: Option<&'a str>,
     pub project_dir: &'a Path,
     pub ws_dir: &'a Path,
+    /// Set each time the folder is about to be read, for [`crate::removal::Plan::read_from`].
+    pub read_from: &'a Cell<Option<Stamp>>,
+}
+
+/// Note that the folder is about to be read.
+fn mark(target: &TeardownTarget<'_>, ws_display: &str) -> std::result::Result<(), SaveVerdict> {
+    let stamp = crate::removal::stamp(target.ws_dir)
+        .map_err(|err| unknown_err(ws_display, "cannot save workspace", err))?;
+    target.read_from.set(Some(stamp));
+    Ok(())
 }
 
 /// Outcome of the single teardown unsaved-work decision. Only `Saved` and
@@ -279,6 +291,7 @@ where
         print_unsaved_banner(&work);
         print_too_large(&work);
         let save_it = ask_save(target.ws_id).map_err(|err| unknown_err(ws_display, "cannot save workspace", err))?;
+        mark(target, ws_display)?;
         let rechecked = inspect_unsaved(target, vcs, is_ignored_generated, true)?;
         if rechecked == work {
             return Ok((save_it, work));
@@ -321,12 +334,13 @@ where
         return Ok(SaveVerdict::NothingToLose);
     }
 
-    let mut work = inspect_unsaved(target, vcs, &is_ignored_generated, true)?;
     if matches!(gate, Gate::Hook(_)) {
+        // Recorded first for the hook to see; what a passing hook creates is read after it.
+        inspect_unsaved(target, vcs, &is_ignored_generated, true)?;
         run_gate(gate, target)?;
-        // Re-record and re-check in case a passing before-destroy hook created files.
-        work = inspect_unsaved(target, vcs, &is_ignored_generated, true)?;
     }
+    mark(target, &ws_display)?;
+    let mut work = inspect_unsaved(target, vcs, &is_ignored_generated, true)?;
 
     crate::nested::must_hold_none(target.ws_dir)
         .map_err(|why| unknown_err(&ws_display, "cannot save workspace", why))?;
@@ -543,7 +557,7 @@ mod tests {
     fn resolve_unsaved_work_fails_closed_and_verifies_post_save() {
         let dir = Path::new("ws-test");
         // Missing base (.workon.json absent or unreadable) still checks VCS and fails closed.
-        let no_base = TeardownTarget { ws_id: "ws-1", base: None, project_dir: dir, ws_dir: dir };
+        let no_base = TeardownTarget { ws_id: "ws-1", base: None, project_dir: dir, ws_dir: dir, read_from: &Cell::new(None) };
         let vcs_err = StubVcs::new(Some("boom"), None, vec![Ok(WorkspaceFacts::default())], vec![Ok(vec![])]);
         assert_eq!(
             resolve_unsaved_work(&no_base, &SaveMode::Save, &vcs_err, &Gate::Open),
@@ -556,7 +570,7 @@ mod tests {
             SaveVerdict::NothingToLose
         );
 
-        let with_base = TeardownTarget { ws_id: "ws-1", base: Some("abc"), project_dir: dir, ws_dir: dir };
+        let with_base = TeardownTarget { ws_id: "ws-1", base: Some("abc"), project_dir: dir, ws_dir: dir, read_from: &Cell::new(None) };
         let rec_vcs = StubVcs::new(Some("line1\nline2"), None, vec![Ok(WorkspaceFacts::default())], vec![Ok(vec![])]);
         assert_eq!(
             resolve_unsaved_work(&with_base, &SaveMode::Save, &rec_vcs, &Gate::Open),
@@ -626,7 +640,7 @@ mod tests {
     #[test]
     fn resolve_unsaved_work_detects_prompt_decline_and_sanitizes_summary() {
         let dir = Path::new("ws-test");
-        let with_base = TeardownTarget { ws_id: "ws-1", base: Some("abc"), project_dir: dir, ws_dir: dir };
+        let with_base = TeardownTarget { ws_id: "ws-1", base: Some("abc"), project_dir: dir, ws_dir: dir, read_from: &Cell::new(None) };
 
         // Prompt declined on an unchanged workspace -> NothingToLose; race on decline -> Unknown.
         let clean_prompt = StubVcs::new(
@@ -684,7 +698,7 @@ mod tests {
     #[test]
     fn resolve_unsaved_work_rejects_state_mismatch_and_state_error() {
         let dir = Path::new("ws-test");
-        let with_base = TeardownTarget { ws_id: "ws-1", base: Some("abc"), project_dir: dir, ws_dir: dir };
+        let with_base = TeardownTarget { ws_id: "ws-1", base: Some("abc"), project_dir: dir, ws_dir: dir, read_from: &Cell::new(None) };
         let state_err = StubVcs::new(None, None, vec![Ok(WorkspaceFacts::default())], vec![Ok(vec![])])
             .with_states(vec![Err(anyhow::anyhow!("unreadable file"))]);
         assert_eq!(
@@ -722,7 +736,7 @@ mod tests {
     #[test]
     fn a_change_while_asking_asks_again_and_saves_what_is_there_then() {
         let dir = Path::new("ws-test");
-        let with_base = TeardownTarget { ws_id: "ws-1", base: Some("abc"), project_dir: dir, ws_dir: dir };
+        let with_base = TeardownTarget { ws_id: "ws-1", base: Some("abc"), project_dir: dir, ws_dir: dir, read_from: &Cell::new(None) };
         let late = || Ok(status_facts(&["first.txt", "late.txt"]));
         let one_change = StubVcs::new(
             None,
@@ -748,7 +762,7 @@ mod tests {
     #[test]
     fn resolve_unsaved_work_saves_unbranched_commit() {
         let dir = Path::new("ws-test");
-        let with_base = TeardownTarget { ws_id: "ws-1", base: Some("abc"), project_dir: dir, ws_dir: dir };
+        let with_base = TeardownTarget { ws_id: "ws-1", base: Some("abc"), project_dir: dir, ws_dir: dir, read_from: &Cell::new(None) };
         let commit_only = StubVcs::new(
             None,
             None,
@@ -765,7 +779,7 @@ mod tests {
     fn resolve_unsaved_work_recovers_base_when_workon_json_was_edited_to_invalid_json() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join(crate::generated::WORKON_JSON), "// user note\n").unwrap();
-        let target = TeardownTarget { ws_id: "ws-1", base: None, project_dir: tmp.path(), ws_dir: tmp.path() };
+        let target = TeardownTarget { ws_id: "ws-1", base: None, project_dir: tmp.path(), ws_dir: tmp.path(), read_from: &Cell::new(None) };
         let dirty_meta = StubVcs::new(
             None,
             None,
@@ -783,7 +797,7 @@ mod tests {
     #[test]
     fn vanished_files_end_the_questions_except_at_the_last_one() {
         let dir = Path::new("ws-test");
-        let target = TeardownTarget { ws_id: "ws-1", base: Some("abc"), project_dir: dir, ws_dir: dir };
+        let target = TeardownTarget { ws_id: "ws-1", base: Some("abc"), project_dir: dir, ws_dir: dir, read_from: &Cell::new(None) };
         let run = |looks: &[&[&str]]| {
             let facts = looks.iter().map(|paths| Ok(status_facts(paths))).collect();
             let vcs = StubVcs::new(None, None, facts, vec![Ok(vec![])]);

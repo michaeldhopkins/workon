@@ -2,6 +2,7 @@
 //! shim over these modules, and `examples/generate_assets.rs` reaches
 //! `cli::Cli` through here to render the man page and completion scripts.
 
+mod admin;
 pub mod agent;
 pub mod background;
 pub mod claude_trust;

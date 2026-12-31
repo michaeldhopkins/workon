@@ -67,10 +67,19 @@ fn remove_link(ws_dir: &Path, wt_git_dir: &Path) {
     let _ = std::fs::remove_dir_all(wt_git_dir);
 }
 
+/// Whether an admin directory can go with its folder. One that cannot stays, where
+/// `git worktree prune` finds it; `destroy` has kept the folder before this is reached.
+fn holds_nothing_else(admin: &Path) -> bool {
+    matches!(crate::admin::unclaimed(admin), Ok(None))
+}
+
 /// Drop `<common>/.git/worktrees/<name>` when the workspace goes away.
 pub(crate) fn remove_admin_dir(project_dir: &Path, name: &str) {
     if let Ok(git_dir) = crate::discover::git_common_dir(project_dir) {
-        let _ = std::fs::remove_dir_all(git_dir.join("worktrees").join(name));
+        let admin = git_dir.join("worktrees").join(name);
+        if holds_nothing_else(&admin) {
+            let _ = std::fs::remove_dir_all(admin);
+        }
     }
 }
 
@@ -79,6 +88,9 @@ pub(crate) fn remove_admin_dir(project_dir: &Path, name: &str) {
 pub(crate) fn remove_if_checkout_gone(admin: &Path) -> Result<()> {
     let checkout = std::fs::read_to_string(admin.join("gitdir")).ok();
     if checkout.is_some_and(|line| admin.join(line.trim_end_matches(['\r', '\n'])).exists()) {
+        return Ok(());
+    }
+    if !holds_nothing_else(admin) {
         return Ok(());
     }
     match std::fs::remove_dir_all(admin) {

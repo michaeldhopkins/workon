@@ -151,17 +151,39 @@ else one folder. `list` still lists every folder when jj cannot load one of the 
 
 `list` and `destroy` use one function, so they agree.
 
+## Everything that goes is claimed
+
+Removing a folder deletes its files and, for a git worktree, the directory git keeps for it.
+Each thing in them has one judge, and what none claims keeps the folder.
+
+- Tracked and untracked files: the count above.
+- Ignored files: the rules above.
+- A repository inside the folder, one with no working folder too: its own check. One
+  function says which directories are repositories, and the ignored-file walk leaves to the
+  check only what that function names.
+- The git admin directory: git's own files for the checkout. A submodule's repository
+  (`modules`), a ref or its log of the worktree's own, an unfinished rebase, another
+  worktree's directory whose checkout is still there, and anything git does not write there
+  read `nested-repo`, and `destroy` keeps the folder. DRAFT.
+
+The root's own `.jj` is jj's and is not looked at.
+
 ## Limits
 
 - Stashes are not counted.
 - Build output a tool neither marks nor documents as rebuilt from a manifest counts, so its
   folder is not 0 until the tool marks it or the project names it.
-- A file written between the last look at a folder and its move to `.deleting` is not seen.
+- DRAFT. A file written, or a directory moved in, once `destroy` has started reading the
+  folder keeps it. A directory that was changed and then moved in looks the same as one moved
+  in unchanged, and both keep it.
 - A repository below the folder gives `nested-repo` unless it has no `.jj`, stash, local change,
   ignored work, hook, linked worktree, submodule or LFS store; its `.git` holds only what git
   writes there, its `info/exclude` only comments and its configuration only git's own
   settings (a branch description is not one); every remote is on a network; and every branch
   and commit, reflog ones too, is on one. Remote-tracking refs are taken at their word.
+  DRAFT. An address is this machine when it is a loopback address or a name the hosts file
+  gives one, or this machine's hostname with or without `.local`. An SSH alias, or any other
+  name that only this machine's lookups turn back into it, is taken for another machine.
   Files put inside `objects`, `refs` or `logs` are not looked for. `destroy` keeps such a
   folder unless given `--no-save`.
 - A jj folder's git index, and refs that belong to one git worktree, are not looked at.

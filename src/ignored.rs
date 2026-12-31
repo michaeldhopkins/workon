@@ -256,7 +256,7 @@ pub(crate) fn lost(root: &Path, listed: &[String], known: Known<'_>, wanted: Wan
             if is_marked(&rel)
                 || path.join(".git").exists()
                 || path.join(".jj").exists()
-                || crate::nested::is_bare(&path)
+                || crate::nested::is_bare(&path)?
             {
                 continue;
             }

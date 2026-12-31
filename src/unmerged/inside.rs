@@ -107,15 +107,52 @@ fn is_gits_own_setting(key: &str) -> bool {
         || (key.starts_with("branch.") && OF_A_BRANCH.iter().any(|end| key.ends_with(end)))
 }
 
-/// Whether `host` names this machine, or cannot be told not to. A name that only the
-/// machine's own lookups turn into this one is not seen.
-fn is_this_machine(host: &str) -> bool {
+/// What loopback is called in the hosts files of macOS and the common Linux systems.
+const LOOPBACK: &[&str] = &[
+    "localhost",
+    "localhost.localdomain",
+    "localhost4",
+    "localhost4.localdomain4",
+    "localhost6",
+    "localhost6.localdomain6",
+    "ip6-localhost",
+    "ip6-loopback",
+];
+
+#[cfg(unix)]
+fn hostname() -> Option<String> {
+    let mut buffer = [0u8; 256];
+    // SAFETY: the buffer is writable for the length given.
+    let failed = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) };
+    let name = std::ffi::CStr::from_bytes_until_nul(&buffer).ok()?.to_str().ok()?;
+    (failed == 0 && !name.is_empty()).then(|| name.to_string())
+}
+
+#[cfg(not(unix))]
+fn hostname() -> Option<String> {
+    std::env::var("COMPUTERNAME").ok().filter(|name| !name.is_empty())
+}
+
+/// Whether `host` names this machine, whose hostname is `own`, or cannot be told not to. An
+/// SSH alias, or a name only the machine's own lookups turn into this one, is not seen.
+fn is_this_machine(host: &str, own: Option<&str>) -> bool {
+    let plain = |name: &str| {
+        let name = name.trim_end_matches('.').to_ascii_lowercase();
+        name.strip_suffix(".local").map(str::to_string).unwrap_or(name)
+    };
+    let Some(own) = own else { return true };
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     // A number not written the usual way still reaches what it spells.
     let numbers = host.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.');
     match host.parse::<IpAddr>() {
         Ok(address) => address.to_canonical().is_loopback() || address.is_unspecified(),
-        Err(_) => numbers || host == "localhost" || host.ends_with(".localhost") || host.contains('%'),
+        Err(_) => {
+            numbers
+                || LOOPBACK.contains(&host.as_str())
+                || host.ends_with(".localhost")
+                || host.contains('%')
+                || plain(&host) == plain(own)
+        }
     }
 }
 
@@ -140,7 +177,8 @@ fn is_network(url: &str) -> bool {
             .filter(|(host, rest)| host.len() > 1 && !host.contains('/') && !rest.starts_with(':'))
             .map(|(host, _)| host),
     };
-    address.is_some_and(|address| !is_this_machine(host_of(address)))
+    let own = hostname();
+    address.is_some_and(|address| !is_this_machine(host_of(address), own.as_deref()))
 }
 
 fn check(repository: &Path) -> Result<bool> {
@@ -245,4 +283,44 @@ fn check(repository: &Path) -> Result<bool> {
     }
     let lost = crate::ignored::lost(repository, &found.ignored, Known::Nothing, Wanted::First)?;
     Ok(lost.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_name_of_this_machine_is_known() {
+        let here = LOOPBACK.iter().copied().chain(["Studio", "studio.local", "STUDIO.LOCAL.", "a.localhost", "127.1"]);
+        for name in here {
+            assert!(is_this_machine(name, Some("Studio.local")), "{name}");
+            assert!(is_this_machine(name, Some("studio")), "{name}");
+        }
+        assert!(!is_this_machine("example.com", Some("studio")));
+        assert!(is_this_machine("example.com", None), "not knowing this machine's name");
+        let own = hostname().expect("a hostname");
+        assert!(!is_network(&format!("ssh://me@{own}/r")), "{own}");
+    }
+
+    #[test]
+    fn only_an_address_on_another_machine_is_elsewhere() {
+        for url in ["https://example.com/r", "git@example.com:r.git", "ssh://[2001:db8::1]:22/r"] {
+            assert!(is_network(url), "{url}");
+        }
+        let here = [
+            "/tmp/r",
+            "../r",
+            "file:///tmp/r",
+            "file://example.com/r",
+            "helper::/tmp/r",
+            "ext::sh -c x",
+            "https://%6cocalhost/r",
+            "git@%31:r",
+            "ssh://ip6-localhost/r",
+            "localhost.localdomain:r",
+        ];
+        for url in here {
+            assert!(!is_network(url), "{url}");
+        }
+    }
 }

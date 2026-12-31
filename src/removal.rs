@@ -47,6 +47,9 @@ pub(crate) struct Plan {
     /// What [`Vcs::forget_target`] found while the folder was still there.
     pub(crate) forget: Option<String>,
     pub(crate) resources: Vec<Resource>,
+    /// From before the folder's files were read, so one written while they were is newer.
+    #[serde(default)]
+    pub(crate) read_from: Option<Stamp>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -233,7 +236,10 @@ impl Removal {
     /// recorded. By change time where there is one: `mv` and `cp -p` keep the old
     /// modification time. Nothing is excused here, whatever it is called or where it is.
     pub(crate) fn written_since(&self) -> Result<Option<PathBuf>> {
-        let recorded = changed_at(&std::fs::metadata(&self.path)?)?;
+        let recorded = match self.record.plan.read_from {
+            Some(stamp) => stamp,
+            None => changed_at(&std::fs::metadata(&self.path)?)?,
+        };
         let moved = &self.record.moved;
         let mut folders = vec![moved.clone()];
         while let Some(folder) = folders.pop() {
@@ -250,6 +256,9 @@ impl Removal {
                     // The repository's own bookkeeping is not the user's work.
                     if folder == *moved && (path.ends_with(".jj") || path.ends_with(".git")) {
                         continue;
+                    }
+                    if newer && arrived(&meta) {
+                        return Ok(Some(path));
                     }
                     folders.push(path);
                 } else if newer {
@@ -279,13 +288,40 @@ impl Removal {
 }
 
 #[cfg(unix)]
-fn changed_at(meta: &std::fs::Metadata) -> std::io::Result<(i64, i64)> {
+pub(crate) type Stamp = (i64, i64);
+#[cfg(not(unix))]
+pub(crate) type Stamp = std::time::SystemTime;
+
+/// Now, as the file system holding `folder` stamps a change. The process clock can run ahead
+/// of it.
+pub(crate) fn stamp(folder: &Path) -> Result<Stamp> {
+    let beside = folder.parent().context("the workspace folder has no parent")?;
+    let file =
+        tempfile::NamedTempFile::new_in(beside).with_context(|| format!("cannot write in {}", beside.display()))?;
+    Ok(changed_at(&file.as_file().metadata()?)?)
+}
+
+/// Whether a directory was itself moved or altered, as against only its entries: adding and
+/// removing those sets both its times alike.
+#[cfg(unix)]
+fn arrived(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (meta.mtime(), meta.mtime_nsec()) != (meta.ctime(), meta.ctime_nsec())
+}
+
+#[cfg(not(unix))]
+fn arrived(_: &std::fs::Metadata) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn changed_at(meta: &std::fs::Metadata) -> std::io::Result<Stamp> {
     use std::os::unix::fs::MetadataExt;
     Ok((meta.ctime(), meta.ctime_nsec()))
 }
 
 #[cfg(not(unix))]
-fn changed_at(meta: &std::fs::Metadata) -> std::io::Result<std::time::SystemTime> {
+fn changed_at(meta: &std::fs::Metadata) -> std::io::Result<Stamp> {
     meta.modified()
 }
 
@@ -406,6 +442,7 @@ mod tests {
                 folder: folder.clone(),
                 forget: None,
                 resources: Vec::new(),
+                read_from: None,
             };
             let removal = Removal::begin(plan).unwrap();
             removal.move_aside().unwrap();
@@ -415,5 +452,56 @@ mod tests {
             std::fs::write(&written, "after").unwrap();
             assert_eq!(removal.written_since().unwrap(), Some(written), "{name}");
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod reference_time {
+    use super::*;
+
+    /// A removal whose folder was read at the returned moment and changed by `after`.
+    fn newer(after: impl Fn(&Path, &Path)) -> Option<PathBuf> {
+        let parent = tempfile::tempdir().unwrap();
+        let folder = parent.path().join("ws");
+        let elsewhere = parent.path().join("elsewhere");
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::create_dir_all(elsewhere.join("in")).unwrap();
+        std::fs::write(folder.join("sub/a"), "a").unwrap();
+        std::fs::write(folder.join("sub/b"), "b").unwrap();
+        std::fs::write(elsewhere.join("in/old"), "old").unwrap();
+        let tick = std::time::Duration::from_millis(20);
+        std::thread::sleep(tick);
+        let read_from = Some(stamp(&folder).unwrap());
+        std::thread::sleep(tick);
+        after(&folder, &elsewhere);
+        let plan = Plan {
+            ws_id: "ws".into(),
+            name: None,
+            project: parent.path().join("proj"),
+            folder: folder.clone(),
+            forget: None,
+            resources: Vec::new(),
+            read_from,
+        };
+        let removal = Removal::begin(plan).unwrap();
+        removal.move_aside().unwrap();
+        let found = removal.written_since().unwrap();
+        found.map(|path| path.strip_prefix(&removal.record.moved).unwrap().to_path_buf())
+    }
+
+    #[test]
+    fn what_changed_while_the_folder_was_read_is_newer() {
+        let edited = newer(|folder, _| std::fs::write(folder.join("sub/a"), "edited").unwrap());
+        assert_eq!(edited, Some(PathBuf::from("sub/a")));
+        let moved_in = newer(|folder, elsewhere| std::fs::rename(elsewhere.join("in"), folder.join("in")).unwrap());
+        assert_eq!(moved_in, Some(PathBuf::from("in")));
+    }
+
+    #[test]
+    fn a_directory_that_only_lost_a_file_is_not() {
+        let taken = newer(|folder, elsewhere| {
+            std::fs::rename(folder.join("sub/a"), elsewhere.join("a")).unwrap();
+        });
+        assert_eq!(taken, None);
     }
 }

@@ -408,5 +408,6 @@ fn a_jj_project_without_a_git_directory_beside_it_is_read_too() {
 
 mod excuses;
 mod ignored;
+mod keeps;
 mod losses;
 mod trunks;

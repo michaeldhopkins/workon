@@ -2,6 +2,7 @@
 //! repository is gone, and ignored files that no save holds. Sentences marked DRAFT await
 //! the owner's wording.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -10,7 +11,7 @@ use crate::generated::read_meta;
 use crate::ignored::{Known, Wanted};
 use crate::kept::Moved;
 use crate::predestroy::Gate;
-use crate::removal::{Plan, Removal};
+use crate::removal::{Plan, Removal, Stamp};
 use crate::teardown_words::kept_footer;
 use crate::vcs::record::sanitize_single_line;
 use crate::workspace::Workspace;
@@ -28,11 +29,17 @@ fn named(files: &[String]) -> String {
 
 /// Whether jj has forgotten the workspace and removing it loses nothing, so there is nothing
 /// to save. One that would lose something is an error naming it.
-pub(crate) fn forgotten_without_work(ws: &Workspace, ws_dir: &Path, gate: &Gate) -> Result<bool> {
+pub(crate) fn forgotten_without_work(
+    ws: &Workspace,
+    ws_dir: &Path,
+    gate: &Gate,
+    read_from: &Cell<Option<Stamp>>,
+) -> Result<bool> {
     if !crate::unmerged::is_forgotten(ws_dir, &ws.project_dir).unwrap_or(false) {
         return Ok(false);
     }
     gate.check(&ws.project_dir, ws_dir)?;
+    read_from.set(Some(crate::removal::stamp(ws_dir)?));
     let folder = ws_dir.to_path_buf();
     let count = crate::unmerged::count(std::slice::from_ref(&folder)).remove(&folder);
     if count == Some(Ok(0)) {
@@ -95,6 +102,7 @@ pub(crate) fn remove_gone(dir: &Path, repository: &Path, no_save: bool) -> Resul
     let name = dir.file_name().and_then(|name| name.to_str()).context("the folder has no name")?;
     let gate = Gate::load()?;
     gate.check(repository, dir)?;
+    let read_from = Some(crate::removal::stamp(dir)?);
     if !no_save {
         let top = std::fs::read_dir(dir)?
             .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
@@ -118,6 +126,7 @@ pub(crate) fn remove_gone(dir: &Path, repository: &Path, no_save: bool) -> Resul
         folder: dir.to_path_buf(),
         forget: None,
         resources: read_meta(dir).resources_or_legacy(),
+        read_from,
     })?;
     if let Err(err) = removal.move_aside() {
         removal.discard();

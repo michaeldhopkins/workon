@@ -3,6 +3,7 @@
 
 use crate::destroy_report::DestroyReport;
 use crate::unmerged::Count;
+use std::cell::Cell;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
@@ -13,7 +14,7 @@ use crate::generated::read_meta;
 use crate::mux;
 use crate::predestroy::Gate;
 use crate::registered::{self, TokenLookup};
-use crate::removal::{self, Pending, Plan, Removal};
+use crate::removal::{self, Pending, Plan, Removal, Stamp};
 use crate::save_prompt::{resolve_unsaved_work, SaveMode, TeardownTarget};
 use crate::teardown_words::shell_word;
 use crate::vcs::record::sanitize_single_line;
@@ -59,11 +60,17 @@ pub(crate) fn teardown_detailed(
     gate: &Gate,
 ) -> std::result::Result<TeardownOutcome, TeardownFailure> {
     let ws_dir = std::fs::canonicalize(&ws.ws_dir).unwrap_or_else(|_| ws.ws_dir.clone());
-    let target =
-        TeardownTarget { ws_id: &ws.ws_id, base: ws.base.as_deref(), project_dir: &ws.project_dir, ws_dir: &ws_dir };
+    let read_from = Cell::new(None);
+    let target = TeardownTarget {
+        ws_id: &ws.ws_id,
+        base: ws.base.as_deref(),
+        project_dir: &ws.project_dir,
+        ws_dir: &ws_dir,
+        read_from: &read_from,
+    };
     let failed = |err: anyhow::Error| TeardownFailure { reason: err.to_string(), saved: Vec::new(), err };
     let keeps = save.preserves_work();
-    let forgotten = keeps && crate::leftover::forgotten_without_work(ws, &ws_dir, gate).map_err(failed)?;
+    let forgotten = keeps && crate::leftover::forgotten_without_work(ws, &ws_dir, gate, &read_from).map_err(failed)?;
     let (saved, mut kept) = if forgotten {
         (Vec::new(), Vec::new())
     } else {
@@ -80,7 +87,7 @@ pub(crate) fn teardown_detailed(
             Err(err) => return Err(TeardownFailure { reason: err.to_string(), saved, err }),
         }
     }
-    match remove_saved(ws, &ws_dir, session_id, vcs, keeps) {
+    match remove_saved(ws, &ws_dir, session_id, vcs, keeps.then(|| read_from.get())) {
         Ok(dropped) => Ok(TeardownOutcome { saved, dropped, kept }),
         Err(err) => Err(TeardownFailure { reason: err.to_string(), saved, err }),
     }
@@ -94,7 +101,7 @@ fn remove_saved(
     ws_dir: &Path,
     session_id: Option<&str>,
     vcs: &dyn Vcs,
-    keeps: bool,
+    keeps: Option<Option<Stamp>>,
 ) -> Result<Vec<String>> {
     let meta_resources = read_meta(ws_dir).resources_or_legacy();
     let plan = Plan {
@@ -104,6 +111,7 @@ fn remove_saved(
         folder: ws_dir.to_path_buf(),
         forget: vcs.forget_target(&ws.project_dir, ws_dir)?,
         resources: if meta_resources.is_empty() { ws.resources.clone() } else { meta_resources },
+        read_from: keeps.flatten(),
     };
     crate::emit!("");
     crate::emit!("Cleaning up workspace {}...", sanitize_single_line(&ws.ws_id));
@@ -125,7 +133,7 @@ fn remove_saved(
         };
     }
     let dropped = removal.drop_databases();
-    if keeps {
+    if keeps.is_some() {
         removal.hold_newer()?;
     }
     removal.delete(false)?;
