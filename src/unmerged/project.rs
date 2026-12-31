@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use vcs_runner::RunError;
 
 use super::history::is_commit_id;
@@ -14,7 +14,7 @@ use super::unknown::Unknown;
 use crate::vcs::trunk;
 
 /// The name, root and working-copy commit of every jj workspace.
-const HEADS_TEMPLATE: &str = r#"self.name() ++ "\0" ++ if(root, stringify(root).escape_json(), "null") ++ "\0" ++ self.target().commit_id() ++ "\0""#;
+const HEADS_TEMPLATE: &str = r#"stringify(self.name()).escape_json() ++ "\0" ++ if(root, stringify(root).escape_json(), "null") ++ "\0" ++ self.target().commit_id() ++ "\0""#;
 
 const LINE_TEMPLATE: &str = r#"commit_id ++ " " ++ conflict ++ "\n""#;
 
@@ -61,7 +61,7 @@ impl trunk::Queries for Reading<'_> {
 
 /// The git directory holding the repository's commits. jj names its own, which need not
 /// be a `.git` beside the project.
-fn common_dir(project: &Path) -> Result<PathBuf> {
+pub(super) fn common_dir(project: &Path) -> Result<PathBuf> {
     let store = project.join(".jj").join("repo").join("store");
     if !store.is_dir() {
         return crate::discover::git_common_dir(project);
@@ -127,9 +127,11 @@ pub(super) fn workspaces(project: &Path, operation: Option<&str>) -> Result<Vec<
         if !is_commit_id(head) {
             continue;
         }
+        // `name()` alone quotes a name that holds a space; what is compared with it is raw.
+        let name = serde_json::from_str::<String>(name).context("an unreadable workspace name")?;
         let root = serde_json::from_str::<Option<String>>(root).ok().flatten();
         let root = root.map(|root| crate::registered::canonical(Path::new(&root)));
-        found.push(Workspace { name: name.to_string(), root, head: head.to_string() });
+        found.push(Workspace { name, root, head: head.to_string() });
     }
     Ok(found)
 }
@@ -140,7 +142,7 @@ fn visible_heads(project: &Path) -> Result<Vec<String>> {
     Ok(out.lines().filter(|line| is_commit_id(line)).map(String::from).collect())
 }
 
-fn excludes_file(common: &Path) -> Result<Option<String>> {
+pub(super) fn excludes_file(common: &Path) -> Result<Option<String>> {
     let cmd = reader::git(common, &["--git-dir", ".", "config", "--path", "--get", "core.excludesFile"]);
     match reader::run(cmd, reader::LIMIT) {
         Ok(out) => {

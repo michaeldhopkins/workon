@@ -6,22 +6,26 @@
 
 mod folder;
 mod history;
+mod inside;
 mod judge;
 mod judged;
 mod oplog;
+mod orphan;
 mod project;
 mod reader;
 mod reflog;
 mod unknown;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::Result;
 
 use self::folder::Folder;
+pub(crate) use self::inside::loses_nothing;
 use self::judged::Judged;
+pub(crate) use self::orphan::{contents, ignored_work, is_forgotten, made_at_create};
 use self::project::Project;
 use self::unknown::reason;
 use crate::parallel::par_map;
@@ -33,6 +37,9 @@ struct Repository {
     project: Project,
     judged: Judged,
     folders: Vec<(PathBuf, Result<Folder, &'static str>)>,
+    /// As they were before anything was read.
+    operations: BTreeSet<std::ffi::OsString>,
+    since: Option<SystemTime>,
 }
 
 /// When the folder was made, by the file jj wrote as it added the workspace.
@@ -40,16 +47,24 @@ fn made(dir: &Path) -> Option<SystemTime> {
     std::fs::metadata(dir.join(".jj").join("repo")).and_then(|meta| meta.created()).ok()
 }
 
+/// The operations jj is at: it changes with every operation recorded.
+fn operations(dir: &Path) -> BTreeSet<std::ffi::OsString> {
+    let heads = std::fs::read_dir(dir.join(".jj").join("repo").join("op_heads").join("heads"));
+    heads.into_iter().flatten().flatten().map(|entry| entry.file_name()).collect()
+}
+
 /// The repository at `dir` with each of `asked`, opened or not. `asked` pairs the caller's
 /// path with the canonical one.
 fn read(dir: &Path, asked: &[(PathBuf, PathBuf)]) -> Result<Repository> {
     let jj = asked.iter().filter(|(_, dir)| dir.join(".jj").is_dir());
     let since: Option<Vec<SystemTime>> = jj.map(|(_, dir)| made(dir)).collect();
-    let project = Project::load(dir, since.and_then(|times| times.into_iter().min()))?;
+    let operations = operations(dir);
+    let since = since.and_then(|times| times.into_iter().min());
+    let project = Project::load(dir, since)?;
     let folders = par_map(asked, |(key, dir)| (key.clone(), Folder::open(dir, &project).map_err(|err| reason(&err))));
     let opened = folders.iter().filter_map(|(_, folder)| folder.as_ref().ok());
     let judged = judged::judge(&project, opened)?;
-    Ok(Repository { project, judged, folders })
+    Ok(Repository { project, judged, folders, operations, since })
 }
 
 /// The number for each of `dirs`, or why it could not be told.
@@ -80,5 +95,20 @@ pub(crate) fn count(dirs: &[PathBuf]) -> BTreeMap<PathBuf, Count> {
         folder.count(&repository.project, &repository.judged).map_err(|err| reason(&err))
     });
     counts.extend(readable.iter().zip(numbers).map(|((_, (key, _)), number)| (key.clone(), number)));
+    for ((owner, _), repository) in owned.iter().zip(&repositories) {
+        let Ok(repository) = repository else { continue };
+        if operations(owner) == repository.operations {
+            continue;
+        }
+        // Something was recorded while the folders were judged; theirs may have moved.
+        let after = Project::load(owner, repository.since);
+        for (key, folder) in &repository.folders {
+            if let Ok(folder) = folder
+                && !after.as_ref().is_ok_and(|after| folder.stands(&repository.project, after))
+            {
+                counts.insert(key.clone(), Err("changed"));
+            }
+        }
+    }
     counts
 }

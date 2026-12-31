@@ -134,11 +134,16 @@ impl Sandbox {
         })
     }
 
-    /// The paths in `folder` that differ from the commit this sandbox's `HEAD` names,
-    /// ignored files aside. Every file's content is read: the index is new, so it has no
-    /// timestamps to trust.
-    pub(super) fn changed_paths(&self, folder: &Path, excludes: Option<&str>) -> Result<Vec<String>> {
-        self.git_text(&["read-tree", "HEAD"], None)?;
+    /// Fill the new index from the commit `HEAD` names.
+    pub(super) fn read_head(&self) -> Result<()> {
+        self.git_text(&["read-tree", "HEAD"], None).map(drop)
+    }
+
+    /// The paths in `folder` that differ from the commit this sandbox's `HEAD` names, and
+    /// its ignored files and wholly ignored directories, from one walk. Every file's content
+    /// is read: the index is new, so it has no timestamps to trust.
+    pub(super) fn status(&self, folder: &Path, excludes: Option<&str>) -> Result<Status> {
+        self.read_head()?;
         let excludes = excludes.map(|path| format!("core.excludesFile={path}"));
         let mut args = vec!["-c", "core.autocrlf=false", "-c", "core.precomposeunicode=true", "-c", "core.bare=false"];
         if let Some(excludes) = excludes.as_deref() {
@@ -150,6 +155,7 @@ impl Sandbox {
             "-z",
             "--no-renames",
             "--untracked-files=all",
+            "--ignored=matching",
             "--ignore-submodules=none",
         ]);
         let cmd = self.git(&args).in_dir(folder).env("GIT_WORK_TREE", folder);
@@ -159,8 +165,20 @@ impl Sandbox {
             return Err(anyhow::Error::new(Unknown("unreadable")).context(flatten_stderr(&out.stderr)));
         }
         let listed = String::from_utf8(out.stdout).map_err(|_| anyhow!("a changed path is not utf-8"))?;
-        Ok(listed.split('\0').filter_map(|entry| entry.get(3..)).map(String::from).collect())
+        let mut status = Status::default();
+        for entry in listed.split('\0') {
+            let Some(path) = entry.get(3..) else { continue };
+            let into = if entry.starts_with("!!") { &mut status.ignored } else { &mut status.changed };
+            into.push(path.to_string());
+        }
+        Ok(status)
     }
+}
+
+#[derive(Default)]
+pub(super) struct Status {
+    pub(super) changed: Vec<String>,
+    pub(super) ignored: Vec<String>,
 }
 
 /// A line naming each object and its size, its bytes, a newline. A missing one has no size.

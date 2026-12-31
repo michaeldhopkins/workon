@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.37.0] - 2026-12-30
+
+### Features
+
+- A gitignored file that exists only in the folder is work: `unmerged` is not 0, and `destroy` moves it to `~/.worktrees/.kept/`. Files a tool can be shown to make again (build output, caches, generated projects and bindings, compiled code, test databases), files still the same as the project's copy, and files unchanged since `create` copied them in or setup made them are not.
+- A repository inside a folder no longer keeps it when everything in that repository is on its remote. A bare repository inside is noticed.
+- A folder jj has forgotten, or whose repository is gone, is removed when that loses nothing, and is otherwise kept with its files named.
+
+### Fixes
+
+- `unmerged` is `changed` when jj records a commit in a folder while it is being judged.
+- Finishing a stopped removal keeps files moved in with an old modification time, runs the `before-destroy` hook, and keeps the record when the folder cannot be put back. A file written while the repository forgets a workspace is not deleted. An unreadable removal record is named, and one naming a folder outside `.deleting/` is not followed.
+
 ## [0.36.1] - 2026-12-30
 
 ### Fixes

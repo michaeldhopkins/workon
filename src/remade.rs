@@ -1,0 +1,395 @@
+//! What shows, on any machine, that a tool could write an ignored file or directory again.
+//! Each rule rests on something the tool itself leaves behind. What none of them shows is
+//! taken for a person's work.
+
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::Path;
+
+use crate::copy_policy::dependency_tree_root;
+
+/// Directories whose contents a build or a run writes again. Scratch and notes folders are
+/// left out on purpose: a person writes there.
+const OUTPUT: &[&str] = &[
+    "target",
+    "build",
+    ".build",
+    "dist",
+    "DerivedData",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".gradle",
+    "tmp",
+    "temp",
+    "cache",
+    "log",
+    "logs",
+    "coverage",
+    "mutants.out",
+    "mutants.out.old",
+];
+
+/// As much of a file as a rule reads to find a tool's signature.
+const HEAD: u64 = 64 * 1024;
+
+fn head(path: &Path, limit: u64) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let regular = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file());
+    if regular && std::fs::File::open(path).and_then(|file| file.take(limit).read_to_end(&mut bytes)).is_err() {
+        bytes.clear();
+    }
+    bytes
+}
+
+fn text(path: &Path) -> String {
+    String::from_utf8_lossy(&head(path, HEAD)).into_owned()
+}
+
+/// A `.gitignore` a tool wrote into its own directory: it ignores everything, itself
+/// included, and says that it was made by a program. A person's own `*` says neither.
+fn ignores_itself(dir: &Path) -> bool {
+    let rules = text(&dir.join(".gitignore"));
+    let mut patterns = rules.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#'));
+    let said = rules.lines().filter(|line| line.starts_with('#')).any(|line| {
+        let line = line.to_ascii_lowercase();
+        line.contains("created") && line.contains("automatically")
+    });
+    said && patterns.next() == Some("*") && patterns.next().is_none()
+}
+
+/// A project `XcodeGen` or Tuist writes from a manifest beside it.
+fn has_manifest_for_xcode(beside: &Path) -> bool {
+    text(&beside.join("project.yml")).contains("targets:")
+        || text(&beside.join("Project.swift")).contains("ProjectDescription")
+        || text(&beside.join("Workspace.swift")).contains("ProjectDescription")
+}
+
+/// Whether the directory `rel` below `root` holds only what can be made again.
+pub(crate) fn directory(root: &Path, rel: &str) -> bool {
+    let (above, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+    let dir = root.join(rel);
+    let beside = root.join(above);
+    let extension = Path::new(name).extension().and_then(|end| end.to_str());
+    // Terraform's downloads, but not a state file beside them.
+    if OUTPUT.contains(&name)
+        || name.ends_with(".cache")
+        || (name.starts_with('.') && (name.ends_with("-cache") || name.ends_with("_cache")))
+        || matches!(rel.rsplit_once(".terraform/"), Some((_, "providers" | "modules")))
+    {
+        return true;
+    }
+    let manifest = |prefix: &str, names: &[&'static str]| names.iter().any(|n| root.join(prefix).join(n).is_file());
+    if dependency_tree_root(rel, manifest).is_some() {
+        return true;
+    }
+    // Laravel's compiled views and the like.
+    let laravel = ["views", "cache", "sessions", "testing"].iter().any(|kind| {
+        rel.strip_suffix(&format!("storage/framework/{kind}"))
+            .is_some_and(|app| root.join(app).join("artisan").is_file())
+    });
+    laravel
+        || head(&dir.join("CACHEDIR.TAG"), 43) == b"Signature: 8a477f597d28d172789f06886806bc55"
+        || ignores_itself(&dir)
+        // Xcode's derived data, wherever it was told to put it.
+        || text(&dir.join("info.plist")).contains("<key>WorkspacePath</key>")
+        || (extension == Some("xcframework") && text(&dir.join("Info.plist")).contains("<string>XFWK</string>"))
+        || (matches!(extension, Some("xcodeproj" | "xcworkspace")) && has_manifest_for_xcode(&beside))
+        || (name == "Derived" && has_manifest_for_xcode(&beside))
+        // mdBook's default build directory.
+        || (name == "book" && beside.join("book.toml").is_file())
+}
+
+/// Whether a source file says in a comment at its top that a program wrote it.
+fn says_generated(path: &Path) -> bool {
+    let source = path.extension().and_then(|end| end.to_str()).is_some_and(|end| {
+        matches!(end, "swift" | "h" | "m" | "c" | "cpp" | "rs" | "ts" | "tsx" | "js" | "kt" | "java" | "go" | "rb")
+            || matches!(end, "php" | "py" | "modulemap")
+    });
+    source && text(path).lines().take(8).any(says_it_of_itself)
+}
+
+/// A comment that opens by saying its file was generated. The same words further into a
+/// sentence are as likely a person's, writing about what their code generates.
+fn says_it_of_itself(line: &str) -> bool {
+    const OPENINGS: &[&str] = &[
+        "@generated",
+        "autogenerated by",
+        "auto-generated by",
+        "automatically generated by",
+        "generated using ",
+        "this file was autogenerated",
+        "this file is autogenerated",
+        "this file was auto-generated",
+        "this file is auto-generated",
+        "this file was automatically generated",
+        "this file is automatically generated",
+    ];
+    let line = line.trim_start();
+    let Some(said) = ["//", "/*", "*", "#"].iter().find_map(|start| line.strip_prefix(start)) else {
+        return false;
+    };
+    let said = said.trim_start_matches(['/', '*', '!', ' ']).to_ascii_lowercase();
+    OPENINGS.iter().any(|opening| said.starts_with(opening))
+        || (said.starts_with("code generated") && said.contains("do not edit"))
+}
+
+/// A module map with no words of its own, naming only headers a program wrote.
+fn maps_generated_headers(path: &Path) -> bool {
+    if path.extension().and_then(|end| end.to_str()) != Some("modulemap") {
+        return false;
+    }
+    let map = text(path);
+    let mut headers = 0;
+    for line in map.lines().map(str::trim).filter(|line| !line.is_empty() && *line != "}") {
+        if let Some(header) = line.strip_prefix("header \"").and_then(|rest| rest.strip_suffix('"')) {
+            if !says_generated(&path.with_file_name(header)) {
+                return false;
+            }
+            headers += 1;
+        } else if !["module ", "framework module ", "export ", "use "].iter().any(|word| line.starts_with(word)) {
+            return false;
+        }
+    }
+    headers > 0
+}
+
+/// Compiled machine code, which nobody writes by hand: ELF, Mach-O, or an archive of them.
+fn is_machine_code(start: &[u8]) -> bool {
+    const MAGIC: &[&[u8]] = &[
+        b"\x7fELF",
+        b"\xfe\xed\xfa\xce",
+        b"\xfe\xed\xfa\xcf",
+        b"\xce\xfa\xed\xfe",
+        b"\xcf\xfa\xed\xfe",
+        b"\xca\xfe\xba\xbe",
+        b"!<arch>\n",
+    ];
+    MAGIC.iter().any(|magic| start.starts_with(magic))
+}
+
+/// An app archive or its symbols, by the first entry of the zip.
+fn is_app_package(name: &str, start: &[u8]) -> bool {
+    let Some(length) = start.get(26..28).map(|bytes| usize::from(u16::from_le_bytes([bytes[0], bytes[1]]))) else {
+        return false;
+    };
+    let Some(first) = start.get(30..30 + length).filter(|_| start.starts_with(b"PK\x03\x04")) else {
+        return false;
+    };
+    let first = String::from_utf8_lossy(first);
+    let extension = Path::new(name).extension().and_then(|end| end.to_str());
+    (extension == Some("ipa") && first.starts_with("Payload/"))
+        || (name.ends_with(".dSYM.zip") && first.contains(".dSYM/"))
+}
+
+/// `yaml` less its `<%= ... %>` tags: Rails names a parallel run's databases with one.
+fn without_erb(yaml: &str) -> String {
+    let mut parts = yaml.split("<%");
+    let first = parts.next().unwrap_or_default().to_string();
+    parts.fold(first, |text, part| text + part.split_once("%>").map_or("", |(_, after)| after))
+}
+
+/// A database Rails makes for its tests: one the app's `config/database.yml` names.
+fn is_test_database(root: &Path, rel: &str) -> bool {
+    let mut parts = rel.rsplitn(3, '/');
+    let (Some(name), Some(folder)) = (parts.next(), parts.next()) else { return false };
+    let app = root.join(parts.next().unwrap_or_default());
+    let Some((stem, _)) = name.split_once(".sqlite3") else { return false };
+    matches!(folder, "storage" | "db")
+        && stem.starts_with("test")
+        && without_erb(&text(&app.join("config/database.yml"))).contains(&format!("{folder}/{stem}.sqlite3"))
+}
+
+/// Whether `dir` below `root` is one target's inputs in a cargo-fuzz corpus.
+fn is_fuzz_corpus(root: &Path, dir: &str) -> bool {
+    let parts: Vec<&str> = dir.split('/').collect();
+    let [above @ .., "corpus", _target] = parts.as_slice() else { return false };
+    text(&root.join(above.join("/")).join("Cargo.toml")).contains("cargo-fuzz = true")
+}
+
+/// libFuzzer names an input by the hash of what it holds. A seed somebody named is theirs.
+fn is_hash_name(name: &str) -> bool {
+    name.len() == 40 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// What one walk has already found out about the directories below `root`: many files share
+/// one, and a fuzz corpus holds tens of thousands.
+pub(crate) struct Judge<'a> {
+    root: &'a Path,
+    output: HashMap<String, bool>,
+    corpus: HashMap<String, bool>,
+}
+
+impl<'a> Judge<'a> {
+    pub(crate) fn new(root: &'a Path) -> Self {
+        Self { root, output: HashMap::new(), corpus: HashMap::new() }
+    }
+
+    /// [`directory`], asked once for each.
+    pub(crate) fn directory(&mut self, rel: &str) -> bool {
+        if let Some(known) = self.output.get(rel) {
+            return *known;
+        }
+        let answer = directory(self.root, rel);
+        self.output.insert(rel.to_string(), answer);
+        answer
+    }
+
+    /// Whether the file `rel` can be made again, by what it is or where it is.
+    pub(crate) fn file(&mut self, rel: &str) -> bool {
+        let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+        if is_hash_name(name) {
+            let root = self.root;
+            if *self.corpus.entry(dir.to_string()).or_insert_with(|| is_fuzz_corpus(root, dir)) {
+                return true;
+            }
+        }
+        file(self.root, rel)
+    }
+}
+
+/// The two files fastlane writes beside its `Fastfile` on every run.
+fn is_fastlane_output(path: &Path, name: &str) -> bool {
+    path.with_file_name("Fastfile").is_file()
+        && match name {
+            "report.xml" => text(path).contains("<testsuite name=\"fastlane.lanes\""),
+            "README.md" => text(path).starts_with("fastlane documentation"),
+            _ => false,
+        }
+}
+
+/// The rules that ask about one file at a time.
+fn file(root: &Path, rel: &str) -> bool {
+    let path = root.join(rel);
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    let extension = Path::new(name).extension().and_then(|end| end.to_str());
+    if name == ".DS_Store" || matches!(extension, Some("cache" | "pyc")) {
+        return true;
+    }
+    let start = head(&path, 512);
+    is_machine_code(&start)
+        || is_app_package(name, &start)
+        || says_generated(&path)
+        || maps_generated_headers(&path)
+        || is_test_database(root, rel)
+        || is_fastlane_output(&path, name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        for (rel, contents) in files {
+            let path = root.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn a_directory_is_output_only_with_what_shows_it() {
+        let cases = [
+            ("mine", ".gitignore", "# Created by pytest automatically.\n*\n"),
+            ("derived", "info.plist", "<key>WorkspacePath</key>"),
+            ("a.xcframework", "Info.plist", "<string>XFWK</string>"),
+            ("A.xcodeproj", "../project.yml", "targets:\n"),
+            ("Derived", "../Project.swift", "import ProjectDescription\n"),
+            ("book", "../book.toml", ""),
+            ("storage/framework/views", "../../../artisan", ""),
+            ("x", "CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n"),
+        ];
+        for (dir, evidence, contents) in cases {
+            let root = folder(&[]);
+            let at = root.path().join("app").join(dir);
+            std::fs::create_dir_all(&at).unwrap();
+            let rel = format!("app/{dir}");
+            assert!(!directory(root.path(), &rel), "{dir} without evidence");
+            std::fs::write(at.join(evidence), contents).unwrap();
+            assert!(directory(root.path(), &rel), "{dir} with {evidence}");
+        }
+    }
+
+    #[test]
+    fn a_persons_own_gitignore_does_not_make_their_notes_output() {
+        for rules in ["*\n", "# my notes\n*\n", "# Created by me\n*\n", "# Created automatically\n*\n!keep\n", ""] {
+            let root = folder(&[(".scratch/.gitignore", rules)]);
+            assert!(!directory(root.path(), ".scratch"), "{rules:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_is_remade_only_with_what_shows_it() {
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        let input = format!("fuzz/corpus/parse/{hash}");
+        let root = folder(&[
+            ("gen/a.swift", "// This file was autogenerated by some tool.\n"),
+            ("gen/a.h", "// Automatically generated by a tool.\n"),
+            ("gen/module.modulemap", "module a {\n    header \"a.h\"\n    export *\n}\n"),
+            ("bin/tool", "\x7fELF\x02\x01"),
+            ("fuzz/Cargo.toml", "cargo-fuzz = true\n"),
+            (&input, "x"),
+            ("config/database.yml", "test:\n  database: storage/test<%= ENV[\"N\"] %>.sqlite3\n"),
+            ("storage/test.sqlite3", ""),
+            ("storage/test.sqlite3_2", ""),
+            ("fastlane/Fastfile", ""),
+            ("fastlane/report.xml", "<testsuite name=\"fastlane.lanes\">"),
+            ("fastlane/README.md", "fastlane documentation\n"),
+        ]);
+        for rel in [
+            "gen/a.swift",
+            "gen/a.h",
+            "gen/module.modulemap",
+            "bin/tool",
+            &input,
+            "storage/test.sqlite3",
+            "storage/test.sqlite3_2",
+            "fastlane/report.xml",
+            "fastlane/README.md",
+        ] {
+            assert!(Judge::new(root.path()).file(rel), "{rel}");
+        }
+    }
+
+    #[test]
+    fn what_only_looks_like_it_stays_work() {
+        let root = folder(&[
+            ("notes.md", "# This note was automatically generated by hand\n"),
+            ("a.swift", "let words = \"autogenerated\"\n"),
+            ("writer.py", "# Writes the table that is automatically generated each night\n"),
+            ("query.rb", "# Data generated using the export below, then fixed by hand\n"),
+            ("module.modulemap", "module a {\n    header \"mine.h\"\n}\n"),
+            ("mine.h", "int mine;\n"),
+            ("fuzz/Cargo.toml", "cargo-fuzz = true\n"),
+            ("fuzz/corpus/parse/seed-mine", "x"),
+            ("config/database.yml", "production:\n  database: storage/production.sqlite3\n"),
+            ("storage/production.sqlite3", ""),
+            ("storage/test-results-i-kept.sqlite3", ""),
+            ("docs/README.md", "fastlane documentation\n"),
+            ("state.db", "SQLite format 3\0"),
+            ("terraform.tfstate", "{}"),
+        ]);
+        for rel in [
+            "notes.md",
+            "a.swift",
+            "writer.py",
+            "query.rb",
+            "module.modulemap",
+            "mine.h",
+            "fuzz/corpus/parse/seed-mine",
+            "storage/production.sqlite3",
+            "storage/test-results-i-kept.sqlite3",
+            "docs/README.md",
+            "state.db",
+            "terraform.tfstate",
+        ] {
+            assert!(!Judge::new(root.path()).file(rel), "{rel}");
+        }
+    }
+}

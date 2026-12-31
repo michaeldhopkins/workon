@@ -4,9 +4,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 
-use super::{discard_files, error_line, errors_path, failure_lines, is_idle, records_under, reference_to};
+use super::{
+    discard_files, error_line, errors_path, failure_lines, is_idle, records_under, reference_to, unreadable_under,
+};
 use super::{Pending, Record};
 use crate::discover::{self, WsRef};
+use crate::teardown_words::shell_word;
 use crate::vcs::record::sanitize_single_line;
 
 fn resolved(path: &Path) -> PathBuf {
@@ -24,7 +27,7 @@ fn resolved(path: &Path) -> PathBuf {
 
 /// Whether a live workspace answers to `token`, which then wins over a removal's nickname.
 fn names_a_live_workspace(token: &str) -> bool {
-    matches!(crate::registered::lookup_token(token), Ok(crate::registered::TokenLookup::Found(path)) if path.is_dir())
+    !matches!(crate::registered::lookup_token(token), Ok(crate::registered::TokenLookup::NotFound))
 }
 
 /// The removal `reference` names, if one is under way. A removal whose workspace path is
@@ -66,11 +69,39 @@ pub(crate) fn find(reference: Option<&str>) -> Result<Option<Pending>> {
         })
         .collect();
     if hits.len() > 1 {
-        let listed: Vec<String> =
-            hits.iter().map(|hit| format!("workon destroy {}", reference_to(&hit.record))).collect();
+        // By the moved folders: two of them may share the workspace path, which names neither.
+        let listed: Vec<String> = hits
+            .iter()
+            .map(|hit| format!("workon destroy {}", shell_word(&hit.record.moved.display().to_string())))
+            .collect();
         bail!("more than one unfinished removal matches; run one of:\n  {}", listed.join("\n  "));
     }
+    if let (true, WsRef::Path(path)) = (hits.is_empty(), &classified) {
+        let path = resolved(path);
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        let record = parents
+            .iter()
+            .flat_map(|parent| unreadable_under(parent))
+            .find(|record| !path.exists() && record.file_stem().is_some_and(|stem| stem == name));
+        if let Some(record) = record {
+            bail!("{}", unreadable_line(&record));
+        }
+    }
     Ok(hits.pop())
+}
+
+/// DRAFT wording.
+fn unreadable_line(record: &Path) -> String {
+    format!(
+        "cannot read the removal record {}, so nothing was removed; its files may be under {}",
+        sanitize_single_line(&record.display().to_string()),
+        sanitize_single_line(
+            &record
+                .parent()
+                .and_then(Path::parent)
+                .map_or_else(String::new, |parent| { parent.join(discover::DELETING_DIR).display().to_string() })
+        )
+    )
 }
 
 /// Say which removals under the workspaces folder did not finish. With `tidy`, also drop
@@ -79,6 +110,9 @@ pub fn report_unfinished(tidy: bool) {
     let Ok(root) = discover::worktrees_dir() else {
         return;
     };
+    for record in unreadable_under(&root) {
+        crate::emit!("{}", unreadable_line(&record));
+    }
     for Pending { path, record } in records_under(&root) {
         if !is_idle(&path) {
             continue;

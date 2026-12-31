@@ -124,11 +124,11 @@ fn a_repository_anywhere_inside_the_folder_leaves_no_number() {
 }
 
 #[test]
-fn ignored_plain_files_are_not_work() {
+fn ignored_plain_files_are_work() {
     let Some(f) = with_ignored_and_tracked() else { return };
     std::fs::create_dir_all(f.dir.join("secret")).unwrap();
     std::fs::write(f.dir.join("secret/notes.txt"), "notes").unwrap();
-    assert_eq!(f.unmerged(), 0);
+    assert_eq!(f.unmerged(), 1);
 }
 
 #[test]

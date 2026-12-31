@@ -1708,6 +1708,7 @@ fn destroy_that_saves_does_not_register_a_forgotten_workspace_again() {
     let dir = repo.world.worktrees().join("proj-feature");
     repo.add(&dir, "proj-feature");
     jj_in(&repo.world, &repo.proj, &["workspace", "forget", "proj-feature"]);
+    std::fs::write(dir.join("only-here.txt"), "x").unwrap();
 
     repo.world.workon(&repo.proj).args(["destroy", dir.to_str().unwrap()]).assert().failure();
 

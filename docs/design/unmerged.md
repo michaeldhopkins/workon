@@ -9,8 +9,25 @@ When it is `null`, `unmerged_unknown` carries one word saying why; with a number
 
 A 0 means that removing this folder loses nothing, not that all its work is on the trunk:
 work split, squashed or copied elsewhere in the repository reads 0 while a commit of it is
-still off the trunk, and survives the removal there. Ignored plain files are the exception:
-they are not looked at, and a 0 says nothing about them.
+still off the trunk, and survives the removal there.
+
+## Ignored files
+
+DRAFT. An ignored file is uncommitted work unless something on disk shows that a tool can
+make it again, or that it exists elsewhere. No file is excused for its name alone on one
+machine; each rule rests on what a tool leaves behind.
+
+| Shown by | What is not work |
+|---|---|
+| a directory name a build or a run owns | `target`, `build`, `.build`, `dist`, `DerivedData`, `node_modules`, virtual environments, `tmp`, `log`, caches (also `*.cache` and hidden `*-cache` directories), Terraform's downloads, an installed dependency tree |
+| the tool's own mark in the directory | a `CACHEDIR.TAG`; a `.gitignore` whose one pattern is `*` and which says a program created it; an `info.plist` with Xcode's `WorkspacePath`; an XCFramework's `Info.plist` |
+| the manifest beside it | the project and `Derived` folder XcodeGen or Tuist writes; mdBook's `book`; Laravel's compiled views, cache, sessions; a test database `config/database.yml` names; hash-named inputs in a cargo-fuzz corpus; fastlane's report and README |
+| the file itself | `.pyc`, `*.cache`, `.DS_Store`; compiled machine code; an `.ipa` or zipped dSYM; a source file whose header says a program generated it, and a module map naming only such headers |
+| a copy | identical to the project's; or unchanged since `create` copied it in or setup made it (`made` in `.workon.json`, by hash); a file workon generated and nobody edited |
+
+Scratch and notes folders are not build output, and a `*` somebody wrote into their own
+`.gitignore` excuses nothing. Links are not work. `destroy` moves ignored work to
+`~/.worktrees/.kept/`.
 
 ## What is counted
 
@@ -104,8 +121,8 @@ else one folder. `list` still lists every folder when jj cannot load one of the 
 | `registered-twice` | jj registers more than one workspace at this path |
 | `git-link` | the git link names another repository, or a worktree's is gone |
 | `mid-operation` | part way through a rebase, merge, cherry-pick or revert |
-| `nested-repo` | another repository is inside the folder, ignored or tracked |
-| `changed` | git's `HEAD` or reflog changed while the folder was judged |
+| `nested-repo` | a repository inside the folder could lose something |
+| `changed` | git's `HEAD` or reflog changed, or jj recorded a commit for it, while judged |
 | `missing-commit` | the checked-out commit is not in the repository |
 | `history-unread` | jj's operation store, or the reflog, could not be read or understood; a git worktree has no reflog |
 | `too-many` | more than 5000 commits above the trunk |
@@ -121,9 +138,13 @@ else one folder. `list` still lists every folder when jj cannot load one of the 
 ## Limits
 
 - Stashes are not counted.
-- Ignored plain files are not work here.
-- A `.git` or `.jj` anywhere below the folder's own gives `nested-repo`, and `destroy` keeps
-  the folder unless given `--no-save`. A bare repository, which has neither, is not noticed.
+- A generated file that no rule above can show to be generated counts, so its folder is not 0.
+  A folder made before `made` was recorded has only the other rules.
+- A repository below the folder gives `nested-repo` unless it has no `.jj`, stash, local change,
+  ignored work, hook, linked worktree, submodule or LFS store, every branch has a remote one and
+  every commit, reflog ones too, is on a remote. Remote-tracking refs of a network remote are
+  taken at their word. `destroy` keeps
+  such a folder unless given `--no-save`.
 - A jj folder's git index, and refs that belong to one git worktree, are not looked at.
 - A git worktree's earlier commits are only as old as its reflog.
 - Comparing files reads all of them, so a listing of many large folders takes as long as

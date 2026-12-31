@@ -233,7 +233,7 @@ fn a_merge_driver_in_the_repository_takes_no_part() {
 }
 
 #[test]
-fn ignored_files_are_not_work() {
+fn ignored_files_that_exist_only_here_are_work() {
     let Some(f) = Folder::new() else { return };
     std::fs::create_dir_all(f.repo.proj.join(".git/info")).unwrap();
     std::fs::write(f.repo.proj.join(".git/info/exclude"), "secret\n").unwrap();
@@ -242,7 +242,10 @@ fn ignored_files_are_not_work() {
     f.repo.world.git(&f.repo.proj, &["config", "core.excludesFile", global.to_str().unwrap()]);
     f.write("secret", "s");
     f.write("scratch", "s");
-    assert_eq!(f.unmerged(), 0);
+    assert_eq!(f.unmerged(), 1);
+    std::fs::write(f.repo.proj.join("secret"), "s").unwrap();
+    std::fs::write(f.repo.proj.join("scratch"), "s").unwrap();
+    assert_eq!(f.unmerged(), 0, "copies of the project's");
 }
 
 #[test]
@@ -403,5 +406,6 @@ fn a_jj_project_without_a_git_directory_beside_it_is_read_too() {
     assert_eq!(listed(&world, &proj, &dir), 1);
 }
 
+mod ignored;
 mod losses;
 mod trunks;

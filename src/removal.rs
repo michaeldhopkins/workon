@@ -9,10 +9,10 @@
 //! covered by an earlier save. Anything unsure keeps the folder.
 //!
 //! States, and what makes each:
-//! - recorded ([`Removal::begin`]): the folder is where it was; the next `destroy` starts over.
-//! - moved ([`Removal::move_aside`]): under `.deleting`; the repository forgetting it, its
-//!   databases and the delete remain. [`Removal::restore`] goes back if forgetting fails.
-//! - gone ([`Removal::delete`]): the delete removes the folder, then the record.
+//! - recorded (`Removal::begin`): the folder is where it was; the next `destroy` starts over.
+//! - moved (`Removal::move_aside`): under `.deleting`; the repository forgetting it, its
+//!   databases and the delete remain. `Removal::restore` goes back if forgetting fails.
+//! - gone (`Removal::delete`): the delete removes the folder, then the record.
 //!
 //! Whoever is working on a removal holds a lock on its record, which the delete shell
 //! inherits, so "still running" is never guessed.
@@ -25,6 +25,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::discover;
+use crate::predestroy::Gate;
 use crate::provision::Resource;
 use crate::teardown_words::{kept_footer, shell_word};
 use crate::vcs::record::sanitize_single_line;
@@ -99,6 +100,22 @@ fn in_folder<T>(folder: &Path, mut then: impl FnMut() -> std::io::Result<T>) -> 
     }
 }
 
+/// The record at `path`, unless it cannot be read or names a folder workon would not have.
+fn read_record(parent: &Path, path: &Path) -> Option<Record> {
+    let record: Record = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    (record.moved.parent() == Some(&parent.join(discover::DELETING_DIR))).then_some(record)
+}
+
+/// The records under `parent` that [`read_record`] refuses.
+fn unreadable_under(parent: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(parent.join(discover::REMOVALS_DIR)) else {
+        return Vec::new();
+    };
+    let paths = entries.flatten().map(|entry| entry.path());
+    let records = paths.filter(|path| path.extension().is_some_and(|ext| ext == "json"));
+    records.filter(|path| path.exists() && read_record(parent, path).is_none()).collect()
+}
+
 /// Every readable record in the records folder under `parent`.
 fn records_under(parent: &Path) -> Vec<Pending> {
     let Ok(entries) = std::fs::read_dir(parent.join(discover::REMOVALS_DIR)) else {
@@ -109,7 +126,7 @@ fn records_under(parent: &Path) -> Vec<Pending> {
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
         .filter_map(|path| {
-            let record = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+            let record = read_record(parent, &path)?;
             Some(Pending { path, record })
         })
         .collect();
@@ -175,7 +192,9 @@ impl Removal {
         } else {
             std::fs::rename(moved, &plan.folder)
         };
-        discard_files(&self.path);
+        if back.is_ok() {
+            discard_files(&self.path);
+        }
         back.with_context(|| format!("the files are now in {}", moved.display()))
     }
 
@@ -210,9 +229,11 @@ impl Removal {
             .collect()
     }
 
-    /// The first file in the moved folder written after this removal was recorded.
+    /// The first file or folder in the moved folder that changed after this removal was
+    /// recorded. By change time where there is one: `mv` and `cp -p` keep the old
+    /// modification time. Build output is not work.
     pub(crate) fn written_since(&self) -> Result<Option<PathBuf>> {
-        let recorded = std::fs::metadata(&self.path)?.modified()?;
+        let recorded = changed_at(&std::fs::metadata(&self.path)?)?;
         let moved = &self.record.moved;
         let mut folders = vec![moved.clone()];
         while let Some(folder) = folders.pop() {
@@ -224,13 +245,22 @@ impl Removal {
             for entry in entries {
                 let path = entry?.path();
                 let meta = path.symlink_metadata()?;
+                let newer = changed_at(&meta)? > recorded;
                 if meta.is_dir() {
                     // The repository's own bookkeeping is not the user's work.
-                    if !(folder == *moved && (path.ends_with(".jj") || path.ends_with(".git"))) {
-                        folders.push(path);
+                    if folder == *moved && (path.ends_with(".jj") || path.ends_with(".git")) {
+                        continue;
                     }
-                } else if meta.modified()? > recorded {
-                    return Ok(Some(path));
+                    folders.push(path);
+                } else if newer {
+                    let rel = path.strip_prefix(moved).ok().and_then(Path::to_str);
+                    let work = rel.map_or(Ok(true), |rel| {
+                        crate::ignored::lost(moved, &[rel.to_string()], None, crate::ignored::Wanted::First)
+                            .map(|lost| !lost.is_empty())
+                    })?;
+                    if work {
+                        return Ok(Some(path));
+                    }
                 }
             }
         }
@@ -255,6 +285,35 @@ impl Removal {
     }
 }
 
+#[cfg(unix)]
+fn changed_at(meta: &std::fs::Metadata) -> std::io::Result<(i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    Ok((meta.ctime(), meta.ctime_nsec()))
+}
+
+#[cfg(not(unix))]
+fn changed_at(meta: &std::fs::Metadata) -> std::io::Result<std::time::SystemTime> {
+    meta.modified()
+}
+
+impl Removal {
+    /// Keep the moved folder, and its record, when something in it changed after the save.
+    pub(crate) fn hold_newer(&self) -> Result<()> {
+        let reason = match self.written_since() {
+            Ok(None) => return Ok(()),
+            Ok(Some(file)) => format!(
+                "{} was written after workon saved this workspace, so it was kept.",
+                sanitize_single_line(&file.display().to_string())
+            ),
+            Err(err) => format!(
+                "cannot check for newer files, so the workspace was kept: {}",
+                sanitize_single_line(&format!("{err:#}"))
+            ),
+        };
+        bail!("{reason}\n{}", kept_footer(&self.record.moved, path_to(&self.record)))
+    }
+}
+
 impl Pending {
     pub(crate) fn ws_id(&self) -> &str {
         &self.record.plan.ws_id
@@ -272,6 +331,9 @@ impl Pending {
                 lock.lock()?;
             }
             Err(TryLockError::Error(err)) => return Err(err.into()),
+        }
+        if !self.path.exists() && self.record.plan.folder.symlink_metadata().is_ok() {
+            bail!("another removal of this workspace gave up, so it was kept; run destroy again");
         }
         Ok(self.path.exists().then_some(Removal { path: self.path, record: self.record, lock }))
     }
@@ -300,25 +362,16 @@ pub(crate) fn finish(pending: Pending, no_save: bool) -> Result<Option<Vec<Strin
         return Ok(None);
     };
     let Record { plan, moved } = &removal.record;
+    Gate::load()?.check(&plan.project, moved)?;
     if !no_save {
-        let kept = match removal.written_since() {
-            Ok(None) => None,
-            Ok(Some(file)) => Some(format!(
-                "{} was written after workon saved this workspace, so it was kept.",
-                sanitize_single_line(&file.display().to_string())
-            )),
-            Err(err) => Some(format!(
-                "cannot check for newer files, so the workspace was kept: {}",
-                sanitize_single_line(&format!("{err:#}"))
-            )),
-        };
-        if let Some(reason) = kept {
-            bail!("{reason}\n{}", kept_footer(moved, path_to(&removal.record)));
-        }
+        removal.hold_newer()?;
     }
     crate::emit!("Finishing the removal of workspace {}...", sanitize_single_line(&plan.ws_id));
     removal.forget_if_project_remains()?;
     let dropped = removal.drop_databases();
+    if !no_save {
+        removal.hold_newer()?;
+    }
     removal.delete(true)?;
     crate::emit!("Removed workspace directory");
     Ok(Some(dropped))

@@ -604,6 +604,7 @@ fn the_forget_commands_for_a_folder_registered_twice_work_as_typed() {
         let _ = std::fs::remove_dir_all(project.git_admin(&made));
         let dir = made.dir.to_str().expect("utf-8");
         jj_in(&project.world, &project.proj, &["workspace", "add", "--name", "again", "-r", "main", dir]);
+        std::fs::write(made.dir.join("notes.txt"), "only here\n").expect("a new file");
         let (ok, stderr) = project.destroy(&[dir]);
         assert!(!ok, "{stderr}");
         let commands: Vec<&str> = stderr.lines().filter_map(|line| line.strip_prefix("  jj -R ")).collect();
@@ -622,4 +623,122 @@ fn the_forget_commands_for_a_folder_registered_twice_work_as_typed() {
         }
         assert_removed_soon(&made.dir);
     }
+}
+
+#[test]
+fn a_file_moved_in_with_an_old_time_is_not_deleted_by_a_resumed_removal() {
+    for project in Project::both() {
+        let made = project.create("work");
+        stop_at(&project, &made, Stop::BeforeAnyFileIsDeleted);
+        let moved = moved_folder(&project);
+        let file = std::fs::File::create(moved.join("old-time.txt")).expect("a file");
+        file.set_modified(std::time::SystemTime::UNIX_EPOCH).expect("an old time");
+
+        let (ok, stderr) = project.destroy(&[&made.id]);
+
+        assert!(!ok, "{stderr}");
+        assert!(moved.join("old-time.txt").exists(), "{stderr}");
+    }
+}
+
+#[test]
+fn a_file_written_while_the_repository_forgets_is_not_deleted() {
+    let Some(project) = Project::jj() else { return };
+    let made = project.create("work");
+    let deleting = project.world.worktrees().join(".deleting");
+    let late = format!("for d in '{}'/*; do echo late > \"$d/late.txt\"; done", deleting.display());
+    project.at_forget(&late);
+
+    let (ok, stderr) = project.destroy(&[&made.id]);
+
+    assert!(!ok, "{stderr}");
+    assert!(moved_folder(&project).join("late.txt").exists(), "{stderr}");
+}
+
+#[test]
+fn a_failed_restore_keeps_the_record() {
+    let Some(project) = Project::jj() else { return };
+    let made = project.create("work");
+    let again = format!("mkdir -p '{}/log'; echo 'Error: forget failed' >&2; exit 1", made.dir.display());
+    project.at_forget(&again);
+
+    let (ok, stderr) = project.destroy(&[&made.id]);
+
+    assert!(!ok, "{stderr}");
+    let records = entries(&project.world.worktrees().join(".teardown"));
+    assert!(records.iter().any(|p| p.extension().is_some_and(|e| e == "json")), "{records:?}: {stderr}");
+}
+
+#[test]
+fn a_record_that_cannot_be_read_is_named_and_not_taken_as_gone() {
+    let project = Project::git();
+    let made = project.create("work");
+    stop_at(&project, &made, Stop::BeforeAnyFileIsDeleted);
+    let records = project.world.worktrees().join(".teardown");
+    for record in entries(&records).iter().filter(|p| p.extension().is_some_and(|e| e == "json")) {
+        std::fs::write(record, "{\"ws_id\":").expect("truncate");
+    }
+
+    let (ok, stderr) = project.destroy(&[made.dir.to_str().expect("utf-8")]);
+
+    assert!(!ok, "{stderr}");
+    assert!(stderr.contains(".teardown"), "{stderr}");
+}
+
+#[test]
+fn a_record_naming_a_folder_outside_deleting_is_not_followed() {
+    let project = Project::git();
+    let made = project.create("work");
+    stop_at(&project, &made, Stop::BeforeAnyFileIsDeleted);
+    let elsewhere = project.world.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).expect("a folder");
+    std::fs::write(elsewhere.join("keep"), "k").expect("a file");
+    let records = project.world.worktrees().join(".teardown");
+    for record in entries(&records).iter().filter(|p| p.extension().is_some_and(|e| e == "json")) {
+        let mut body: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(record).expect("read")).expect("json");
+        body["moved"] = serde_json::json!(elsewhere);
+        std::fs::write(record, body.to_string()).expect("write");
+    }
+
+    let (ok, stderr) = project.destroy(&[made.dir.to_str().expect("utf-8"), "--no-save"]);
+
+    assert!(!ok, "{stderr}");
+    assert!(elsewhere.join("keep").exists(), "{stderr}");
+}
+
+#[test]
+fn a_nickname_two_live_workspaces_share_does_not_reach_an_old_removal() {
+    let project = Project::git();
+    let old = project.create("fix");
+    stop_at(&project, &old, Stop::BeforeAnyFileIsDeleted);
+    let moved = moved_folder(&project);
+    let live = [project.create("fix"), project.create("fix")];
+
+    let (ok, stderr) = project.destroy(&["fix", "--no-save"]);
+
+    assert!(!ok, "{stderr}");
+    assert!(moved.exists() && live.iter().all(|made| made.dir.exists()), "{stderr}");
+}
+
+#[test]
+fn two_removals_of_one_folder_are_offered_as_two_different_commands() {
+    let project = Project::git();
+    let made = project.create("work");
+    stop_at(&project, &made, Stop::BeforeAnyFileIsDeleted);
+    let records = project.world.worktrees().join(".teardown");
+    let record = entries(&records).into_iter().find(|p| p.extension().is_some_and(|e| e == "json")).expect("a record");
+    let mut second: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record).expect("record")).expect("json");
+    let moved = project.world.worktrees().join(".deleting").join("second");
+    std::fs::create_dir(&moved).expect("a second folder");
+    second["moved"] = serde_json::json!(moved);
+    std::fs::write(records.join("second.json"), second.to_string()).expect("a second record");
+
+    let (ok, stderr) = project.destroy(&[made.dir.to_str().expect("utf-8")]);
+
+    assert!(!ok, "{stderr}");
+    let commands: std::collections::BTreeSet<&str> =
+        stderr.lines().filter(|line| line.trim_start().starts_with("workon destroy ")).collect();
+    assert_eq!(commands.len(), 2, "{stderr}");
 }

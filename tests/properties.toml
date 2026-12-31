@@ -155,6 +155,12 @@ owed = []
 [effectful]
 "src/divergence.rs" = "runs jj once per project to find divergent workspaces; quote_symbol, parse_workspace_names and ProjectDivergence::status have properties a_workspace_name_round_trips_through_quote_symbol, parse_workspace_names_round_trips_json_lines and project_divergence_status_scopes_listed_and_falls_back_for_unlisted"
 "src/destroy.rs" = "resolves and destroys workspaces, runs pre-destroy gate and teardown, and prints destroy reports"
+"src/destroy_report.rs" = "the shape of what destroy prints as JSON"
+"src/ignored.rs" = "walks a folder's ignored files and compares their contents with other copies"
+"src/leftover.rs" = "removes and keeps folders that cannot be saved"
+"src/remade.rs" = "reads what tools left on disk to show a file can be made again; example tests cover each rule"
+"src/unmerged/inside.rs" = "asks git about a repository inside a folder"
+"src/unmerged/orphan.rs" = "asks jj and git what a folder holds"
 "src/for_cmd.rs" = "resolves a workspace, prints or updates its labels in .workon.json under a lock"
 "src/list.rs" = "reads cwd, filesystem metadata, registered census and divergence, and prints the list output"
 "src/nested.rs" = "walks a folder on disk"

@@ -12,6 +12,7 @@ use super::project::{self, Project};
 use super::reader::{self, git_text, Sandbox};
 use super::reflog;
 use super::unknown::Unknown;
+use crate::ignored::Wanted;
 
 /// What git records of where a folder stands, read before judging and again after it.
 #[derive(PartialEq, Eq)]
@@ -113,7 +114,7 @@ fn jj_workspace(dir: &Path, project: &Project) -> Result<(String, String)> {
     }
 }
 
-fn forgotten(dir: &Path, project: &Project) -> Result<(String, String)> {
+pub(super) fn forgotten(dir: &Path, project: &Project) -> Result<(String, String)> {
     let (operation, name) = super::oplog::checkout(dir)?;
     let then = project::workspaces(&project.dir, Some(&operation))?;
     let ws = then.into_iter().find(|ws| ws.name == name).context("not a workspace at that operation")?;
@@ -204,6 +205,22 @@ impl Folder {
         history.under(&heads)
     }
 
+    /// Whether jj has this folder checked out as it did `before`, and has named no other
+    /// commit for it since.
+    pub(super) fn stands(&self, before: &Project, after: &Project) -> bool {
+        let Some(head) = &self.working_copy else { return true };
+        let here = |project: &Project| {
+            let ws = project.workspaces.iter().find(|ws| ws.root.as_deref() == Some(self.dir.as_path()));
+            ws.map(|ws| (ws.name.clone(), ws.head.clone()))
+        };
+        let Some((name, _)) = here(before) else { return here(after).is_none() };
+        let seen = |project: &Project| project.checked_out.as_ref().and_then(|all| all.get(&name).cloned());
+        let new = seen(after).zip(seen(before)).is_none_or(|(now, then)| {
+            now.iter().any(|id| !then.contains(id) && !self.earlier.contains(id) && id != head)
+        });
+        here(after).is_some_and(|(_, now)| now == *head) && !new
+    }
+
     /// The number, when the folder holds no other repository and git says what it said
     /// before the judging, which takes long enough for a commit to be made and left.
     pub(super) fn count(&self, project: &Project, judged: &Judged) -> Result<u64> {
@@ -277,8 +294,14 @@ impl Folder {
     fn files_differ(&self, project: &Project, commit: &str) -> Result<bool> {
         let exclude = project.common.join("info/exclude");
         let sandbox = Sandbox::new(&project.common.join("objects"), Some(commit), Some(&exclude))?;
-        let changed = sandbox.changed_paths(&self.dir, project.excludes.as_deref())?;
-        Ok(changed.iter().any(|path| !crate::generated::is_unmodified(&self.dir, path)))
+        let found = sandbox.status(&self.dir, project.excludes.as_deref())?;
+        if found.changed.iter().any(|path| !crate::generated::is_unmodified(&self.dir, path)) {
+            return Ok(true);
+        }
+        // Ignored files no commit holds are uncommitted work too.
+        let lost = crate::ignored::lost(&self.dir, &found.ignored, Some(&project.dir), Wanted::First)
+            .map_err(|_| Unknown("unreadable"))?;
+        Ok(!lost.is_empty())
     }
 
     fn index_differs(&self, head: &str) -> Result<bool> {

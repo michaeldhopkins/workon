@@ -1,12 +1,12 @@
 //! `workon destroy`: deterministic workspace removal, already-gone detection,
 //! and structured `--json` reporting.
 
+use crate::destroy_report::DestroyReport;
 use crate::unmerged::Count;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use serde::Serialize;
 
 use crate::discover::{self, WsRef};
 use crate::generated::read_meta;
@@ -61,13 +61,26 @@ pub(crate) fn teardown_detailed(
     let ws_dir = std::fs::canonicalize(&ws.ws_dir).unwrap_or_else(|_| ws.ws_dir.clone());
     let target =
         TeardownTarget { ws_id: &ws.ws_id, base: ws.base.as_deref(), project_dir: &ws.project_dir, ws_dir: &ws_dir };
-    let verdict = resolve_unsaved_work(&target, &save, vcs, gate);
-    let (saved, kept) = verdict.into_saved_and_moved_or_reason(&target).map_err(|(reason, err)| TeardownFailure {
-        reason,
-        saved: Vec::new(),
-        err,
-    })?;
-    match remove_saved(ws, &ws_dir, session_id, vcs) {
+    let failed = |err: anyhow::Error| TeardownFailure { reason: err.to_string(), saved: Vec::new(), err };
+    let keeps = save.preserves_work();
+    let forgotten = keeps && crate::leftover::forgotten_without_work(ws, &ws_dir, gate).map_err(failed)?;
+    let (saved, mut kept) = if forgotten {
+        (Vec::new(), Vec::new())
+    } else {
+        let verdict = resolve_unsaved_work(&target, &save, vcs, gate);
+        verdict.into_saved_and_moved_or_reason(&target).map_err(|(reason, err)| TeardownFailure {
+            reason,
+            saved: Vec::new(),
+            err,
+        })?
+    };
+    if keeps && !forgotten {
+        match crate::leftover::keep_ignored(&ws.ws_id, &ws_dir) {
+            Ok(moved) => kept.extend(moved),
+            Err(err) => return Err(TeardownFailure { reason: err.to_string(), saved, err }),
+        }
+    }
+    match remove_saved(ws, &ws_dir, session_id, vcs, keeps) {
         Ok(dropped) => Ok(TeardownOutcome { saved, dropped, kept }),
         Err(err) => Err(TeardownFailure { reason: err.to_string(), saved, err }),
     }
@@ -76,7 +89,13 @@ pub(crate) fn teardown_detailed(
 /// Everything after the work is safe: record the removal, move the folder aside, have the
 /// repository forget it, drop its databases, and delete it. A failure before the delete
 /// leaves the folder where it was.
-fn remove_saved(ws: &Workspace, ws_dir: &Path, session_id: Option<&str>, vcs: &dyn Vcs) -> Result<Vec<String>> {
+fn remove_saved(
+    ws: &Workspace,
+    ws_dir: &Path,
+    session_id: Option<&str>,
+    vcs: &dyn Vcs,
+    keeps: bool,
+) -> Result<Vec<String>> {
     let meta_resources = read_meta(ws_dir).resources_or_legacy();
     let plan = Plan {
         ws_id: ws.ws_id.clone(),
@@ -106,76 +125,12 @@ fn remove_saved(ws: &Workspace, ws_dir: &Path, session_id: Option<&str>, vcs: &d
         };
     }
     let dropped = removal.drop_databases();
+    if keeps {
+        removal.hold_newer()?;
+    }
     removal.delete(false)?;
     crate::emit!("Removing workspace directory in background");
     Ok(dropped)
-}
-
-/// Single JSON object printed by `workon destroy --json` on every outcome:
-/// removed, already gone, or kept.
-#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DestroyReport {
-    pub(crate) ws_id: Option<String>,
-    pub(crate) removed: bool,
-    pub(crate) already_gone: bool,
-    pub(crate) bookmark: Option<String>,
-    pub(crate) reason: Option<String>,
-    pub(crate) saved: Vec<String>,
-    pub(crate) dropped: Vec<String>,
-    pub(crate) kept: Vec<String>,
-    /// As `list` gives it, read before anything was saved or moved.
-    pub(crate) unmerged: Option<u64>,
-    /// Why `unmerged` is null.
-    pub(crate) unmerged_unknown: Option<&'static str>,
-}
-
-impl DestroyReport {
-    fn removed(ws_id: String, saved: Vec<String>, dropped: Vec<String>, kept: Vec<String>) -> Self {
-        let bookmark = saved.first().cloned();
-        Self {
-            ws_id: Some(ws_id),
-            removed: true,
-            already_gone: false,
-            bookmark,
-            reason: None,
-            saved,
-            dropped,
-            kept,
-            unmerged: None,
-            unmerged_unknown: None,
-        }
-    }
-
-    fn already_gone(ws_id: String) -> Self {
-        Self {
-            ws_id: Some(ws_id),
-            removed: false,
-            already_gone: true,
-            bookmark: None,
-            reason: None,
-            saved: Vec::new(),
-            dropped: Vec::new(),
-            kept: Vec::new(),
-            unmerged: None,
-            unmerged_unknown: None,
-        }
-    }
-
-    fn kept(ws_id: Option<String>, reason: String, saved: Vec<String>) -> Self {
-        let bookmark = saved.first().cloned();
-        Self {
-            ws_id,
-            removed: false,
-            already_gone: false,
-            bookmark,
-            reason: Some(reason),
-            saved,
-            dropped: Vec::new(),
-            kept: Vec::new(),
-            unmerged: None,
-            unmerged_unknown: None,
-        }
-    }
 }
 
 enum DestroyTarget {
@@ -263,6 +218,15 @@ fn execute_destroy(reference: Option<&str>, no_save: bool, counted: Option<&mut 
     };
     if let Some(counted) = counted {
         *counted = crate::unmerged::count(std::slice::from_ref(&ws_dir)).remove(&ws_dir);
+    }
+    if let Some(repository) = crate::leftover::gone_repository(&ws_dir) {
+        return match crate::leftover::remove_gone(&ws_dir, &repository, no_save) {
+            Ok(id) => DestroyOutcome::Removed(DestroyReport::removed(id, Vec::new(), Vec::new(), Vec::new())),
+            Err(err) => {
+                let reason = err.to_string();
+                DestroyOutcome::Kept { report: DestroyReport::kept(fallback_id, reason, Vec::new()), err }
+            }
+        };
     }
     let ws = match workspace::load_workspace_at(ws_dir) {
         Ok(ws) => ws,

@@ -33,6 +33,9 @@ pub(crate) const FILES: &[&str] = &[ENV_TEST_LOCAL, ENV_TESTING, WORKON_JSON];
 /// (an older or partial file) decode to `None`.
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WorkspaceMeta {
+    /// Ignored files as `create` left them, each with its hash: copied in or made by setup.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub made: BTreeMap<String, String>,
     #[serde(default)]
     pub base: Option<String>,
     #[serde(default)]
@@ -146,6 +149,9 @@ pub(crate) fn write_meta_for(ws_dir: &Path, ws_id: &str, mut meta: WorkspaceMeta
     let canonical = std::fs::canonicalize(ws_dir).unwrap_or_else(|_| ws_dir.to_path_buf());
     meta.ws_id = Some(ws_id.to_string());
     meta.ws_dir = Some(crate::workspace::path_str(&canonical));
+    // Best effort: without it these files count as work, and the folder is kept.
+    let made = crate::unmerged::made_at_create(ws_dir).unwrap_or_default();
+    meta.made = crate::ignored::hashes(ws_dir, &made);
     write_meta(ws_dir, &meta)
 }
 
