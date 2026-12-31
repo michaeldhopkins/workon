@@ -167,7 +167,8 @@ else one folder. `list` still lists every folder when jj cannot load one of the 
 - A jj folder's git index, and refs that belong to one git worktree, are not looked at.
 - A git worktree's earlier commits are only as old as its reflog.
 - Comparing files reads all of them, so a listing of many large folders takes as long as
-  reading them. Two files are read whole into memory, at most 256 MiB each.
+  reading them. DRAFT. A folder's files are compared on 16 threads, two chunks of 64 KiB at a
+  time each; hashing what setup made reads one file whole, at most 256 MiB.
 
 ## Cost
 
