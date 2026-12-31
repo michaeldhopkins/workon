@@ -20,7 +20,6 @@
 //! ancestor. The allowlist is what may be copied; this file is how a
 //! repository refuses one of those.
 
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::skip_copy;
@@ -82,11 +81,21 @@ fn as_on_disk(root: &Path, name: &str) -> String {
 fn entry_name(folder: &Path, part: &str) -> Option<String> {
     let opened = folder.join(part).symlink_metadata().ok()?;
     let entries: Vec<_> = std::fs::read_dir(folder).ok()?.flatten().collect();
-    let same_file = |entry: &&std::fs::DirEntry| {
-        entry.metadata().is_ok_and(|meta| meta.dev() == opened.dev() && meta.ino() == opened.ino())
-    };
-    let found = entries.iter().find(|entry| entry.file_name() == part).or_else(|| entries.iter().find(same_file))?;
+    let exact = entries.iter().find(|entry| entry.file_name() == part);
+    let found = exact.or_else(|| entries.iter().find(|entry| same_file(entry, &opened, part)))?;
     found.file_name().into_string().ok()
+}
+
+#[cfg(unix)]
+fn same_file(entry: &std::fs::DirEntry, opened: &std::fs::Metadata, _part: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    entry.metadata().is_ok_and(|meta| meta.dev() == opened.dev() && meta.ino() == opened.ino())
+}
+
+/// Windows gives no file number to compare; it ignores case, so that is the other spelling.
+#[cfg(not(unix))]
+fn same_file(entry: &std::fs::DirEntry, _opened: &std::fs::Metadata, part: &str) -> bool {
+    entry.file_name().eq_ignore_ascii_case(part)
 }
 
 /// The names the file refuses, in order, without duplicates.
