@@ -26,8 +26,9 @@ pub(crate) struct WorkspaceRow {
 
 /// `workon list`: workspaces whose project is at or under cwd, plus any stale
 /// (unresolvable) worktrees and unfinished removals, which are surfaced from anywhere so
-/// leaks are visible. When `for_label` is given, keeps only exact matches.
-pub fn cmd_list(for_label: Option<&str>, json: bool) -> Result<()> {
+/// leaks are visible. When `for_label` is given, keeps only exact matches. With `only`, the
+/// workspaces it names by id or directory are counted and no other.
+pub fn cmd_list(for_label: Option<&str>, json: bool, only: Option<&[String]>) -> Result<()> {
     let cwd = std::env::current_dir()?;
     let cwd_c = std::fs::canonicalize(&cwd).unwrap_or(cwd);
     let scan = discover::scan_worktrees(&discover::worktrees_dir()?, &cwd_c);
@@ -61,7 +62,10 @@ pub fn cmd_list(for_label: Option<&str>, json: bool) -> Result<()> {
     crate::registered::report_unmanaged(&census.unmanaged);
 
     if json {
-        let counted = rows.iter().filter(|r| r.removal.is_none()).map(|r| r.ws_dir.clone());
+        let wanted = |r: &WorkspaceRow| {
+            only.is_none_or(|only| only.iter().any(|ws| *ws == r.ws_id || *ws == path_str(&r.ws_dir)))
+        };
+        let counted = rows.iter().filter(|r| r.removal.is_none() && wanted(r)).map(|r| r.ws_dir.clone());
         let unmerged = crate::unmerged::count(&counted.collect::<Vec<_>>());
         let arr: Vec<serde_json::Value> = rows
             .iter()
@@ -69,6 +73,7 @@ pub fn cmd_list(for_label: Option<&str>, json: bool) -> Result<()> {
                 // Part of a folder being removed may be gone, so what is left proves nothing.
                 let count = match r.removal {
                     Some(_) => Some(Err("finishing")),
+                    None if !wanted(r) => Some(Err("not-counted")),
                     None => unmerged.get(&r.ws_dir).copied(),
                 };
                 let mut row = serde_json::json!({

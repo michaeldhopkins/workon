@@ -147,6 +147,12 @@ pub enum Command {
         /// Print an array of workspace objects as JSON on stdout
         #[arg(long)]
         json: bool,
+        /// Count no workspace's unmerged work: each reads null, "not-counted"
+        #[arg(long, requires = "json", conflicts_with = "count")]
+        no_count: bool,
+        /// Count only this workspace id or directory (repeatable): the rest read "not-counted"
+        #[arg(long, value_name = "WS", requires = "json")]
+        count: Vec<String>,
     },
     /// Print a workspace's directory, for `cd "$(workon path REF)"` (no session)
     Path {

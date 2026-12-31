@@ -6,6 +6,7 @@
 
 - A gitignored file is work: `unmerged` is not 0, and `destroy` moves it to `~/.worktrees/.kept/`. It is not when it is the same as the project's copy now, workon's setup made it and it is unchanged, its directory carries a `CACHEDIR.TAG` or is `target`, `node_modules` or `vendor/bundle` beside its manifest, or the project names it.
 - A project names what is disposable in a committed `.workon-disposable`, one exact path or name per line.
+- DRAFT. `list --json --no-count` lists every workspace without counting `unmerged`, and `--count <WS>` counts only those named; the rest read `null`, `not-counted`.
 - A repository inside a folder no longer keeps it when everything in that repository is on a remote on another machine. A loopback address, or one git rewrites to a folder, does not count. A bare repository inside is noticed.
 - A folder jj has forgotten, or whose repository is gone, is removed when that loses nothing, and is otherwise kept with its files named.
 

@@ -148,8 +148,13 @@ else one folder. `list` still lists every folder when jj cannot load one of the 
 | `gone` | `destroy` found the workspace already gone |
 | `finishing` | the folder is being removed, or was in a removal that did not finish |
 | `not-read` | `destroy` stopped before reading the folder |
+| `not-counted` | DRAFT. `list` was asked not to count this folder |
 
 `list` and `destroy` use one function, so they agree.
+
+DRAFT. `list --json --no-count` counts nothing, and `list --json --count <WS>`, repeatable,
+counts only the workspaces named by id or directory. Every workspace is still listed; one
+not counted reads `null`, `not-counted`, never 0.
 
 ## Everything that goes is claimed
 
@@ -199,4 +204,5 @@ handful of git calls, plus one merge call per 32 files-in-dispute. No jj call pe
 except a forgotten one. Per folder: two git calls (`read-tree`, `status`) when its files
 have to be compared, one more (`diff-tree`) for an undescribed working copy that holds
 something, and for a git worktree one more (`diff-index`) for staged changes. Folders are
-read eight at a time.
+read eight at a time. A folder not counted costs none of this: no git call and no jj call of
+its own.

@@ -77,8 +77,9 @@ fn run_subcommand(command: cli::Command) -> Result<ExitCode> {
         cli::Command::Destroy { reference, no_save, json } => {
             workspace::cmd_destroy(reference.as_deref(), no_save, json).map(|()| ExitCode::SUCCESS)
         }
-        cli::Command::List { for_label, json } => {
-            workspace::cmd_list(for_label.as_deref(), json).map(|()| ExitCode::SUCCESS)
+        cli::Command::List { for_label, json, no_count, count } => {
+            let only = (no_count || !count.is_empty()).then_some(count.as_slice());
+            workspace::cmd_list(for_label.as_deref(), json, only).map(|()| ExitCode::SUCCESS)
         }
         cli::Command::Path { reference } => workspace::cmd_path(reference.as_deref()).map(|()| ExitCode::SUCCESS),
         cli::Command::Exec { reference, command } => workon::exec::cmd_exec(reference.as_deref(), &command),
