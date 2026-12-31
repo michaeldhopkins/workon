@@ -13,9 +13,12 @@
 owed = []
 
 [pure]
+"src/unmerged/judge.rs" = ["a_file_the_trunk_has_as_the_change_left_it_may_be_held", "any_diff_output_is_read_or_refused"]
+"src/unmerged/oplog.rs" = ["any_bytes_are_read_or_refused"]
+"src/unmerged/unknown.rs" = ["its_word_survives_whatever_is_said_around_it"]
 "src/unmerged/history.rs" = [
   "a_commit_counts_unless_something_shows_it_need_not",
-  "what_merges_to_the_trunk_is_not_counted",
+  "what_the_trunk_holds_is_not_counted",
   "output_that_is_not_the_expected_shape_is_refused_never_read_as_nothing",
 ]
 "src/agent.rs" = [
@@ -198,6 +201,7 @@ owed = []
 "src/vcs/mod.rs" = "detects the repository's VCS and edits .git/info/exclude"
 "src/workspace.rs" = "creates, attaches and destroys worktrees: files, VCS, provisioners and zellij"
 "src/unmerged/folder.rs" = "reads one folder's links and files through git"
+"src/unmerged/judged.rs" = "asks git about one repository's commits"
 "src/unmerged/mod.rs" = "drives the reads over folders and repositories"
 "src/unmerged/project.rs" = "asks jj and git for a repository's trunk, workspaces and commits"
 "src/unmerged/reader.rs" = "runs programs"

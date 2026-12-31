@@ -1,14 +1,16 @@
 //! Every program `unmerged` runs: bounded in time, and unable to record anything in the
 //! repository or the folder.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, Context, Result};
 use tempfile::TempDir;
 use vcs_runner::{Cmd, RunError};
 
 use super::history::EMPTY_TREE;
+use super::unknown::Unknown;
 use crate::vcs::record::{flatten_stderr, one_line_run_error};
 
 /// Longer than any healthy read of one repository or folder; past it the answer is `null`.
@@ -32,7 +34,10 @@ pub(super) fn run(cmd: Cmd, limit: Duration) -> std::result::Result<Vec<u8>, Run
 }
 
 pub(super) fn failed(err: RunError) -> anyhow::Error {
-    anyhow!("{}", one_line_run_error(&err))
+    match err {
+        RunError::Timeout { .. } => Unknown("timeout").into(),
+        err => anyhow!("{}", one_line_run_error(&err)),
+    }
 }
 
 fn text(cmd: Cmd) -> Result<String> {
@@ -102,6 +107,25 @@ impl Sandbox {
             .args(args)
     }
 
+    pub(super) fn git_bytes(&self, args: &[&str], stdin: Option<String>) -> Result<Vec<u8>> {
+        let cmd = self.git(args);
+        let cmd = match stdin {
+            Some(input) => cmd.stdin(input.into_bytes()),
+            None => cmd,
+        };
+        run(cmd, LIMIT).map_err(failed)
+    }
+
+    /// The contents of each of `ids` the repository has, by one `git cat-file --batch`.
+    pub(super) fn objects<'a>(&self, ids: impl Iterator<Item = &'a [u8]>) -> Result<HashMap<Vec<u8>, Vec<u8>>> {
+        let mut lines = String::new();
+        for id in ids {
+            lines.push_str(std::str::from_utf8(id)?);
+            lines.push('\n');
+        }
+        parse_objects(&self.git_bytes(&["cat-file", "--batch"], Some(lines))?)
+    }
+
     pub(super) fn git_text(&self, args: &[&str], stdin: Option<String>) -> Result<String> {
         let cmd = self.git(args);
         text(match stdin {
@@ -132,11 +156,27 @@ impl Sandbox {
         let out = cmd.timeout(LIMIT).run().map_err(failed)?;
         // git lists what it can and only warns about a directory it could not open.
         if !out.stderr.is_empty() {
-            bail!("git status could not read everything: {}", flatten_stderr(&out.stderr));
+            return Err(anyhow::Error::new(Unknown("unreadable")).context(flatten_stderr(&out.stderr)));
         }
         let listed = String::from_utf8(out.stdout).map_err(|_| anyhow!("a changed path is not utf-8"))?;
         Ok(listed.split('\0').filter_map(|entry| entry.get(3..)).map(String::from).collect())
     }
+}
+
+/// A line naming each object and its size, its bytes, a newline. A missing one has no size.
+fn parse_objects(mut out: &[u8]) -> Result<HashMap<Vec<u8>, Vec<u8>>> {
+    let mut objects = HashMap::new();
+    while let Some(end) = out.iter().position(|byte| *byte == b'\n') {
+        let header = std::str::from_utf8(&out[..end]).context("an unreadable object header")?;
+        out = &out[end + 1..];
+        let mut parts = header.split(' ');
+        let (Some(id), Some(_), Some(size)) = (parts.next(), parts.next(), parts.next()) else { continue };
+        let size: usize = size.parse().context("an unreadable object size")?;
+        let (body, rest) = out.split_at_checked(size).context("git cat-file stopped early")?;
+        out = rest.strip_prefix(b"\n").context("git cat-file stopped early")?;
+        objects.insert(id.as_bytes().to_vec(), body.to_vec());
+    }
+    Ok(objects)
 }
 
 #[cfg(test)]

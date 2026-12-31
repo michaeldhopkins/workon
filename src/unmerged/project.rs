@@ -1,34 +1,42 @@
-//! What is read once per repository: its trunk, its jj workspaces, and the commits its
-//! folders stand on.
+//! What is read once per repository: its trunk, its jj workspaces, its visible heads and
+//! the commits each workspace has had checked out.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Result};
 use vcs_runner::RunError;
 
-use super::history::{self, is_commit_id, Answers, History, Question};
-use super::reader::{self, git_text, jj_text, Sandbox};
+use super::history::is_commit_id;
+use super::reader::{self, git_text, jj_text};
+use super::unknown::Unknown;
 use crate::vcs::trunk;
 
-/// The root and working-copy commit of every jj workspace.
-const HEADS_TEMPLATE: &str =
-    r#"if(root, stringify(root).escape_json(), "null") ++ "\0" ++ self.target().commit_id() ++ "\0""#;
+/// The name, root and working-copy commit of every jj workspace.
+const HEADS_TEMPLATE: &str = r#"self.name() ++ "\0" ++ if(root, stringify(root).escape_json(), "null") ++ "\0" ++ self.target().commit_id() ++ "\0""#;
+
+const LINE_TEMPLATE: &str = r#"commit_id ++ " " ++ conflict ++ "\n""#;
+
+pub(super) struct Workspace {
+    pub(super) name: String,
+    /// `None` when jj no longer knows where it is.
+    pub(super) root: Option<PathBuf>,
+    pub(super) head: String,
+}
 
 pub(super) struct Project {
     pub(super) dir: PathBuf,
     pub(super) common: PathBuf,
-    pub(super) trunk: String,
-    /// `(root, working-copy commit)` of each jj workspace.
-    pub(super) workspaces: Vec<(PathBuf, String)>,
+    /// The commits that are the trunk. More than one when they have parted.
+    pub(super) trunks: BTreeSet<String>,
+    pub(super) workspaces: Vec<Workspace>,
+    /// The heads jj shows; empty without jj.
+    pub(super) visible: Vec<String>,
     /// git's `core.excludesFile`, when set.
     pub(super) excludes: Option<String>,
-}
-
-/// The commits above the trunk for one repository's folders, and what merging them showed.
-pub(super) struct Judged {
-    pub(super) history: History,
-    pub(super) answers: Answers,
-    pub(super) trunk_tree: String,
+    /// What each workspace has had checked out; `None` when jj's files could not be read.
+    pub(super) checked_out: Option<BTreeMap<String, BTreeSet<String>>>,
 }
 
 /// Unlike `create`'s queries, a failure ends the search: a later candidate could name
@@ -43,7 +51,11 @@ impl trunk::Queries for Reading<'_> {
     }
 
     fn git_commit(&self) -> Result<Option<String>> {
-        git_trunk(&common_dir(self.0)?)
+        let common = common_dir(self.0)?;
+        Ok(remote_of(&common)?.and_then(|remote| {
+            let refs = refs(&common, &[remote_ref(&remote, "master"), remote_ref(&remote, "main")]).ok()?;
+            refs.into_iter().next()
+        }))
     }
 }
 
@@ -58,51 +70,74 @@ fn common_dir(project: &Path) -> Result<PathBuf> {
     Ok(std::fs::canonicalize(store.join(target.trim_end_matches('\n')))?)
 }
 
-/// The commit of the remote's `master`, else its `main`.
-fn git_trunk(common: &Path) -> Result<Option<String>> {
+/// `origin`, else the first remote.
+fn remote_of(common: &Path) -> Result<Option<String>> {
     let remotes = git_text(common, &["--git-dir", ".", "remote"])?;
     let names: Vec<&str> = remotes.lines().map(str::trim).filter(|name| !name.is_empty()).collect();
-    let Some(remote) = names.iter().find(|name| **name == "origin").or(names.first()) else {
-        return Ok(None);
-    };
-    let (master, main) = (format!("refs/remotes/{remote}/master"), format!("refs/remotes/{remote}/main"));
-    let refs =
-        git_text(common, &["--git-dir", ".", "for-each-ref", "--format=%(refname) %(objectname)", &master, &main])?;
-    let found = |wanted: &str| refs.lines().find_map(|line| line.split_once(' ').filter(|(name, _)| *name == wanted));
-    Ok(found(&master).or_else(|| found(&main)).map(|(_, id)| id.to_string()))
+    Ok(names.iter().find(|name| **name == "origin").or(names.first()).map(|name| (*name).to_string()))
 }
 
-fn trunk_commit(project: &Path) -> Result<String> {
-    if !project.join(".jj").is_dir() {
-        return git_trunk(&common_dir(project)?)?.context("no trunk on a remote");
-    }
-    let name = trunk::find(&Reading(project))?;
-    let template = r#"commit_id ++ " " ++ conflict ++ "\n""#;
-    let out = jj_text(project, &["log", "--no-graph", "-r", &name, "-T", template, "--limit", "2"])?;
-    match out.lines().collect::<Vec<_>>().as_slice() {
-        [line] => match line.split_once(' ') {
-            Some((id, "false")) if is_commit_id(id) => Ok(id.to_string()),
-            _ => bail!("the trunk `{name}` is conflicted"),
-        },
-        _ => bail!("the trunk `{name}` does not name one commit"),
-    }
+fn remote_ref(remote: &str, branch: &str) -> String {
+    format!("refs/remotes/{remote}/{branch}")
 }
 
-fn workspaces(project: &Path) -> Result<Vec<(PathBuf, String)>> {
-    if !project.join(".jj").is_dir() {
-        return Ok(Vec::new());
+/// The commits of those of `wanted` that exist, in the order asked.
+fn refs(common: &Path, wanted: &[String]) -> Result<Vec<String>> {
+    let mut args = vec!["--git-dir", ".", "for-each-ref", "--format=%(refname) %(objectname)"];
+    args.extend(wanted.iter().map(String::as_str));
+    let out = git_text(common, &args)?;
+    let found = |name: &str| out.lines().find_map(|line| line.split_once(' ').filter(|(found, _)| *found == name));
+    Ok(wanted.iter().filter_map(|name| found(name)).map(|(_, id)| id.to_string()).collect())
+}
+
+/// Every branch that counts as the trunk: the local `main` and `master`, the remote's, and
+/// the one `create` branches from. A commit on any of them is in the repository for good.
+fn trunks(project: &Path, common: &Path) -> Result<BTreeSet<String>> {
+    let mut wanted = vec!["refs/heads/main".to_string(), "refs/heads/master".to_string()];
+    if let Some(remote) = remote_of(common)? {
+        wanted.extend([remote_ref(&remote, "main"), remote_ref(&remote, "master")]);
     }
-    let out = jj_text(project, &["workspace", "list", "-T", HEADS_TEMPLATE])?;
-    let mut fields = out.split('\0');
-    let mut found = Vec::new();
-    while let (Some(root), Some(head)) = (fields.next(), fields.next()) {
-        if let Ok(Some(root)) = serde_json::from_str::<Option<String>>(root)
-            && is_commit_id(head)
+    let mut found: BTreeSet<String> = refs(common, &wanted)?.into_iter().collect();
+    if project.join(".jj").is_dir() {
+        let name = format!("present({})", trunk::find(&Reading(project))?);
+        let out = jj_text(project, &["log", "--no-graph", "-r", &name, "-T", LINE_TEMPLATE, "--limit", "2"])?;
+        if let [line] = out.lines().collect::<Vec<_>>().as_slice()
+            && let Some((id, "false")) = line.split_once(' ')
+            && is_commit_id(id)
         {
-            found.push((crate::registered::canonical(Path::new(&root)), head.to_string()));
+            found.insert(id.to_string());
         }
     }
+    if found.is_empty() {
+        return Err(Unknown("no-trunk").into());
+    }
     Ok(found)
+}
+
+/// The workspaces jj lists, at `operation` when given.
+pub(super) fn workspaces(project: &Path, operation: Option<&str>) -> Result<Vec<Workspace>> {
+    let mut args = vec!["workspace", "list", "-T", HEADS_TEMPLATE];
+    if let Some(operation) = operation {
+        args.extend(["--at-op", operation]);
+    }
+    let out = jj_text(project, &args)?;
+    let mut fields = out.split('\0');
+    let mut found = Vec::new();
+    while let (Some(name), Some(root), Some(head)) = (fields.next(), fields.next(), fields.next()) {
+        if !is_commit_id(head) {
+            continue;
+        }
+        let root = serde_json::from_str::<Option<String>>(root).ok().flatten();
+        let root = root.map(|root| crate::registered::canonical(Path::new(&root)));
+        found.push(Workspace { name: name.to_string(), root, head: head.to_string() });
+    }
+    Ok(found)
+}
+
+fn visible_heads(project: &Path) -> Result<Vec<String>> {
+    let template = r#"commit_id ++ "\n""#;
+    let out = jj_text(project, &["log", "--no-graph", "-r", "visible_heads()", "-T", template])?;
+    Ok(out.lines().filter(|line| is_commit_id(line)).map(String::from).collect())
 }
 
 fn excludes_file(common: &Path) -> Result<Option<String>> {
@@ -118,35 +153,18 @@ fn excludes_file(common: &Path) -> Result<Option<String>> {
 }
 
 impl Project {
-    pub(super) fn load(dir: &Path) -> Result<Self> {
+    /// `since` is when the oldest folder asked about was made.
+    pub(super) fn load(dir: &Path, since: Option<SystemTime>) -> Result<Self> {
+        let common = common_dir(dir)?;
+        let jj = dir.join(".jj").is_dir();
         Ok(Self {
             dir: dir.to_path_buf(),
-            common: common_dir(dir)?,
-            trunk: trunk_commit(dir)?,
-            workspaces: workspaces(dir)?,
-            excludes: excludes_file(&common_dir(dir)?)?,
+            trunks: trunks(dir, &common)?,
+            workspaces: if jj { workspaces(dir, None)? } else { Vec::new() },
+            visible: if jj { visible_heads(dir)? } else { Vec::new() },
+            excludes: excludes_file(&common)?,
+            checked_out: jj.then(|| super::oplog::checked_out(dir, since).ok()).flatten(),
+            common,
         })
-    }
-
-    /// Two git calls, however many folders: the commits above the trunk that `heads`
-    /// stand on, then every merge that could show one is already there.
-    pub(super) fn judge(&self, heads: &[String]) -> Result<Judged> {
-        let sandbox = Sandbox::new(&self.common.join("objects"), None, None)?;
-        let trunk = &self.trunk;
-        let revisions: String = heads.iter().map(|head| format!("{head}\n")).chain([format!("^{trunk}\n")]).collect();
-        let log = sandbox.git_text(&["log", "--stdin", "--boundary", history::LOG_FORMAT], Some(revisions))?;
-        let history = history::parse_log(&log)?;
-
-        // The first merge is the trunk with itself, which is how its tree is learnt.
-        let own = Question::Onto { base: trunk.clone(), theirs: trunk.clone() };
-        let questions: Vec<_> = std::iter::once(own.clone()).chain(history.questions()).collect();
-        let lines: String = questions.iter().map(|question| question.line(trunk)).collect();
-        let out = sandbox.git_text(
-            &["merge-tree", "--write-tree", "--stdin", "--no-messages", "--allow-unrelated-histories"],
-            Some(lines),
-        )?;
-        let answers = history::parse_merges(&out, &questions)?;
-        let trunk_tree = answers.get(&own).cloned().flatten().context("the trunk did not merge with itself")?;
-        Ok(Judged { history, answers, trunk_tree })
     }
 }

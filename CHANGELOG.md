@@ -4,7 +4,7 @@
 
 ### Features
 
-- `list --json` and `destroy --json` carry `unmerged`: the commits in a folder that the trunk does not hold, plus one for uncommitted work, or `null` when it could not be told. A commit whose change merges into the trunk without changing anything (rebased, duplicated or squashed there) is not counted. The listing snapshots no working copy and fetches nothing.
+- `list --json` and `destroy --json` carry `unmerged`: the commits in a folder that the trunk does not hold, plus one for uncommitted work, or `null` with a word in `unmerged_unknown` when it could not be told. The trunk is the local `main` or `master`, the remote's, and the one `create` branches from. A commit whose change merges into the trunk without changing anything (rebased, duplicated or squashed there) is not counted. The listing snapshots no working copy and fetches nothing.
 
 ## [0.35.0] - 2026-12-30
 

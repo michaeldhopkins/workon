@@ -1,5 +1,6 @@
 //! The commits above the trunk, and which of them the trunk already holds. No program is
-//! run here: it reads what `git log` and `git merge-tree` printed.
+//! run here: it reads what `git log` and `git merge-tree` printed, and what `judge` made
+//! of them.
 //!
 //! A commit is on the trunk when merging it in changes nothing. A commit that cannot be
 //! shown to be is not.
@@ -13,9 +14,6 @@ pub(super) const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 /// `%m %H %T %P %B`, each field ended by a NUL.
 pub(super) const LOG_FORMAT: &str = "--format=%m%x00%H%x00%T%x00%P%x00%B%x00";
-
-/// Past this a repository is not read: the answer is `null`, not a slow listing.
-const MAX_COMMITS: usize = 5_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Commit {
@@ -31,10 +29,10 @@ pub(super) struct History {
     pub(super) edge: BTreeMap<String, String>,
 }
 
-/// One merge to try.
+/// One thing to find out.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Question {
-    /// What `theirs` changed since `base`, merged into the trunk.
+    /// Whether what `theirs` changed since `base` changes anything on the trunk.
     Onto { base: String, theirs: String },
     /// The plain merge of two parents, to see whether a merge commit added anything.
     Join { ours: String, theirs: String },
@@ -50,8 +48,15 @@ impl Question {
     }
 }
 
-/// The tree each question merged to, `None` when it conflicted.
-pub(super) type Answers = BTreeMap<Question, Option<String>>;
+#[derive(Debug, Default)]
+pub(super) struct Answers {
+    /// The `Onto` questions whose change the trunk already holds.
+    pub(super) held: BTreeSet<Question>,
+    /// The tree each `Join` merged to, `None` when it conflicted.
+    pub(super) joins: BTreeMap<Question, Option<String>>,
+    /// Those no program could answer, with the word for why.
+    pub(super) unanswered: BTreeMap<Question, &'static str>,
+}
 
 pub(super) fn is_commit_id(text: &str) -> bool {
     text.len() == 40 && text.bytes().all(|b| b.is_ascii_hexdigit())
@@ -83,31 +88,28 @@ pub(super) fn parse_log(out: &str) -> Result<History> {
             described: !message.trim().is_empty(),
         };
         history.commits.insert(id.into(), commit);
-        if history.commits.len() > MAX_COMMITS {
-            bail!("more than {MAX_COMMITS} commits above the trunk");
-        }
     }
 }
 
-/// `git merge-tree --write-tree --stdin`: for each merge a status, the tree, any conflict
-/// records, and an empty field.
-pub(super) fn parse_merges(out: &str, questions: &[Question]) -> Result<Answers> {
+/// `git merge-tree --write-tree --stdin`: for each of `count` merges a status, the tree,
+/// any conflict records, and an empty field. The tree is `None` when it conflicted.
+pub(super) fn parse_merges(out: &str, count: usize) -> Result<Vec<Option<String>>> {
     let mut fields = out.split('\0');
-    let mut answers = Answers::new();
-    for question in questions {
+    let mut trees = Vec::new();
+    for _ in 0..count {
         let status = fields.next().context("git merge-tree answered too few merges")?;
         let tree = fields.next().context("git merge-tree left out a tree")?;
         if !matches!(status, "0" | "1") || !is_commit_id(tree) {
             bail!("git merge-tree printed something that is not a merge");
         }
         while !fields.next().context("git merge-tree stopped in the middle of a merge")?.is_empty() {}
-        answers.insert(question.clone(), (status == "1").then(|| tree.to_string()));
+        trees.push((status == "1").then(|| tree.to_string()));
     }
-    Ok(answers)
+    Ok(trees)
 }
 
 impl History {
-    fn tree_of(&self, id: &str) -> Option<&str> {
+    pub(super) fn tree_of(&self, id: &str) -> Option<&str> {
         self.commits.get(id).map(|c| c.tree.as_str()).or_else(|| self.edge.get(id).map(String::as_str))
     }
 
@@ -157,9 +159,14 @@ impl History {
         }
     }
 
-    pub(super) fn questions(&self) -> Vec<Question> {
-        let all = self.commits.keys().flat_map(|id| [self.own_question(id), self.line_question(id)]);
-        all.flatten().collect::<BTreeSet<_>>().into_iter().collect()
+    /// What has to be found out to judge `ids`.
+    pub(super) fn questions<'a>(&'a self, ids: &'a BTreeSet<&str>) -> impl Iterator<Item = Question> + 'a {
+        ids.iter().flat_map(|id| [self.own_question(id), self.line_question(id)]).flatten()
+    }
+
+    /// The word for why, when a question about one of `ids` went unanswered.
+    pub(super) fn unanswered(&self, ids: &BTreeSet<&str>, answers: &Answers) -> Option<&'static str> {
+        self.questions(ids).find_map(|question| answers.unanswered.get(&question).copied())
     }
 
     fn is_empty_commit(&self, id: &str, commit: &Commit, answers: &Answers) -> bool {
@@ -167,7 +174,7 @@ impl History {
         match commit.parents.as_slice() {
             [] => commit.tree == EMPTY_TREE,
             [parent] => same(self.tree_of(parent)),
-            [_, _] => self.own_question(id).is_some_and(|q| same(answers.get(&q).and_then(Option::as_deref))),
+            [_, _] => self.own_question(id).is_some_and(|q| same(answers.joins.get(&q).and_then(Option::as_deref))),
             _ => false,
         }
     }
@@ -176,16 +183,8 @@ impl History {
     ///
     /// A squash is read only along these heads' own lines: a commit on another folder's
     /// line may have removed this one's work before being merged.
-    pub(super) fn not_on_trunk<'a>(
-        &'a self,
-        heads: &[String],
-        answers: &Answers,
-        trunk_tree: &str,
-    ) -> BTreeSet<&'a str> {
-        let changes_nothing = |q: Option<Question>| {
-            q.and_then(|q| answers.get(&q).cloned().flatten()).is_some_and(|tree| tree == trunk_tree)
-        };
-        let mine = self.under(heads);
+    pub(super) fn not_on_trunk<'a>(&'a self, mine: BTreeSet<&'a str>, answers: &Answers) -> BTreeSet<&'a str> {
+        let changes_nothing = |q: Option<Question>| q.is_some_and(|q| answers.held.contains(&q));
         let squashed: BTreeSet<&str> = mine
             .iter()
             .filter(|id| changes_nothing(self.line_question(id)))
@@ -230,21 +229,21 @@ mod proptests {
     }
 
     proptest! {
-        /// With no merge shown to change nothing, every commit that changed a file counts.
+        /// With nothing shown to be held, every commit that changed a file counts.
         #[test]
         fn a_commit_counts_unless_something_shows_it_need_not(changes in proptest::collection::vec(any::<bool>(), 0..20)) {
             let (history, heads) = line(&changes);
-            let count = history.not_on_trunk(&heads, &Answers::new(), &id(9999)).len();
+            let count = history.not_on_trunk(history.under(&heads), &Answers::default()).len();
             prop_assert_eq!(count, changes.iter().filter(|c| **c).count());
-            let conflicted: Answers = history.questions().into_iter().map(|q| (q, None)).collect();
-            prop_assert_eq!(history.not_on_trunk(&heads, &conflicted, &id(9999)).len(), count);
         }
 
         #[test]
-        fn what_merges_to_the_trunk_is_not_counted(changes in proptest::collection::vec(any::<bool>(), 0..20)) {
+        fn what_the_trunk_holds_is_not_counted(changes in proptest::collection::vec(any::<bool>(), 0..20)) {
             let (history, heads) = line(&changes);
-            let answers: Answers = history.questions().into_iter().map(|q| (q, Some(id(9999)))).collect();
-            prop_assert!(history.not_on_trunk(&heads, &answers, &id(9999)).is_empty());
+            let mine = history.under(&heads);
+            let held = history.questions(&mine).collect();
+            let answers = Answers { held, ..Answers::default() };
+            prop_assert!(history.not_on_trunk(mine.clone(), &answers).is_empty());
         }
 
         #[test]
@@ -252,8 +251,7 @@ mod proptests {
             if let Ok(history) = parse_log(&text) {
                 prop_assert!(history.commits.is_empty() || text.contains('\0'));
             }
-            let asked = [Question::Join { ours: id(1), theirs: id(2) }];
-            prop_assert!(parse_merges(&text, &asked).is_err() || text.starts_with(['0', '1']));
+            prop_assert!(parse_merges(&text, 1).is_err() || text.starts_with(['0', '1']));
         }
     }
 }

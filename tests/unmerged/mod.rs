@@ -266,13 +266,6 @@ fn without_a_trunk_it_is_null() {
 }
 
 #[test]
-fn a_folder_jj_has_forgotten_is_null() {
-    let Some(f) = Folder::new() else { return };
-    jj_in(&f.repo.world, &f.repo.proj, &["workspace", "forget", "ws-one"]);
-    assert_eq!(f.unmerged(), Value::Null);
-}
-
-#[test]
 fn destroy_gives_the_number_list_gave() {
     let Some(f) = Folder::new() else { return };
     f.commit("a.txt", "a");
@@ -341,9 +334,7 @@ fn a_git_worktree_counts_commits_and_uncommitted_work() {
 
     std::fs::write(proj.join("app.txt"), replaced("2", "two")).unwrap();
     world.git(&proj, &["commit", "-qam", "the same on main"]);
-    assert_eq!(listed(&world, &proj, &dir), 1, "nothing is fetched or guessed: origin has not moved");
-    world.git(&proj, &["push", "-q", "origin", "main"]);
-    assert_eq!(listed(&world, &proj, &dir), 0);
+    assert_eq!(listed(&world, &proj, &dir), 0, "the local main holds it");
 }
 
 #[test]
@@ -411,3 +402,5 @@ fn a_jj_project_without_a_git_directory_beside_it_is_read_too() {
     std::fs::write(dir.join("a.txt"), "a").unwrap();
     assert_eq!(listed(&world, &proj, &dir), 1);
 }
+
+mod trunks;

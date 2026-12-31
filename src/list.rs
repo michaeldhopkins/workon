@@ -63,7 +63,8 @@ pub fn cmd_list(for_label: Option<&str>, json: bool) -> Result<()> {
                     "ws_dir": path_str(&r.ws_dir),
                     "status": r.status,
                     "for": r.for_labels,
-                    "unmerged": unmerged.get(&r.ws_dir).copied().flatten(),
+                    "unmerged": unmerged.get(&r.ws_dir).and_then(|count| count.ok()),
+                    "unmerged_unknown": unmerged.get(&r.ws_dir).and_then(|count| count.err()),
                 })
             })
             .collect();

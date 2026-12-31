@@ -1,48 +1,77 @@
 //! One folder: the commits it has checked out, and whether its files hold more than them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use vcs_runner::RunError;
 
-use super::history::is_commit_id;
-use super::project::{Judged, Project};
+use super::history::{is_commit_id, History};
+use super::judged::Judged;
+use super::project::{self, Project};
 use super::reader::{self, git_text, Sandbox};
+use super::unknown::Unknown;
+
+/// A commit that rewrote the one before it, as git's reflog words it.
+const REWRITES: &[&str] = &["commit (amend)", "rebase (start)"];
 
 pub(super) struct Folder {
-    dir: PathBuf,
+    pub(super) dir: PathBuf,
     /// The jj working-copy commit; `None` for a git worktree.
     working_copy: Option<String>,
     /// git's `HEAD` for the folder, when it has a git link.
     git_head: Option<String>,
+    /// What it had checked out before, as far as jj or git recorded it.
+    earlier: Vec<String>,
 }
 
 const IN_PROGRESS: &[&str] =
     &["rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer"];
 
+fn is_jj(dir: &Path) -> bool {
+    dir.join(".jj").is_dir()
+}
+
 /// The repository that owns `dir`, canonical. A folder that is its own repository has
 /// none: deleting it would delete every branch in it.
 pub(super) fn owner_of(dir: &Path) -> Result<PathBuf> {
     if dir.join(".git").is_dir() || dir.join(".jj").join("repo").is_dir() {
-        bail!("the folder is its own repository");
+        return Err(Unknown("own-repo").into());
     }
-    let project = crate::registered::canonical(&crate::discover::project_of(dir)?);
+    // jj names the repository itself; an old git link may be one git can no longer follow.
+    let found = if is_jj(dir) { crate::discover::jj_project(dir) } else { crate::discover::project_of(dir).ok() };
+    let project = crate::registered::canonical(&found.ok_or(Unknown("no-repo"))?);
     if project == dir {
-        bail!("the folder is its own repository");
+        return Err(Unknown("own-repo").into());
+    }
+    if !project.is_dir() {
+        return Err(Unknown("no-repo").into());
     }
     Ok(project)
 }
 
-fn git_head(dir: &Path, common: &Path) -> Result<String> {
-    if crate::discover::git_common_dir(dir)? != common {
-        bail!("the folder's git link names another repository");
+/// The git admin directory `dir`'s link names, when it is one of `project`'s and is there.
+fn admin_of(dir: &Path, project: &Project) -> Result<Option<PathBuf>> {
+    if !dir.join(".git").exists() {
+        return Ok(None);
     }
     let link = std::fs::read_to_string(dir.join(".git"))?;
-    let admin = dir.join(crate::discover::parse_gitdir_file(&link).context("an unreadable .git file")?);
+    let named = crate::discover::parse_gitdir_file(&link).context("an unreadable .git file")?;
+    let admin = dir.join(named);
+    if !admin.exists() {
+        return Ok(None);
+    }
+    let admin = std::fs::canonicalize(admin)?;
+    if !admin.starts_with(project.common.join("worktrees")) {
+        return Err(Unknown("git-link").into());
+    }
+    Ok(Some(admin))
+}
+
+fn head_of(dir: &Path, admin: &Path) -> Result<String> {
     // Part way through one of these, `HEAD` is not the whole of what the folder holds.
     if IN_PROGRESS.iter().any(|name| admin.join(name).exists()) {
-        bail!("a rebase or merge is in progress");
+        return Err(Unknown("mid-operation").into());
     }
     let head = std::fs::read_to_string(admin.join("HEAD"))?;
     if is_commit_id(head.trim_end()) {
@@ -52,35 +81,114 @@ fn git_head(dir: &Path, common: &Path) -> Result<String> {
     Ok(id.trim().to_string())
 }
 
+/// Every commit a git worktree's `HEAD` has stood on, less those rewritten where they stood.
+fn reflog(admin: &Path) -> Result<Vec<String>> {
+    let log = match std::fs::read(admin.join("logs").join("HEAD")) {
+        Ok(log) => String::from_utf8_lossy(&log).into_owned(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err.into()),
+    };
+    let mut seen = BTreeSet::new();
+    let mut rewritten = BTreeSet::new();
+    for line in log.lines() {
+        let (ids, message) = line.split_once('\t').unwrap_or((line, ""));
+        let mut ids = ids.split(' ');
+        let (Some(from), Some(to)) = (ids.next(), ids.next()) else { continue };
+        if REWRITES.iter().any(|word| message.starts_with(word)) {
+            rewritten.insert(from.to_string());
+        }
+        seen.extend([to.to_string()].into_iter().filter(|id| is_commit_id(id)));
+    }
+    Ok(seen.difference(&rewritten).cloned().collect())
+}
+
+/// The workspace name and working-copy commit of a jj folder. One jj has forgotten still
+/// records the operation it was last written at, and jj can be asked as of then.
+fn jj_workspace(dir: &Path, project: &Project) -> Result<(String, String)> {
+    let mut here = project.workspaces.iter().filter(|ws| ws.root.as_deref() == Some(dir));
+    match (here.next(), here.next()) {
+        (Some(ws), None) => Ok((ws.name.clone(), ws.head.clone())),
+        (Some(_), Some(_)) => Err(Unknown("registered-twice").into()),
+        (None, _) => forgotten(dir, project).map_err(|_| Unknown("forgotten").into()),
+    }
+}
+
+fn forgotten(dir: &Path, project: &Project) -> Result<(String, String)> {
+    let (operation, name) = super::oplog::checkout(dir)?;
+    let then = project::workspaces(&project.dir, Some(&operation))?;
+    let ws = then.into_iter().find(|ws| ws.name == name).context("not a workspace at that operation")?;
+    // Registered somewhere else now, the name is not this folder's any more.
+    let taken = project.workspaces.iter().any(|now| now.name == name && now.root.as_deref().is_some_and(Path::exists));
+    anyhow::ensure!(!taken, "another folder has the name");
+    Ok((name, ws.head))
+}
+
 impl Folder {
     pub(super) fn open(dir: &Path, project: &Project) -> Result<Self> {
-        let is_jj = dir.join(".jj").is_dir();
-        let working_copy = if is_jj {
-            let linked = crate::discover::jj_project(dir).map(|p| crate::registered::canonical(&p));
-            if linked.as_deref() != Some(project.dir.as_path()) {
-                bail!("jj and git disagree about the folder's repository");
-            }
-            let here: Vec<_> = project.workspaces.iter().filter(|(root, _)| root == dir).collect();
-            let [(_, head)] = here.as_slice() else { bail!("jj does not register one workspace here") };
-            Some(head.clone())
-        } else {
-            None
-        };
-        let linked = dir.join(".git").exists();
-        if !is_jj && !linked {
-            bail!("neither a jj workspace nor a git worktree");
+        let jj = is_jj(dir);
+        if !jj && !dir.join(".git").exists() {
+            return Err(Unknown("no-repo").into());
         }
-        let git_head = linked.then(|| git_head(dir, &project.common)).transpose()?;
-        Ok(Self { dir: dir.to_path_buf(), working_copy, git_head })
+        let admin = admin_of(dir, project)?;
+        let git_head = admin.as_deref().map(|admin| head_of(dir, admin)).transpose()?;
+        let (working_copy, earlier) = if jj {
+            let (name, head) = jj_workspace(dir, project)?;
+            let checked_out = project.checked_out.as_ref().ok_or(Unknown("history-unread"))?;
+            // Every operation that wrote this head also wrote a view that names it, so a
+            // record without it is one that was not understood.
+            let earlier = checked_out.get(&name).filter(|seen| seen.contains(&head));
+            let earlier = earlier.ok_or(Unknown("history-unread"))?.iter().cloned().collect();
+            (Some(head), earlier)
+        } else {
+            let admin = admin.ok_or(Unknown("git-link"))?;
+            (None, reflog(&admin)?)
+        };
+        Ok(Self { dir: dir.to_path_buf(), working_copy, git_head, earlier })
     }
 
-    pub(super) fn heads(&self) -> Vec<String> {
-        self.working_copy.iter().chain(&self.git_head).cloned().collect()
+    pub(super) fn heads(&self) -> impl Iterator<Item = &String> {
+        self.working_copy.iter().chain(&self.git_head)
+    }
+
+    /// The commits to show `git log`: for a git worktree, also those it has left, which only
+    /// its reflog keeps. jj's earlier commits matter only while jj still shows them.
+    pub(super) fn starts(&self) -> impl Iterator<Item = &String> {
+        let reflog = self.working_copy.is_none().then_some(&self.earlier);
+        self.heads().chain(reflog.into_iter().flatten())
+    }
+
+    /// Every commit named for this folder, past or present.
+    pub(super) fn known(&self) -> impl Iterator<Item = &String> {
+        self.heads().chain(&self.earlier)
+    }
+
+    /// The commits above the trunk that are this folder's: under what it has checked out,
+    /// and under what it had before that is still there, as it was or rewritten.
+    pub(super) fn mine<'a>(&self, history: &'a History, changes: &HashMap<String, String>) -> BTreeSet<&'a str> {
+        let had: HashSet<&String> = self.known().filter_map(|id| changes.get(id)).collect();
+        let rewritten = history.commits.keys().filter(|id| changes.get(*id).is_some_and(|c| had.contains(c)));
+        let heads: Vec<String> = self.known().chain(rewritten).cloned().collect();
+        history.under(&heads)
     }
 
     /// The number: the commits the trunk lacks, plus one for uncommitted work.
     pub(super) fn count(&self, project: &Project, judged: &Judged) -> Result<u64> {
-        let mut commits = judged.history.not_on_trunk(&self.heads(), &judged.answers, &judged.trunk_tree);
+        if self.heads().any(|head| judged.missing.contains(head)) {
+            return Err(Unknown("missing-commit").into());
+        }
+        // jj records the change in every commit it writes; without it, earlier commits
+        // that were since rewritten could not be found.
+        if self.working_copy.as_ref().is_some_and(|head| !judged.changes.contains_key(head)) {
+            return Err(Unknown("history-unread").into());
+        }
+        let mine = self.mine(&judged.history, &judged.changes);
+        if mine.len() > MAX_COMMITS {
+            return Err(Unknown("too-many").into());
+        }
+        if let Some(word) = judged.history.unanswered(&mine, &judged.answers) {
+            return Err(Unknown(word).into());
+        }
+        let mut commits = judged.history.not_on_trunk(mine, &judged.answers);
         let uncommitted = match self.working_copy.as_deref() {
             Some(head) => {
                 if self.holds_only_generated(project, judged, head, &commits)? {
@@ -134,3 +242,6 @@ impl Folder {
         }
     }
 }
+
+/// Past this a folder is not judged: the answer is `null`, not a slow listing.
+const MAX_COMMITS: usize = 5_000;
