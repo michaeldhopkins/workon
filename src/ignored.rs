@@ -177,8 +177,9 @@ fn may_be_excused(root: &Path, rel: &str, meta: &WorkspaceMeta, theirs: Option<&
 }
 
 /// Comparing files waits on the disk far more than it computes, so it gets more threads
-/// than there are cores.
-const COMPARING: usize = 16;
+/// than there are cores. Each holds two files open and folders are read eight at a time, so
+/// this also keeps a listing within the 256 open files a macOS process starts with.
+const COMPARING: usize = 8;
 
 /// Those of `files` that `is_lost` names; with `first`, at most one, and no more is asked
 /// once it is found.

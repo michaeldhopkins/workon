@@ -134,10 +134,11 @@ fn is_network(url: &str) -> bool {
     let address = match url.split_once("://") {
         Some((scheme, address)) => matches!(scheme, "https" | "http" | "ssh" | "git").then_some(address),
         // `helper::path` hands the address to a program, which may read a local folder.
+        // Only what is before the first `:` names the host.
         None => url
             .split_once(':')
-            .is_some_and(|(host, rest)| host.len() > 1 && !host.contains('/') && !rest.starts_with(':'))
-            .then_some(url),
+            .filter(|(host, rest)| host.len() > 1 && !host.contains('/') && !rest.starts_with(':'))
+            .map(|(host, _)| host),
     };
     address.is_some_and(|address| !is_this_machine(host_of(address)))
 }
@@ -171,7 +172,16 @@ fn check(repository: &Path) -> Result<bool> {
     if !git(&["config", "--local", "--name-only", "--list"])?.lines().all(is_gits_own_setting) {
         return Ok(false);
     }
-    // As git would use them: `insteadOf` and `pushInsteadOf` applied.
+    // Only the repository's own remotes left the tracking refs it has.
+    let mut elsewhere = Vec::new();
+    let named = git(&["config", "--local", "--get-regexp", r"^remote\..*\.url$"])?;
+    for line in named.lines() {
+        let key = line.split(' ').next().unwrap_or_default();
+        let name = key.trim_start_matches("remote.").trim_end_matches(".url");
+        elsewhere.push(format!("refs/remotes/{name}/"));
+    }
+    // Only another machine counts: a folder here may be the next one removed. Each address as
+    // git would use it, `insteadOf` and `pushInsteadOf` applied.
     let remotes = git(&["remote", "-v"])?;
     let refs = git(&["for-each-ref", "--format=%(refname) %(objecttype) %(objectname)"])?;
     let refs: Vec<(&str, &str, &str)> = refs
@@ -181,18 +191,12 @@ fn check(repository: &Path) -> Result<bool> {
             Some((parts.next()?, parts.next()?, parts.next()?))
         })
         .collect();
-    // Only another machine counts: a folder here may be the next one removed.
-    let mut elsewhere = Vec::new();
-    if remotes.is_empty() {
-        return Ok(false);
-    }
     for line in remotes.lines() {
-        let (name, rest) = line.split_once('\t').context("an unreadable remote")?;
+        let (_, rest) = line.split_once('\t').context("an unreadable remote")?;
         let (url, _) = rest.rsplit_once(" (").context("an unreadable remote")?;
         if !is_network(url) {
             return Ok(false);
         }
-        elsewhere.push(format!("refs/remotes/{name}/"));
     }
     // A tracking ref left by a remote that is no longer named says nothing about where it was.
     let stale = |found: &str| found.starts_with("refs/remotes/") && !elsewhere.iter().any(|of| found.starts_with(of));

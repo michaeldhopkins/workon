@@ -140,6 +140,7 @@ fn an_address_that_leads_back_here_is_not_somewhere_else() {
         "https://Sub.LocalHost./r",
         "git://127.1/r",
         "ssh://0.0.0.0/r",
+        "localhost:r@example.invalid",
     ];
     for url in here {
         let (world, proj, dir) = git_folder();
