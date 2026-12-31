@@ -29,6 +29,7 @@ mod list;
 pub mod mise_configs;
 pub mod mise_env;
 pub mod mux;
+mod nested;
 mod nocopy;
 pub mod not_ready;
 mod parallel;

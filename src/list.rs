@@ -35,7 +35,10 @@ pub fn cmd_list(for_label: Option<&str>, json: bool) -> Result<()> {
         let cen = crate::registered::finish_census(scan);
         (cen, div.join().expect("divergence worker panicked"))
     });
-    let census = census?;
+    // One repository jj cannot load must not hide every other folder.
+    for err in &census.unlisted {
+        eprintln!("{}", crate::vcs::record::sanitize_single_line(&format!("{err:#}")));
+    }
 
     let rows: Vec<WorkspaceRow> = census
         .dirs

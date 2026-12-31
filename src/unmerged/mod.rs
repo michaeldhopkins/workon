@@ -11,6 +11,7 @@ mod judged;
 mod oplog;
 mod project;
 mod reader;
+mod reflog;
 mod unknown;
 
 use std::collections::BTreeMap;

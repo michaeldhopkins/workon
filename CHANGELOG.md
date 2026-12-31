@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.36.1] - 2026-12-30
+
+### Fixes
+
+- `unmerged` no longer reads 0 for a commit made with git in a jj folder and then left, or for one kept by a rebase that was aborted. A git worktree with no reflog is `history-unread`, and a folder whose `HEAD` or reflog changes while it is judged is `changed`.
+- A folder with another repository inside it, ignored or tracked, is `nested-repo`, and `destroy` keeps it unless given `--no-save`.
+- A repository jj cannot load no longer empties `list`: its folders are listed, with `unmerged` null, and the others as usual.
+
 ## [0.36.0] - 2026-12-30
 
 ### Features

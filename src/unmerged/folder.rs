@@ -7,22 +7,43 @@ use anyhow::{Context, Result};
 use vcs_runner::RunError;
 
 use super::history::{is_commit_id, History};
-use super::judged::Judged;
+use super::judged::{self, Judged};
 use super::project::{self, Project};
 use super::reader::{self, git_text, Sandbox};
+use super::reflog;
 use super::unknown::Unknown;
 
-/// A commit that rewrote the one before it, as git's reflog words it.
-const REWRITES: &[&str] = &["commit (amend)", "rebase (start)"];
+/// What git records of where a folder stands, read before judging and again after it.
+#[derive(PartialEq, Eq)]
+struct GitState {
+    head_file: Vec<u8>,
+    /// `HEAD`, resolved.
+    head: String,
+    reflog: Option<Vec<u8>>,
+}
+
+impl GitState {
+    fn read(dir: &Path, admin: &Path) -> Result<Self> {
+        let reflog = match std::fs::read(admin.join("logs").join("HEAD")) {
+            Ok(log) => Some(log),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err.into()),
+        };
+        let head_file = std::fs::read(admin.join("HEAD"))?;
+        Ok(Self { head: head_of(dir, admin)?, head_file, reflog })
+    }
+}
 
 pub(super) struct Folder {
     pub(super) dir: PathBuf,
     /// The jj working-copy commit; `None` for a git worktree.
     working_copy: Option<String>,
-    /// git's `HEAD` for the folder, when it has a git link.
-    git_head: Option<String>,
-    /// What it had checked out before, as far as jj or git recorded it.
+    /// The git admin directory and what it said, when the folder has a git link.
+    git: Option<(PathBuf, GitState)>,
+    /// What jj recorded the folder as having checked out before.
     earlier: Vec<String>,
+    /// Commits only the reflog keeps.
+    left: Vec<String>,
 }
 
 const IN_PROGRESS: &[&str] =
@@ -81,27 +102,6 @@ fn head_of(dir: &Path, admin: &Path) -> Result<String> {
     Ok(id.trim().to_string())
 }
 
-/// Every commit a git worktree's `HEAD` has stood on, less those rewritten where they stood.
-fn reflog(admin: &Path) -> Result<Vec<String>> {
-    let log = match std::fs::read(admin.join("logs").join("HEAD")) {
-        Ok(log) => String::from_utf8_lossy(&log).into_owned(),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(err.into()),
-    };
-    let mut seen = BTreeSet::new();
-    let mut rewritten = BTreeSet::new();
-    for line in log.lines() {
-        let (ids, message) = line.split_once('\t').unwrap_or((line, ""));
-        let mut ids = ids.split(' ');
-        let (Some(from), Some(to)) = (ids.next(), ids.next()) else { continue };
-        if REWRITES.iter().any(|word| message.starts_with(word)) {
-            rewritten.insert(from.to_string());
-        }
-        seen.extend([to.to_string()].into_iter().filter(|id| is_commit_id(id)));
-    }
-    Ok(seen.difference(&rewritten).cloned().collect())
-}
-
 /// The workspace name and working-copy commit of a jj folder. One jj has forgotten still
 /// records the operation it was last written at, and jj can be asked as of then.
 fn jj_workspace(dir: &Path, project: &Project) -> Result<(String, String)> {
@@ -123,43 +123,76 @@ fn forgotten(dir: &Path, project: &Project) -> Result<(String, String)> {
     Ok((name, ws.head))
 }
 
+/// The commits only a git worktree's reflog keeps: all of them. Without it, what the
+/// folder held before is not known.
+fn left_by_git(log: Option<&[u8]>) -> Result<Vec<String>> {
+    let log = log.filter(|log| !log.is_empty()).ok_or(Unknown("history-unread"))?;
+    Ok(reflog::parse(&String::from_utf8_lossy(log))?.into_keys().collect())
+}
+
+/// Those a jj folder's reflog keeps that jj did not make or does not account for: git made
+/// them here, or they record no change id. A commit jj wrote and git only visited is jj's
+/// to keep or abandon. No reflog is usual here.
+fn left_in_jj(log: Option<&[u8]>, project: &Project) -> Result<Vec<String>> {
+    let Some(log) = log else { return Ok(Vec::new()) };
+    let commits = reflog::parse(&String::from_utf8_lossy(log))?;
+    if commits.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sandbox = Sandbox::new(&project.common.join("objects"), None, None)?;
+    let changes = judged::changes_of(sandbox.objects(commits.keys().map(String::as_bytes))?);
+    let left = commits.into_iter().filter(|(id, made)| *made || !changes.contains_key(id));
+    Ok(left.map(|(id, _)| id).collect())
+}
+
 impl Folder {
     pub(super) fn open(dir: &Path, project: &Project) -> Result<Self> {
         let jj = is_jj(dir);
         if !jj && !dir.join(".git").exists() {
             return Err(Unknown("no-repo").into());
         }
-        let admin = admin_of(dir, project)?;
-        let git_head = admin.as_deref().map(|admin| head_of(dir, admin)).transpose()?;
-        let (working_copy, earlier) = if jj {
+        let git = match admin_of(dir, project)? {
+            Some(admin) => {
+                let state = GitState::read(dir, &admin)?;
+                Some((admin, state))
+            }
+            None => None,
+        };
+        let log = git.as_ref().and_then(|(_, state)| state.reflog.as_deref());
+        let (working_copy, earlier, left) = if jj {
             let (name, head) = jj_workspace(dir, project)?;
             let checked_out = project.checked_out.as_ref().ok_or(Unknown("history-unread"))?;
             // Every operation that wrote this head also wrote a view that names it, so a
             // record without it is one that was not understood.
             let earlier = checked_out.get(&name).filter(|seen| seen.contains(&head));
             let earlier = earlier.ok_or(Unknown("history-unread"))?.iter().cloned().collect();
-            (Some(head), earlier)
+            (Some(head), earlier, left_in_jj(log, project)?)
         } else {
-            let admin = admin.ok_or(Unknown("git-link"))?;
-            (None, reflog(&admin)?)
+            if git.is_none() {
+                return Err(Unknown("git-link").into());
+            }
+            (None, Vec::new(), left_by_git(log)?)
         };
-        Ok(Self { dir: dir.to_path_buf(), working_copy, git_head, earlier })
+        Ok(Self { dir: dir.to_path_buf(), working_copy, git, earlier, left })
+    }
+
+    fn git_head(&self) -> Option<&String> {
+        self.git.as_ref().map(|(_, state)| &state.head)
     }
 
     pub(super) fn heads(&self) -> impl Iterator<Item = &String> {
-        self.working_copy.iter().chain(&self.git_head)
+        self.working_copy.iter().chain(self.git_head())
     }
 
-    /// The commits to show `git log`: for a git worktree, also those it has left, which only
-    /// its reflog keeps. jj's earlier commits matter only while jj still shows them.
+    /// The commits to show `git log`: also those the folder has left, which only its reflog
+    /// keeps. jj's earlier commits matter only while jj still shows them.
     pub(super) fn starts(&self) -> impl Iterator<Item = &String> {
-        let reflog = self.working_copy.is_none().then_some(&self.earlier);
-        self.heads().chain(reflog.into_iter().flatten())
+        self.heads().chain(&self.left)
     }
 
     /// Every commit named for this folder, past or present.
     pub(super) fn known(&self) -> impl Iterator<Item = &String> {
-        self.heads().chain(&self.earlier)
+        self.heads().chain(&self.earlier).chain(&self.left)
     }
 
     /// The commits above the trunk that are this folder's: under what it has checked out,
@@ -171,8 +204,23 @@ impl Folder {
         history.under(&heads)
     }
 
-    /// The number: the commits the trunk lacks, plus one for uncommitted work.
+    /// The number, when the folder holds no other repository and git says what it said
+    /// before the judging, which takes long enough for a commit to be made and left.
     pub(super) fn count(&self, project: &Project, judged: &Judged) -> Result<u64> {
+        if crate::nested::find(&self.dir).map_err(|_| Unknown("unreadable"))?.is_some() {
+            return Err(Unknown("nested-repo").into());
+        }
+        let number = self.tally(project, judged)?;
+        if let Some((admin, seen)) = &self.git
+            && GitState::read(&self.dir, admin)? != *seen
+        {
+            return Err(Unknown("changed").into());
+        }
+        Ok(number)
+    }
+
+    /// The commits the trunk lacks, plus one for uncommitted work.
+    fn tally(&self, project: &Project, judged: &Judged) -> Result<u64> {
         if self.heads().any(|head| judged.missing.contains(head)) {
             return Err(Unknown("missing-commit").into());
         }
@@ -198,7 +246,7 @@ impl Folder {
                 !commits.contains(head) && self.files_differ(project, head)?
             }
             None => {
-                let head = self.git_head.as_deref().context("no HEAD")?;
+                let head = self.git_head().context("no HEAD")?;
                 self.index_differs(head)? || self.files_differ(project, head)?
             }
         };

@@ -328,6 +328,8 @@ where
         work = inspect_unsaved(target, vcs, &is_ignored_generated, true)?;
     }
 
+    crate::nested::must_hold_none(target.ws_dir)
+        .map_err(|why| unknown_err(&ws_display, "cannot save workspace", why))?;
     let is_prompt = matches!(save, SaveMode::Prompt);
     if is_prompt && work.has_unsaved() {
         let (save_it, asked) =

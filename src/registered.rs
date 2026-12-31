@@ -47,13 +47,13 @@ enum Found<'a> {
 }
 
 pub(crate) use crate::discover::project_of;
-use crate::discover::WorktreeScan;
 
 pub(crate) struct Census {
     pub(crate) dirs: Vec<PathBuf>,
     pub(crate) projects: BTreeMap<PathBuf, PathBuf>,
     pub(crate) names: BTreeMap<PathBuf, String>,
     pub(crate) unmanaged: Vec<Unmanaged>,
+    pub(crate) unlisted: Vec<anyhow::Error>,
 }
 
 /// A jj registration workon will not offer as a workspace it can destroy.
@@ -136,25 +136,8 @@ pub(crate) fn root_for_token(token: &str) -> Result<PathBuf> {
     }
 }
 
-/// Complete a [`WorktreeScan`] by querying `jj workspace list` for each in-scope `.jj` project.
-pub(crate) fn finish_census(scan: WorktreeScan) -> Result<Census> {
-    let listings = crate::parallel::par_map(&scan.jj_projects, |project| list_registered(project));
-    let mut names = BTreeMap::new();
-    let mut unmanaged = Vec::new();
-    for (project, listing) in scan.jj_projects.iter().zip(listings) {
-        classify_regs(project, &scan.worktrees_c, listing?, &mut names, &mut unmanaged);
-    }
-    unmanaged.sort();
-    unmanaged.dedup();
-    Ok(Census { dirs: scan.dirs, projects: scan.projects, names, unmanaged })
-}
-
-/// Names of workspaces workon manages (root strictly inside `worktrees`), and the
-/// registrations in scope of `cwd` that it does not. A jj failure propagates: list
-/// must not fall back to directory names when it could not ask jj.
-pub(crate) fn census(worktrees: &Path, cwd: &Path) -> Result<Census> {
-    finish_census(discover::scan_worktrees(worktrees, cwd))
-}
+mod census;
+pub(crate) use census::{census, finish_census};
 
 /// Every repo has a jj workspace named `default`, so that line would show on
 /// every list. Any other name is still reported.

@@ -13,6 +13,7 @@
 owed = []
 
 [pure]
+"src/unmerged/reflog.rs" = ["a_commit_is_dropped_only_after_an_amend_from_it", "any_text_is_read_or_refused"]
 "src/unmerged/judge.rs" = ["a_file_the_trunk_has_as_the_change_left_it_may_be_held", "any_diff_output_is_read_or_refused"]
 "src/unmerged/oplog.rs" = ["any_bytes_are_read_or_refused"]
 "src/unmerged/unknown.rs" = ["its_word_survives_whatever_is_said_around_it"]
@@ -156,6 +157,8 @@ owed = []
 "src/destroy.rs" = "resolves and destroys workspaces, runs pre-destroy gate and teardown, and prints destroy reports"
 "src/for_cmd.rs" = "resolves a workspace, prints or updates its labels in .workon.json under a lock"
 "src/list.rs" = "reads cwd, filesystem metadata, registered census and divergence, and prints the list output"
+"src/nested.rs" = "walks a folder on disk"
+"src/registered/census.rs" = "asks jj for each project's workspaces"
 "src/exec.rs" = "replaces the process with the user's command in the workspace"
 "src/generated.rs" = "reads and writes .workon.json and verifies generated files on disk; seal_meta and verified_generated_hashes have property sealed_meta_round_trips_and_rejects_any_edit"
 "src/background.rs" = "spawns rm in its own process, which records a failed delete beside the removal's record"

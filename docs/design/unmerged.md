@@ -7,14 +7,23 @@
 When it is `null`, `unmerged_unknown` carries one word saying why; with a number it is
 `null`.
 
+A 0 means that removing this folder loses nothing, not that all its work is on the trunk:
+work split, squashed or copied elsewhere in the repository reads 0 while a commit of it is
+still off the trunk, and survives the removal there. Ignored plain files are the exception:
+they are not looked at, and a 0 says nothing about them.
+
 ## What is counted
 
 The folder's commits that are not on the trunk, plus uncommitted work as one.
 
 - A folder's commits are what is above the trunk under: its checked-out commit (jj) and
   git's `HEAD` for its link; every commit its jj workspace had checked out before, as it
-  is now, that jj still shows (`jj new main` after committing does not lose them); and for
-  a git worktree, every commit its reflog names, less those amended or rebased in place.
+  is now, that jj still shows (`jj new main` after committing does not lose them); and every
+  commit a git worktree's reflog names, less those amended in place (a rebase may be
+  aborted, so it drops none; after one that finished the number can be high).
+- In a jj folder, the reflog's commits too, where git was run: those git made there, and
+  any with no `change-id` header. One jj wrote that git only checked out is jj's to keep or
+  abandon.
 - jj's working-copy commit is uncommitted work. It counts as one when it holds anything,
   and edits jj has not recorded yet are the same one.
 - A git worktree counts one when its files or its index differ from `HEAD`.
@@ -49,7 +58,8 @@ These cannot be told apart from work that is not on the trunk, so they are count
 - a commit the trunk carried and then reverted (that is not on the trunk);
 - a copy of a commit whose lines the trunk has changed since: nothing shows whether the
   trunk kept the change and built on it, or replaced it;
-- a commit whose file the trunk has since renamed or removed;
+- a commit that changes a file the trunk has since renamed or removed (one that only
+  deletes it is not counted: the path is gone from the trunk already);
 - a merge commit that changes something (an empty merge is not counted);
 - a conflicted commit.
 
@@ -83,7 +93,7 @@ hook, merge driver or attribute takes part.
 
 A failure costs only what it touched: a repository-wide read its repository's folders, a
 merge that fails or runs past 30 s the folders whose commits were in its batch, anything
-else one folder.
+else one folder. `list` still lists every folder when jj cannot load one of the repositories.
 
 | `unmerged_unknown` | |
 |---|---|
@@ -94,8 +104,10 @@ else one folder.
 | `registered-twice` | jj registers more than one workspace at this path |
 | `git-link` | the git link names another repository, or a worktree's is gone |
 | `mid-operation` | part way through a rebase, merge, cherry-pick or revert |
+| `nested-repo` | another repository is inside the folder, ignored or tracked |
+| `changed` | git's `HEAD` or reflog changed while the folder was judged |
 | `missing-commit` | the checked-out commit is not in the repository |
-| `history-unread` | jj's operation store could not be read or understood |
+| `history-unread` | jj's operation store, or the reflog, could not be read or understood; a git worktree has no reflog |
 | `too-many` | more than 5000 commits above the trunk |
 | `unreadable` | git could not open part of the folder |
 | `timeout` | a read ran past 30 s |
@@ -109,7 +121,10 @@ else one folder.
 ## Limits
 
 - Stashes are not counted.
-- Ignored files are not work here, including a separate repository inside an ignored folder.
+- Ignored plain files are not work here.
+- A `.git` or `.jj` anywhere below the folder's own gives `nested-repo`, and `destroy` keeps
+  the folder unless given `--no-save`. A bare repository, which has neither, is not noticed.
+- A jj folder's git index, and refs that belong to one git worktree, are not looked at.
 - A git worktree's earlier commits are only as old as its reflog.
 - Comparing files reads all of them, so a listing of many large folders takes as long as
   reading them.

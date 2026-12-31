@@ -403,4 +403,5 @@ fn a_jj_project_without_a_git_directory_beside_it_is_read_too() {
     assert_eq!(listed(&world, &proj, &dir), 1);
 }
 
+mod losses;
 mod trunks;

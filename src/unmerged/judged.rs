@@ -29,7 +29,7 @@ fn missing(sandbox: &Sandbox, ids: &BTreeSet<&String>) -> Result<HashSet<String>
 }
 
 /// The jj change id each commit among `objects` records.
-fn changes_of(objects: HashMap<Vec<u8>, Vec<u8>>) -> HashMap<String, String> {
+pub(super) fn changes_of(objects: HashMap<Vec<u8>, Vec<u8>>) -> HashMap<String, String> {
     let change = |body: Vec<u8>| {
         let mut headers = body.split(|byte| *byte == b'\n').take_while(|line| !line.is_empty());
         headers.find_map(|line| line.strip_prefix(b"change-id ")).map(|c| String::from_utf8_lossy(c).into_owned())
