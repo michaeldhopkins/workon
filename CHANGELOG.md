@@ -18,6 +18,7 @@
 - A `.workon.json` written by workon 0.24 to 0.31 is known as workon's own while it is byte for byte what those releases wrote.
 - `unmerged` is `changed` when jj records a commit in a folder while it is being judged.
 - Finishing a stopped removal keeps files moved in with an old modification time, runs the `before-destroy` hook, and keeps the record when the folder cannot be put back. A file written after the work was saved keeps the folder, whatever it is called. An unreadable removal record is named, and one naming a folder outside `.deleting/` is not followed.
+- `list` shows every removal that did not finish, with its labels, and a `removal` field in its JSON. Before, the workspace was missing from the list, so a program that looked for it there never finished it. `destroy <ws_id>` also reaches one whose old path has been taken again.
 
 ## [0.36.1] - 2026-12-30
 

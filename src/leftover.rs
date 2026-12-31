@@ -119,13 +119,16 @@ pub(crate) fn remove_gone(dir: &Path, repository: &Path, no_save: bool) -> Resul
             );
         }
     }
+    let meta = read_meta(dir);
+    let for_labels = meta.for_labels.clone();
     let removal = Removal::begin(Plan {
         ws_id: name.to_string(),
         name: None,
         project: repository.to_path_buf(),
         folder: dir.to_path_buf(),
         forget: None,
-        resources: read_meta(dir).resources_or_legacy(),
+        resources: meta.resources_or_legacy(),
+        for_labels,
         read_from,
     })?;
     if let Err(err) = removal.move_aside() {

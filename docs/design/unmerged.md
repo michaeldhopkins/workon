@@ -146,7 +146,7 @@ else one folder. `list` still lists every folder when jj cannot load one of the 
 | `timeout` | a read ran past 30 s |
 | `read-failed` | any other failed read |
 | `gone` | `destroy` found the workspace already gone |
-| `finishing` | `destroy` is finishing an earlier removal from its record |
+| `finishing` | the folder is being removed, or was in a removal that did not finish |
 | `not-read` | `destroy` stopped before reading the folder |
 
 `list` and `destroy` use one function, so they agree.

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Result};
 
 use super::{
-    discard_files, error_line, errors_path, failure_lines, is_idle, records_under, reference_to, unreadable_under,
+    discard_files, error_line, errors_path, failure_lines, is_idle, records_under, reference_to, root, unreadable_under,
 };
 use super::{Pending, Record};
 use crate::discover::{self, WsRef};
@@ -34,8 +34,7 @@ fn names_a_live_workspace(token: &str) -> bool {
 /// taken again is reached only by the moved folder, so the new folder is never confused
 /// with it.
 pub(crate) fn find(reference: Option<&str>) -> Result<Option<Pending>> {
-    let root = discover::worktrees_dir()?;
-    let mut parents = vec![std::fs::canonicalize(&root).unwrap_or(root)];
+    let mut parents = vec![root()?];
     let classified = discover::classify_ref(reference);
     if let WsRef::Path(path) = &classified {
         // A workspace moved outside the workspaces folder is recorded beside itself.
@@ -59,11 +58,14 @@ pub(crate) fn find(reference: Option<&str>) -> Result<Option<Pending>> {
                     let path = resolved(path);
                     path == *moved || (gone && path == plan.folder)
                 }
+                // An id is one workspace's alone, so it reaches the moved folder even when
+                // the old path is taken again.
                 WsRef::Token(token) => {
-                    gone && (plan.ws_id == *token
-                        || plan.folder.file_name().is_some_and(|name| name == token.as_str())
-                        || (crate::workspace::token_matches(token, &plan.ws_id, plan.name.as_deref())
-                            && !names_a_live_workspace(token)))
+                    (plan.ws_id == *token && (gone || moved.exists()))
+                        || (gone
+                            && (plan.folder.file_name().is_some_and(|name| name == token.as_str())
+                                || (crate::workspace::token_matches(token, &plan.ws_id, plan.name.as_deref())
+                                    && !names_a_live_workspace(token))))
                 }
             }
         })
@@ -107,7 +109,7 @@ fn unreadable_line(record: &Path) -> String {
 /// Say which removals under the workspaces folder did not finish. With `tidy`, also drop
 /// records that have nothing left to do.
 pub fn report_unfinished(tidy: bool) {
-    let Ok(root) = discover::worktrees_dir() else {
+    let Ok(root) = root() else {
         return;
     };
     for record in unreadable_under(&root) {
@@ -117,8 +119,8 @@ pub fn report_unfinished(tidy: bool) {
         if !is_idle(&path) {
             continue;
         }
-        if !record.moved.exists() {
-            // Nobody holds it, so nothing moved or everything went.
+        if !record.moved.exists() && record.plan.folder.symlink_metadata().is_ok() {
+            // Nobody holds it and the folder is where it was, so there is nothing to finish.
             if tidy {
                 discard_files(&path);
             }

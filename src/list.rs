@@ -9,6 +9,7 @@ use anyhow::Result;
 use crate::discover;
 use crate::divergence::ProjectDivergence;
 use crate::generated::read_meta;
+use crate::removal::Listed;
 use crate::workspace::path_str;
 
 pub(crate) struct WorkspaceRow {
@@ -19,11 +20,13 @@ pub(crate) struct WorkspaceRow {
     pub(crate) ws_dir: PathBuf,
     pub(crate) status: &'static str,
     pub(crate) for_labels: Vec<String>,
+    /// Set for a removal that is not finished: its state and its record.
+    pub(crate) removal: Option<(&'static str, PathBuf)>,
 }
 
 /// `workon list`: workspaces whose project is at or under cwd, plus any stale
-/// (unresolvable) worktrees, which are surfaced from anywhere so leaks are
-/// visible. When `for_label` is given, keeps only exact matches.
+/// (unresolvable) worktrees and unfinished removals, which are surfaced from anywhere so
+/// leaks are visible. When `for_label` is given, keeps only exact matches.
 pub fn cmd_list(for_label: Option<&str>, json: bool) -> Result<()> {
     let cwd = std::env::current_dir()?;
     let cwd_c = std::fs::canonicalize(&cwd).unwrap_or(cwd);
@@ -40,25 +43,35 @@ pub fn cmd_list(for_label: Option<&str>, json: bool) -> Result<()> {
         eprintln!("{}", crate::vcs::record::sanitize_single_line(&format!("{err:#}")));
     }
 
-    let rows: Vec<WorkspaceRow> = census
+    let mut rows: Vec<WorkspaceRow> = census
         .dirs
         .iter()
         .filter_map(|ws_dir| {
             let project_dir = census.projects.get(ws_dir).map(PathBuf::as_path);
             describe_workspace(ws_dir, project_dir, &cwd_c, &census.names, &divergence)
         })
-        .filter(|row| crate::labels::matches_for_filter(&row.for_labels, for_label))
         .collect();
+    // Read after the folders, so one moved aside meanwhile is shown once, as a removal.
+    let removals = crate::removal::listed()?;
+    rows.retain(|row| !removals.iter().any(|removal| removal.folder == row.ws_dir && !row.ws_dir.exists()));
+    rows.extend(removals.into_iter().map(removal_row));
+    rows.retain(|row| crate::labels::matches_for_filter(&row.for_labels, for_label));
     // Before every return, including JSON and the empty table: the registrations
     // jj has that this list does not manage.
     crate::registered::report_unmanaged(&census.unmanaged);
 
     if json {
-        let unmerged = crate::unmerged::count(&rows.iter().map(|r| r.ws_dir.clone()).collect::<Vec<_>>());
+        let counted = rows.iter().filter(|r| r.removal.is_none()).map(|r| r.ws_dir.clone());
+        let unmerged = crate::unmerged::count(&counted.collect::<Vec<_>>());
         let arr: Vec<serde_json::Value> = rows
             .iter()
             .map(|r| {
-                serde_json::json!({
+                // Part of a folder being removed may be gone, so what is left proves nothing.
+                let count = match r.removal {
+                    Some(_) => Some(Err("finishing")),
+                    None => unmerged.get(&r.ws_dir).copied(),
+                };
+                let mut row = serde_json::json!({
                     "ws_id": r.ws_id,
                     "name": r.name,
                     "age_seconds": r.age_seconds,
@@ -66,9 +79,14 @@ pub fn cmd_list(for_label: Option<&str>, json: bool) -> Result<()> {
                     "ws_dir": path_str(&r.ws_dir),
                     "status": r.status,
                     "for": r.for_labels,
-                    "unmerged": unmerged.get(&r.ws_dir).and_then(|count| count.ok()),
-                    "unmerged_unknown": unmerged.get(&r.ws_dir).and_then(|count| count.err()),
-                })
+                    "unmerged": count.and_then(Result::ok),
+                    "unmerged_unknown": count.and_then(Result::err),
+                });
+                if let Some((state, record)) = &r.removal {
+                    row["removal"] = serde_json::json!(state);
+                    row["record"] = serde_json::json!(path_str(record));
+                }
+                row
             })
             .collect();
         println!("{}", serde_json::Value::Array(arr));
@@ -88,7 +106,7 @@ pub fn cmd_list(for_label: Option<&str>, json: bool) -> Result<()> {
                 r.name.as_deref().unwrap_or("-"),
                 &humanize_age(r.age_seconds),
                 r.project.as_deref().unwrap_or("-"),
-                r.status,
+                r.removal.as_ref().map_or(r.status, |(state, _)| state),
             )
         );
     }
@@ -121,6 +139,7 @@ pub(crate) fn describe_workspace(
             ws_dir: ws_dir.to_path_buf(),
             status: "stale",
             for_labels: meta.for_labels,
+            removal: None,
         });
     };
     let project_dir_c = std::fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
@@ -141,7 +160,22 @@ pub(crate) fn describe_workspace(
         ws_dir: ws_dir.to_path_buf(),
         status,
         for_labels: meta.for_labels,
+        removal: None,
     })
+}
+
+/// `stale` is the status an older reader already knows for a folder no workspace answers for.
+fn removal_row(removal: Listed) -> WorkspaceRow {
+    WorkspaceRow {
+        ws_id: removal.ws_id,
+        name: removal.name,
+        age_seconds: workspace_age_seconds(&removal.files),
+        project: removal.project.and_then(|dir| dir.file_name().map(|n| n.to_string_lossy().into_owned())),
+        ws_dir: removal.ws_dir,
+        status: "stale",
+        for_labels: removal.for_labels,
+        removal: Some((removal.state, removal.record)),
+    }
 }
 
 fn workspace_age_seconds(ws_dir: &Path) -> u64 {

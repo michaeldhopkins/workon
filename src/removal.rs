@@ -31,13 +31,17 @@ use crate::teardown_words::{kept_footer, shell_word};
 use crate::vcs::record::sanitize_single_line;
 use crate::vcs::Vcs;
 
+mod listed;
 mod lookup;
+mod records;
 mod stamp;
 use stamp::{arrived, changed_at};
 pub(crate) use stamp::{stamp, Stamp};
 
+pub(crate) use listed::{listed, Listed};
 pub(crate) use lookup::find;
 pub use lookup::report_unfinished;
+use records::{is_idle, records_under, root, unreadable_under};
 
 /// What a removal still has to do once the folder has moved.
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -50,6 +54,9 @@ pub(crate) struct Plan {
     /// What [`Vcs::forget_target`] found while the folder was still there.
     pub(crate) forget: Option<String>,
     pub(crate) resources: Vec<Resource>,
+    /// The labels, for `list` once the folder's own record of them may be gone.
+    #[serde(default)]
+    pub(crate) for_labels: Vec<String>,
     /// From before the folder's files were read, so one written while they were is newer.
     #[serde(default)]
     pub(crate) read_from: Option<Stamp>,
@@ -104,45 +111,6 @@ fn in_folder<T>(folder: &Path, mut then: impl FnMut() -> std::io::Result<T>) -> 
             other => return other,
         }
     }
-}
-
-/// The record at `path`, unless it cannot be read or names a folder workon would not have.
-fn read_record(parent: &Path, path: &Path) -> Option<Record> {
-    let record: Record = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
-    (record.moved.parent() == Some(&parent.join(discover::DELETING_DIR))).then_some(record)
-}
-
-/// The records under `parent` that [`read_record`] refuses.
-fn unreadable_under(parent: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(parent.join(discover::REMOVALS_DIR)) else {
-        return Vec::new();
-    };
-    let paths = entries.flatten().map(|entry| entry.path());
-    let records = paths.filter(|path| path.extension().is_some_and(|ext| ext == "json"));
-    records.filter(|path| path.exists() && read_record(parent, path).is_none()).collect()
-}
-
-/// Every readable record in the records folder under `parent`.
-fn records_under(parent: &Path) -> Vec<Pending> {
-    let Ok(entries) = std::fs::read_dir(parent.join(discover::REMOVALS_DIR)) else {
-        return Vec::new();
-    };
-    let mut found: Vec<Pending> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-        .filter_map(|path| {
-            let record = read_record(parent, &path)?;
-            Some(Pending { path, record })
-        })
-        .collect();
-    found.sort_by(|a, b| a.path.cmp(&b.path));
-    found
-}
-
-/// `false` only when someone else is working on the record's removal.
-fn is_idle(record: &Path) -> bool {
-    File::open(record).is_ok_and(|file| file.try_lock().is_ok())
 }
 
 impl Removal {
@@ -277,6 +245,8 @@ impl Removal {
     pub(crate) fn delete(self, wait: bool) -> Result<()> {
         let errors = errors_path(&self.path);
         let moved = &self.record.moved;
+        // There while the delete runs, which is how `list` knows this stage.
+        let _ = std::fs::write(&errors, "");
         match crate::background::delete_dir(moved, &self.path, &errors, &self.lock, wait) {
             Ok(true) => Ok(()),
             Ok(false) => bail!("{}", failure_lines(&self.record, &error_line(&errors))),
@@ -356,7 +326,12 @@ pub(crate) fn finish(pending: Pending, no_save: bool) -> Result<Option<Vec<Strin
         return Ok(None);
     };
     let Record { plan, moved } = &removal.record;
-    Gate::load()?.check(&plan.project, moved)?;
+    // An earlier delete's message would read as this run's delete being under way.
+    let _ = std::fs::remove_file(errors_path(&removal.path));
+    // With the folder gone there is nothing for the hook to look at.
+    if moved.exists() {
+        Gate::load()?.check(&plan.project, moved)?;
+    }
     if !no_save {
         removal.hold_newer()?;
     }
@@ -407,6 +382,7 @@ mod tests {
                 folder: folder.clone(),
                 forget: None,
                 resources: Vec::new(),
+                for_labels: Vec::new(),
                 read_from: None,
             };
             let removal = Removal::begin(plan).unwrap();
@@ -447,6 +423,7 @@ mod reference_time {
             folder: folder.clone(),
             forget: None,
             resources: Vec::new(),
+            for_labels: Vec::new(),
             read_from,
         };
         let removal = Removal::begin(plan).unwrap();

@@ -10,6 +10,8 @@ use predicates::prelude::*;
 use super::support::World;
 use super::{assert_removed_soon, create_json, jj_bin, jj_in, jj_names, JjRepo};
 
+mod unfinished;
+
 /// The stub body that stops whoever ran the stub.
 const STOP_CALLER: &str = "kill -9 $PPID; exit 1";
 

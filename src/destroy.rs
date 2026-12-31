@@ -103,7 +103,10 @@ fn remove_saved(
     vcs: &dyn Vcs,
     keeps: Option<Option<Stamp>>,
 ) -> Result<Vec<String>> {
-    let meta_resources = read_meta(ws_dir).resources_or_legacy();
+    let meta = read_meta(ws_dir);
+    // Like the resources: an edited `.workon.json` has been moved to safety by now.
+    let for_labels = if meta.for_labels.is_empty() { ws.for_labels.clone() } else { meta.for_labels.clone() };
+    let meta_resources = meta.resources_or_legacy();
     let plan = Plan {
         ws_id: ws.ws_id.clone(),
         name: ws.name.clone(),
@@ -111,6 +114,7 @@ fn remove_saved(
         folder: ws_dir.to_path_buf(),
         forget: vcs.forget_target(&ws.project_dir, ws_dir)?,
         resources: if meta_resources.is_empty() { ws.resources.clone() } else { meta_resources },
+        for_labels,
         read_from: keeps.flatten(),
     };
     crate::emit!("");
