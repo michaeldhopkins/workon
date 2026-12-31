@@ -3527,16 +3527,34 @@ fn assert_matrix_cell(backend: MatrixBackend, cfg: MatrixConfig, kind: MatrixWor
     }
 }
 
-#[test]
-fn destroy_matrix_jj_user_config_by_work_kind() {
-    if jj_bin().is_none() {
-        return;
-    }
-    for cfg in ALL_MATRIX_CONFIGS {
-        for kind in ALL_MATRIX_WORK_KINDS {
-            assert_matrix_cell(MatrixBackend::Jj, cfg, kind);
+/// One test per config, so the cells of different configs run side by side.
+macro_rules! jj_matrix {
+    ($($name:ident: $cfg:ident,)*) => {
+        $(
+            #[test]
+            fn $name() {
+                if jj_bin().is_none() {
+                    return;
+                }
+                for kind in ALL_MATRIX_WORK_KINDS {
+                    assert_matrix_cell(MatrixBackend::Jj, MatrixConfig::$cfg, kind);
+                }
+            }
+        )*
+
+        #[test]
+        fn destroy_matrix_jj_runs_every_config() {
+            assert_eq!(format!("{:?}", [$(MatrixConfig::$cfg),*]), format!("{ALL_MATRIX_CONFIGS:?}"));
         }
-    }
+    };
+}
+
+jj_matrix! {
+    destroy_matrix_jj_color_always_by_work_kind: ColorAlways,
+    destroy_matrix_jj_custom_diff_format_by_work_kind: CustomDiffFormat,
+    destroy_matrix_jj_pager_by_work_kind: Pager,
+    destroy_matrix_jj_template_override_by_work_kind: TemplateOverride,
+    destroy_matrix_jj_another_default_revset_by_work_kind: AnotherDefaultRevset,
 }
 
 #[test]
@@ -4284,9 +4302,8 @@ fn verify_table_saved(world: &World, proj: &Path, backend: TableBackend, saved: 
 
 /// Clean or unsaved x (git, jj colocated, jj not colocated) x (empty commit,
 /// reverted commit, merge, generated file committed, generated file edited, untracked file).
-#[test]
-fn destroy_table_clean_and_unsaved_across_backends_and_work_kinds() {
-    let backends = [TableBackend::Git, TableBackend::JjColocated, TableBackend::JjNotColocated];
+/// One test per backend and cleanliness, so they run side by side.
+fn destroy_table(backend: TableBackend, clean: bool) {
     let cases = [
         TableCase::EmptyCommit,
         TableCase::RevertedCommit,
@@ -4295,23 +4312,39 @@ fn destroy_table_clean_and_unsaved_across_backends_and_work_kinds() {
         TableCase::GeneratedFileEdited,
         TableCase::UntrackedFile,
     ];
-    for backend in backends {
-        for clean in [true, false] {
-            for case in cases {
-                let ctx = format!("{}/{backend:?}/{case:?}", if clean { "Clean" } else { "Unsaved" });
-                let Some((world, proj, ws_id, ws_dir)) = setup_table_repo(backend, case) else { continue };
-                apply_table_case(&world, &ws_dir, backend, clean, case);
-                let report = destroy_json(&world, &proj, &ws_dir, &ctx);
-                if clean {
-                    assert_eq!(report["saved"], serde_json::json!([]), "{ctx}: {report}");
-                } else {
-                    let expected = format!("workon/{ws_id}");
-                    assert_eq!(report["saved"], serde_json::json!([expected]), "{ctx}: {report}");
-                    verify_table_saved(&world, &proj, backend, &expected, case, &ctx);
-                }
-            }
+    for case in cases {
+        let ctx = format!("{}/{backend:?}/{case:?}", if clean { "Clean" } else { "Unsaved" });
+        let Some((world, proj, ws_id, ws_dir)) = setup_table_repo(backend, case) else { continue };
+        apply_table_case(&world, &ws_dir, backend, clean, case);
+        let report = destroy_json(&world, &proj, &ws_dir, &ctx);
+        if clean {
+            assert_eq!(report["saved"], serde_json::json!([]), "{ctx}: {report}");
+        } else {
+            let expected = format!("workon/{ws_id}");
+            assert_eq!(report["saved"], serde_json::json!([expected]), "{ctx}: {report}");
+            verify_table_saved(&world, &proj, backend, &expected, case, &ctx);
         }
     }
+}
+
+macro_rules! destroy_table_tests {
+    ($($name:ident: $backend:ident $clean:literal,)*) => {
+        $(
+            #[test]
+            fn $name() {
+                destroy_table(TableBackend::$backend, $clean);
+            }
+        )*
+    };
+}
+
+destroy_table_tests! {
+    destroy_table_git_clean: Git true,
+    destroy_table_git_unsaved: Git false,
+    destroy_table_jj_colocated_clean: JjColocated true,
+    destroy_table_jj_colocated_unsaved: JjColocated false,
+    destroy_table_jj_not_colocated_clean: JjNotColocated true,
+    destroy_table_jj_not_colocated_unsaved: JjNotColocated false,
 }
 
 /// Described empty `@` and undescribed merge `@` in jj must both be treated as unsaved.
