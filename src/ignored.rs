@@ -10,10 +10,11 @@
 //! Anything that cannot be read, or has gone since it was listed, is work or an error.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::File;
+use std::fs::{File, FileType, Metadata};
 use std::io::{Error, ErrorKind, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::RwLock;
 
 use crate::disposable::Disposable;
 use crate::generated::{WorkspaceMeta, WORKON_JSON};
@@ -88,26 +89,48 @@ fn is_within(path: &Path, folder: &Path) -> bool {
 /// project's link into the folder would be removed along with what it leads to.
 struct Theirs<'a> {
     project: &'a Path,
-    project_real: std::path::PathBuf,
-    folder_real: std::path::PathBuf,
+    folder_real: PathBuf,
+    /// What [`Theirs::above`] answered for each of the project's directories.
+    above: RwLock<HashMap<String, Option<(PathBuf, bool)>>>,
 }
 
 impl Theirs<'_> {
-    fn real(&self, rel: &str) -> Option<std::path::PathBuf> {
-        let real = std::fs::canonicalize(self.project.join(rel)).ok()?;
-        // Only a path that went through a link needs each folder above it looked at.
-        let straight = real == self.project_real.join(rel);
-        let inside = if straight { real.starts_with(&self.folder_real) } else { is_within(&real, &self.folder_real) };
-        (!inside).then_some(real)
+    /// Where the project's directory `rel` really is, and whether that is in the folder.
+    /// Kept: a directory holds many files, and resolving each one's path again costs more
+    /// than looking at it.
+    fn above(&self, rel: &str) -> Option<(PathBuf, bool)> {
+        if let Some(known) = self.above.read().ok().and_then(|above| above.get(rel).cloned()) {
+            return known;
+        }
+        let real = std::fs::canonicalize(self.project.join(rel)).ok();
+        let answer = real.map(|real| {
+            let inside = is_within(&real, &self.folder_real);
+            (real, inside)
+        });
+        if let Ok(mut above) = self.above.write() {
+            above.insert(rel.to_string(), answer.clone());
+        }
+        answer
+    }
+
+    fn real(&self, rel: &str) -> Option<(PathBuf, Metadata)> {
+        let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+        let (above, inside) = self.above(dir)?;
+        let at = above.join(name);
+        let found = std::fs::symlink_metadata(&at).ok()?;
+        if !found.is_symlink() {
+            return (!inside).then_some((at, found));
+        }
+        let real = std::fs::canonicalize(&at).ok()?;
+        let found = std::fs::symlink_metadata(&real).ok()?;
+        (!is_within(&real, &self.folder_real)).then_some((real, found))
     }
 
     /// The project's `rel`, when both it and `path` are files of one size to compare.
-    fn of_the_same_size(&self, path: &Path, rel: &str) -> Option<std::path::PathBuf> {
-        let theirs = self.real(rel)?;
-        let size =
-            |path: &Path| std::fs::symlink_metadata(path).ok().filter(std::fs::Metadata::is_file).map(|m| m.len());
-        let length = size(path).filter(|length| *length <= LARGEST)?;
-        (size(&theirs) == Some(length)).then_some(theirs)
+    fn of_the_same_size(&self, path: &Path, rel: &str) -> Option<PathBuf> {
+        let (theirs, found) = self.real(rel)?;
+        let mine = std::fs::symlink_metadata(path).ok().filter(Metadata::is_file)?;
+        (found.is_file() && mine.len() <= LARGEST && found.len() == mine.len()).then_some(theirs)
     }
 
     fn holds_the_same(&self, path: &Path, rel: &str) -> bool {
@@ -125,7 +148,7 @@ impl Theirs<'_> {
         };
         let theirs = match self.project.join(rel).symlink_metadata() {
             Err(err) if err.kind() == ErrorKind::NotFound => Some(Vec::new()),
-            _ => self.real(rel).and_then(|real| others(&real)),
+            _ => self.real(rel).and_then(|(real, _)| others(&real)),
         };
         theirs.is_some() && others(path) == theirs
     }
@@ -204,16 +227,17 @@ pub(crate) fn lost(root: &Path, listed: &[String], known: Known<'_>, wanted: Wan
     let (theirs, disposable) = match known {
         Known::Nothing => (None, None),
         Known::Repository { project, disposable } => {
-            let project_real = std::fs::canonicalize(project)?;
             let folder_real = std::fs::canonicalize(root)?;
-            (Some(Theirs { project, project_real, folder_real }), Some(disposable))
+            (Some(Theirs { project, folder_real, above: RwLock::default() }), Some(disposable))
         }
     };
     let mut marked: HashMap<String, bool> = HashMap::new();
     let mut is_marked = |rel: &str| *marked.entry(rel.to_string()).or_insert_with(|| remade::directory(root, rel));
     let mut files = Vec::new();
-    let mut waiting: Vec<String> = listed.iter().map(|entry| entry.trim_end_matches('/').to_string()).collect();
-    while let Some(rel) = waiting.pop() {
+    // A listed entry is asked what it is; one found by reading its directory has said.
+    let mut waiting: Vec<(String, Option<FileType>)> =
+        listed.iter().map(|entry| (entry.trim_end_matches('/').to_string(), None)).collect();
+    while let Some((rel, known_kind)) = waiting.pop() {
         let parts: Vec<&str> = rel.split('/').collect();
         if parts.iter().any(|part| matches!(*part, ".git" | ".jj"))
             || disposable.is_some_and(|names| names.covers(&rel))
@@ -223,7 +247,10 @@ pub(crate) fn lost(root: &Path, listed: &[String], known: Known<'_>, wanted: Wan
             continue;
         }
         let path = root.join(&rel);
-        let kind = std::fs::symlink_metadata(&path)?;
+        let kind = match known_kind {
+            Some(kind) => kind,
+            None => std::fs::symlink_metadata(&path)?.file_type(),
+        };
         if kind.is_dir() {
             if is_marked(&rel)
                 || path.join(".git").exists()
@@ -233,9 +260,10 @@ pub(crate) fn lost(root: &Path, listed: &[String], known: Known<'_>, wanted: Wan
                 continue;
             }
             for entry in std::fs::read_dir(&path)? {
-                let name = entry?.file_name();
+                let entry = entry?;
+                let name = entry.file_name();
                 let name = name.to_str().ok_or_else(|| Error::other("a file name is not utf-8"))?;
-                waiting.push(format!("{rel}/{name}"));
+                waiting.push((format!("{rel}/{name}"), Some(entry.file_type()?)));
             }
         } else if kind.is_file() {
             files.push(rel);
