@@ -7,7 +7,12 @@ const MAX_WORKERS: usize = 8;
 /// Applies `f` to every item in `items`, returning results in the same order.
 /// Runs sequentially when at most one worker would be used.
 pub(crate) fn par_map<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U> {
-    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(items.len()).min(MAX_WORKERS);
+    par_map_on(items, std::thread::available_parallelism().map_or(1, usize::from).min(MAX_WORKERS), f)
+}
+
+/// [`par_map`] on `threads` threads, for work that mostly waits.
+pub(crate) fn par_map_on<T: Sync, U: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> U + Sync) -> Vec<U> {
+    let workers = threads.min(items.len());
     if workers <= 1 {
         return items.iter().map(f).collect();
     }

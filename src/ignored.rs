@@ -10,11 +10,14 @@
 //! Anything that cannot be read, or has gone since it was listed, is work or an error.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::{Error, ErrorKind};
+use std::fs::File;
+use std::io::{Error, ErrorKind, Read};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::disposable::Disposable;
 use crate::generated::{WorkspaceMeta, WORKON_JSON};
+use crate::parallel::par_map_on;
 use crate::remade;
 
 /// How many of the lost files a caller asks for.
@@ -48,6 +51,26 @@ fn hash_of(path: &Path) -> Option<String> {
     read_whole(path).map(|bytes| crate::trust::sha256_hex(&bytes))
 }
 
+/// How much of each file [`same_bytes`] holds at a time.
+const CHUNK: usize = 64 * 1024;
+
+fn same_bytes(one: &Path, other: &Path) -> Result<bool, Error> {
+    let (mut one, mut other) = (File::open(one)?, File::open(other)?);
+    let (mut here, mut there) = (Vec::new(), Vec::new());
+    loop {
+        here.clear();
+        there.clear();
+        (&mut one).take(CHUNK as u64).read_to_end(&mut here)?;
+        (&mut other).take(CHUNK as u64).read_to_end(&mut there)?;
+        if here != there {
+            return Ok(false);
+        }
+        if here.is_empty() {
+            return Ok(true);
+        }
+    }
+}
+
 #[cfg(unix)]
 fn is_within(path: &Path, folder: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -78,12 +101,17 @@ impl Theirs<'_> {
         (!inside).then_some(real)
     }
 
-    fn holds_the_same(&self, path: &Path, rel: &str) -> bool {
-        let Some(theirs) = self.real(rel) else { return false };
+    /// The project's `rel`, when both it and `path` are files of one size to compare.
+    fn of_the_same_size(&self, path: &Path, rel: &str) -> Option<std::path::PathBuf> {
+        let theirs = self.real(rel)?;
         let size =
             |path: &Path| std::fs::symlink_metadata(path).ok().filter(std::fs::Metadata::is_file).map(|m| m.len());
-        size(path).is_some_and(|length| size(&theirs) == Some(length))
-            && matches!((read_whole(path), read_whole(&theirs)), (Some(a), Some(b)) if a == b)
+        let length = size(path).filter(|length| *length <= LARGEST)?;
+        (size(&theirs) == Some(length)).then_some(theirs)
+    }
+
+    fn holds_the_same(&self, path: &Path, rel: &str) -> bool {
+        self.of_the_same_size(path, rel).is_some_and(|theirs| same_bytes(path, &theirs).unwrap_or(false))
     }
 
     /// Whether an env file workon wrote holds, besides the lines workon sets, just what the
@@ -115,6 +143,59 @@ fn excused(root: &Path, rel: &str, meta: &WorkspaceMeta, theirs: Option<&Theirs<
         || meta.made.get(rel).is_some_and(|hash| hash_of(&path).as_ref() == Some(hash))
 }
 
+/// Whether [`excused`] could say yes, told without reading `rel`.
+fn may_be_excused(root: &Path, rel: &str, meta: &WorkspaceMeta, theirs: Option<&Theirs<'_>>) -> bool {
+    rel == WORKON_JSON
+        || theirs.is_some_and(|theirs| {
+            crate::generated::FILES.contains(&rel)
+                || meta.made.contains_key(rel)
+                || theirs.of_the_same_size(&root.join(rel), rel).is_some()
+        })
+}
+
+/// Comparing files waits on the disk far more than it computes, so it gets more threads
+/// than there are cores.
+const COMPARING: usize = 16;
+
+/// Those of `files` that `is_lost` names; with `first`, at most one, and no more is asked
+/// once it is found.
+fn lost_among(files: &[String], first: bool, is_lost: impl Fn(&str) -> bool + Sync) -> Vec<String> {
+    let enough = AtomicBool::new(false);
+    let lost = par_map_on(files, COMPARING, |rel| {
+        if enough.load(Ordering::Relaxed) {
+            return false;
+        }
+        let lost = is_lost(rel);
+        if lost && first {
+            enough.store(true, Ordering::Relaxed);
+        }
+        lost
+    });
+    let found = files.iter().zip(lost).filter(|(_, lost)| *lost).map(|(rel, _)| rel.clone());
+    found.take(if first { 1 } else { usize::MAX }).collect()
+}
+
+/// The files of `files` that removing `root` would lose. With [`Wanted::First`] sizes are
+/// asked first, over every file: one that nothing could excuse ends it unread.
+fn judged(
+    root: &Path,
+    files: &[String],
+    meta: &WorkspaceMeta,
+    theirs: Option<&Theirs<'_>>,
+    wanted: Wanted,
+) -> Vec<String> {
+    let first = wanted == Wanted::First;
+    if first {
+        let unread = lost_among(files, first, |rel| !may_be_excused(root, rel, meta, theirs));
+        if !unread.is_empty() {
+            return unread;
+        }
+    }
+    let mut found = lost_among(files, first, |rel| !excused(root, rel, meta, theirs));
+    found.sort();
+    found
+}
+
 /// The files under the entries `listed` (relative to `root`, a directory ending in `/` or
 /// not) that removing `root` would lose. Links are not followed, and removing one loses
 /// nothing behind it. A repository inside is judged on its own, by [`crate::nested`].
@@ -130,7 +211,7 @@ pub(crate) fn lost(root: &Path, listed: &[String], known: Known<'_>, wanted: Wan
     };
     let mut marked: HashMap<String, bool> = HashMap::new();
     let mut is_marked = |rel: &str| *marked.entry(rel.to_string()).or_insert_with(|| remade::directory(root, rel));
-    let mut found = Vec::new();
+    let mut files = Vec::new();
     let mut waiting: Vec<String> = listed.iter().map(|entry| entry.trim_end_matches('/').to_string()).collect();
     while let Some(rel) = waiting.pop() {
         let parts: Vec<&str> = rel.split('/').collect();
@@ -156,15 +237,11 @@ pub(crate) fn lost(root: &Path, listed: &[String], known: Known<'_>, wanted: Wan
                 let name = name.to_str().ok_or_else(|| Error::other("a file name is not utf-8"))?;
                 waiting.push(format!("{rel}/{name}"));
             }
-        } else if kind.is_file() && !excused(root, &rel, &meta, theirs.as_ref()) {
-            found.push(rel);
-            if wanted == Wanted::First {
-                break;
-            }
+        } else if kind.is_file() {
+            files.push(rel);
         }
     }
-    found.sort();
-    Ok(found)
+    Ok(judged(root, &files, &meta, theirs.as_ref(), wanted))
 }
 
 /// What each of `files` holds, to know later whether anyone changed it.
@@ -197,6 +274,32 @@ mod tests {
             let known = Known::Repository { project: self.project.path(), disposable: &none };
             lost(self.folder.path(), &[rel.to_string()], known, Wanted::All).unwrap()
         }
+    }
+
+    #[test]
+    fn files_of_one_size_are_read_to_the_end_of_both() {
+        let two = Two::new();
+        let long = "a".repeat(3 * CHUNK + 7);
+        let other = format!("{}b", &long[1..]);
+        for name in ["same", "last"] {
+            write(two.project.path(), &format!("many/{name}"), &long);
+        }
+        write(two.folder.path(), "many/same", &long);
+        write(two.folder.path(), "many/last", &other);
+        for number in 0..100 {
+            let name = format!("many/{number}");
+            write(two.project.path(), &name, &name);
+            write(two.folder.path(), &name, &name);
+        }
+        assert_eq!(two.lost("many"), ["many/last"]);
+        let none = Disposable::default();
+        let known = Known::Repository { project: two.project.path(), disposable: &none };
+        let first = || lost(two.folder.path(), &["many".to_string()], known, Wanted::First).unwrap();
+        assert_eq!(first(), ["many/last"]);
+        write(two.folder.path(), "many/last", &long);
+        assert!(first().is_empty());
+        write(two.folder.path(), "many/7", "longer than the copy");
+        assert_eq!(first(), ["many/7"]);
     }
 
     #[test]
