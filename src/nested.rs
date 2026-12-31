@@ -6,10 +6,17 @@ use std::path::{Path, PathBuf};
 
 /// Whether `dir` looks like a repository with no working folder.
 pub(crate) fn is_bare(dir: &Path) -> bool {
-    dir.file_name().is_some_and(|name| !name.eq_ignore_ascii_case(".git"))
-        && dir.join("HEAD").is_file()
-        && dir.join("objects").is_dir()
-        && dir.join("refs").is_dir()
+    // By the names as listed: a file system that ignores case also opens `head` as `HEAD`.
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    let mut parts = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let named = |wanted: &str| name == wanted;
+        parts += usize::from(
+            (named("HEAD") && entry.path().is_file()) || ((named("objects") || named("refs")) && entry.path().is_dir()),
+        );
+    }
+    dir.file_name().is_some_and(|name| !name.eq_ignore_ascii_case(".git")) && parts == 3
 }
 
 /// The first repository below `root` that removing `root` could lose something of, relative
@@ -20,7 +27,8 @@ pub(crate) fn find(root: &Path) -> Result<Option<PathBuf>, Error> {
     while let Some(folder) = folders.pop() {
         let entries = match std::fs::read_dir(&folder) {
             Ok(entries) => entries,
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            // A directory that went while the folder was read is not one that holds nothing.
+            Err(err) if err.kind() == ErrorKind::NotFound && folder == root => continue,
             Err(err) => return Err(err),
         };
         let mut repository = false;
@@ -40,7 +48,7 @@ pub(crate) fn find(root: &Path) -> Result<Option<PathBuf>, Error> {
             }
         }
         repository |= folder != root && bare_parts >= 3 && is_bare(&folder);
-        if repository && !crate::unmerged::loses_nothing(root, &folder) {
+        if repository && !crate::unmerged::loses_nothing(&folder) {
             return Ok(Some(folder.strip_prefix(root).unwrap_or(&folder).to_path_buf()));
         }
     }

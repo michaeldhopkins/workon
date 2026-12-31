@@ -15,6 +15,7 @@ pub mod deps;
 mod destroy;
 mod destroy_report;
 pub mod discover;
+mod disposable;
 mod divergence;
 mod evaluate;
 pub mod exec;

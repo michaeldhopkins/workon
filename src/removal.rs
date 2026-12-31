@@ -231,7 +231,7 @@ impl Removal {
 
     /// The first file or folder in the moved folder that changed after this removal was
     /// recorded. By change time where there is one: `mv` and `cp -p` keep the old
-    /// modification time. Build output is not work.
+    /// modification time. Nothing is excused here, whatever it is called or where it is.
     pub(crate) fn written_since(&self) -> Result<Option<PathBuf>> {
         let recorded = changed_at(&std::fs::metadata(&self.path)?)?;
         let moved = &self.record.moved;
@@ -253,14 +253,7 @@ impl Removal {
                     }
                     folders.push(path);
                 } else if newer {
-                    let rel = path.strip_prefix(moved).ok().and_then(Path::to_str);
-                    let work = rel.map_or(Ok(true), |rel| {
-                        crate::ignored::lost(moved, &[rel.to_string()], None, crate::ignored::Wanted::First)
-                            .map(|lost| !lost.is_empty())
-                    })?;
-                    if work {
-                        return Ok(Some(path));
-                    }
+                    return Ok(Some(path));
                 }
             }
         }
@@ -394,4 +387,33 @@ fn failure_lines(record: &Record, error: &str) -> String {
         sanitize_single_line(&record.moved.display().to_string()),
         reference_to(record)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_written_after_the_save_stays_whatever_it_is_called() {
+        for name in ["tmp/handoff.md", "build/plan.md", "target/x.pyc"] {
+            let parent = tempfile::tempdir().unwrap();
+            let folder = parent.path().join("ws");
+            std::fs::create_dir_all(&folder).unwrap();
+            let plan = Plan {
+                ws_id: "ws".into(),
+                name: None,
+                project: parent.path().join("proj"),
+                folder: folder.clone(),
+                forget: None,
+                resources: Vec::new(),
+            };
+            let removal = Removal::begin(plan).unwrap();
+            removal.move_aside().unwrap();
+            let written = removal.record.moved.join(name);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::fs::create_dir_all(written.parent().unwrap()).unwrap();
+            std::fs::write(&written, "after").unwrap();
+            assert_eq!(removal.written_since().unwrap(), Some(written), "{name}");
+        }
+    }
 }

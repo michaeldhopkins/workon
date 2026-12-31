@@ -44,15 +44,15 @@ fn an_ignored_note_is_work_in_a_jj_folder_and_a_git_worktree() {
 #[test]
 fn build_output_and_unchanged_copies_are_not_work() {
     let (world, proj, dir) = git_folder();
-    ignore(&proj, ".env\n*.cache\ntarget/\nnode_modules/\n*.log\nlogs/\n__pycache__/\nodd/\n");
+    ignore(&proj, ".env\nCargo.toml\npackage.json\ntarget/\nnode_modules/\nodd/\n");
     write(&proj, ".env", "A=1");
     write(&dir, ".env", "A=1");
     write(&dir, "target/debug/out", "o");
     write(&dir, "web/node_modules/p/index.js", "o");
-    write(&dir, "logs/run.log", "o");
-    write(&dir, "a/__pycache__/x.pyc", "o");
-    write(&dir, ".phpunit.cache/results", "o");
-    write(&dir, ".eslint.cache", "o");
+    write(&dir, "Cargo.toml", "m");
+    write(&proj, "Cargo.toml", "m");
+    write(&dir, "web/package.json", "m");
+    write(&proj, "web/package.json", "m");
     write(&dir, "odd/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n");
     write(&dir, "odd/blob", "o");
     assert_eq!(listed(&world, &proj, &dir), 0);
@@ -65,6 +65,7 @@ fn destroy_moves_ignored_work_out_and_names_it() {
     let (world, proj, dir) = git_folder();
     ignore(&proj, ".scratch/\ntarget/\n");
     write(&dir, ".scratch/plan.txt", "mine");
+    write(&dir, "target/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n");
     write(&dir, "target/out", "o");
     let (ok, stdout, stderr) = destroy(&world, &proj, &["--json", dir.to_str().unwrap()]);
     assert!(ok, "{stderr}");
@@ -75,7 +76,7 @@ fn destroy_moves_ignored_work_out_and_names_it() {
 }
 
 /// A clone at `dir/vendor/lib`, ignored by the folder, of a repository outside it.
-fn vendored(world: &World, proj: &Path, dir: &Path) -> PathBuf {
+pub(super) fn vendored(world: &World, proj: &Path, dir: &Path) -> PathBuf {
     let origin = world.path().join("lib-origin");
     std::fs::create_dir_all(&origin).unwrap();
     world.git(&origin, &["init", "-q", "-b", "main"]);
@@ -87,6 +88,8 @@ fn vendored(world: &World, proj: &Path, dir: &Path) -> PathBuf {
     std::fs::create_dir_all(dir.join("vendor")).unwrap();
     let clone = dir.join("vendor/lib");
     world.git(dir, &["clone", "-q", origin.to_str().unwrap(), clone.to_str().unwrap()]);
+    // Only a remote on another machine counts as somewhere else.
+    world.git(&clone, &["remote", "set-url", "origin", "https://example.invalid/lib.git"]);
     clone
 }
 
@@ -171,6 +174,7 @@ fn a_folder_whose_repository_is_gone_lists_its_files_and_goes_only_when_it_has_n
     assert!(dir.join("app.txt").exists());
 
     std::fs::remove_file(dir.join("app.txt")).unwrap();
+    write(&dir, "target/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n");
     write(&dir, "target/out", "o");
     let (ok, _, stderr) = destroy(&world, &cwd, &[&path]);
     assert!(ok, "{stderr}");
@@ -210,7 +214,9 @@ fn what_create_copied_is_not_work_until_someone_changes_it() {
     assert_eq!(std::fs::read_to_string(dir.join(".env")).expect("copied"), "A=1\n");
 
     write(&proj, ".env", "A=2\n");
-    assert_eq!(listed(&world, &proj, &dir), 0, "as create left it");
+    assert_eq!(listed(&world, &proj, &dir), 1, "the only copy of what was copied");
+    write(&proj, ".env", "A=1\n");
+    assert_eq!(listed(&world, &proj, &dir), 0, "as the project has it");
 
     write(&dir, ".env", "A=3\n");
     assert_eq!(listed(&world, &proj, &dir), 1, "changed in the folder");

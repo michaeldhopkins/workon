@@ -4,14 +4,15 @@
 
 ### Features
 
-- A gitignored file that exists only in the folder is work: `unmerged` is not 0, and `destroy` moves it to `~/.worktrees/.kept/`. Files a tool can be shown to make again (build output, caches, generated projects and bindings, compiled code, test databases), files still the same as the project's copy, and files unchanged since `create` copied them in or setup made them are not.
-- A repository inside a folder no longer keeps it when everything in that repository is on its remote. A bare repository inside is noticed.
+- A gitignored file is work: `unmerged` is not 0, and `destroy` moves it to `~/.worktrees/.kept/`. It is not when it is the same as the project's copy now, workon's setup made it and it is unchanged, its directory carries a `CACHEDIR.TAG` or is `target`, `node_modules` or `vendor/bundle` beside its manifest, or the project names it.
+- A project names what is disposable in a committed `.workon-disposable`, one exact path or name per line.
+- A repository inside a folder no longer keeps it when everything in that repository is on a network remote. A bare repository inside is noticed.
 - A folder jj has forgotten, or whose repository is gone, is removed when that loses nothing, and is otherwise kept with its files named.
 
 ### Fixes
 
 - `unmerged` is `changed` when jj records a commit in a folder while it is being judged.
-- Finishing a stopped removal keeps files moved in with an old modification time, runs the `before-destroy` hook, and keeps the record when the folder cannot be put back. A file written while the repository forgets a workspace is not deleted. An unreadable removal record is named, and one naming a folder outside `.deleting/` is not followed.
+- Finishing a stopped removal keeps files moved in with an old modification time, runs the `before-destroy` hook, and keeps the record when the folder cannot be put back. A file written after the work was saved keeps the folder, whatever it is called. An unreadable removal record is named, and one naming a folder outside `.deleting/` is not followed.
 
 ## [0.36.1] - 2026-12-30
 

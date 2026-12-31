@@ -12,7 +12,7 @@ use super::project::{self, Project};
 use super::reader::{self, git_text, Sandbox};
 use super::reflog;
 use super::unknown::Unknown;
-use crate::ignored::Wanted;
+use crate::ignored::{Known, Wanted};
 
 /// What git records of where a folder stands, read before judging and again after it.
 #[derive(PartialEq, Eq)]
@@ -299,8 +299,9 @@ impl Folder {
             return Ok(true);
         }
         // Ignored files no commit holds are uncommitted work too.
-        let lost = crate::ignored::lost(&self.dir, &found.ignored, Some(&project.dir), Wanted::First)
-            .map_err(|_| Unknown("unreadable"))?;
+        let known = Known::Repository { project: &project.dir, disposable: &project.disposable };
+        let lost =
+            crate::ignored::lost(&self.dir, &found.ignored, known, Wanted::First).map_err(|_| Unknown("unreadable"))?;
         Ok(!lost.is_empty())
     }
 

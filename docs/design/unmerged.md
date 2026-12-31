@@ -13,20 +13,34 @@ still off the trunk, and survives the removal there.
 
 ## Ignored files
 
-DRAFT. An ignored file is uncommitted work unless something on disk shows that a tool can
-make it again, or that it exists elsewhere. No file is excused for its name alone on one
-machine; each rule rests on what a tool leaves behind.
+DRAFT. An ignored file is uncommitted work, unless one of these is true of it:
 
-| Shown by | What is not work |
-|---|---|
-| a directory name a build or a run owns | `target`, `build`, `.build`, `dist`, `DerivedData`, `node_modules`, virtual environments, `tmp`, `log`, caches (also `*.cache` and hidden `*-cache` directories), Terraform's downloads, an installed dependency tree |
-| the tool's own mark in the directory | a `CACHEDIR.TAG`; a `.gitignore` whose one pattern is `*` and which says a program created it; an `info.plist` with Xcode's `WorkspacePath`; an XCFramework's `Info.plist` |
-| the manifest beside it | the project and `Derived` folder XcodeGen or Tuist writes; mdBook's `book`; Laravel's compiled views, cache, sessions; a test database `config/database.yml` names; hash-named inputs in a cargo-fuzz corpus; fastlane's report and README |
-| the file itself | `.pyc`, `*.cache`, `.DS_Store`; compiled machine code; an `.ipa` or zipped dSYM; a source file whose header says a program generated it, and a module map naming only such headers |
-| a copy | identical to the project's; or unchanged since `create` copied it in or setup made it (`made` in `.workon.json`, by hash); a file workon generated and nobody edited |
+1. It holds what the project's own copy holds now, and that copy is a real file outside the
+   folder.
+2. workon's setup made it, and it is unchanged since (`made` in `.workon.json`, by hash). A
+   file `create` copied in is never recorded.
+3. It is in a directory its tool shows it rebuilds: one with a `CACHEDIR.TAG` carrying the
+   standard signature, or `target` beside `Cargo.toml`, `node_modules` beside `package.json`,
+   `vendor/bundle` beside `Gemfile`.
+4. The project names it in `.workon-disposable`, as committed on the trunk.
 
-Scratch and notes folders are not build output, and a `*` somebody wrote into their own
-`.gitignore` excuses nothing. Links are not work. `destroy` moves ignored work to
+Nothing is left out for its name, its extension or what it starts with. Three files workon
+writes itself are judged by their hashes: `.workon.json` while nobody has edited it, and
+`.env.test.local` or `.env.testing` while nobody has edited it and, apart from the lines
+workon set, it holds what the project's copy holds now.
+
+`.workon-disposable` has one exact path or name per line, with no patterns. A line with a `/`
+is a path from the repository root and covers what is under it; a line without one is a name,
+and covers every file and directory called that. It is read from the trunk's commit, never
+from the folder or an uncommitted file. Where local and remote trunks have parted, a line
+counts only if each has it. A file with any line that is not a path or name, or over 64 KiB,
+or not UTF-8, names nothing, and workon says so.
+
+With the repository gone, and for a repository inside a folder, only the third rule applies.
+`.workon.json` is still left out while nobody has edited it.
+A file over 256 MiB is neither compared nor recorded. A file that cannot be read is work; a
+directory that cannot be read, or anything that goes while it is being read, leaves no
+number, and `destroy` keeps the folder. Links are not work. `destroy` moves ignored work to
 `~/.worktrees/.kept/`.
 
 ## What is counted
@@ -138,17 +152,20 @@ else one folder. `list` still lists every folder when jj cannot load one of the 
 ## Limits
 
 - Stashes are not counted.
-- A generated file that no rule above can show to be generated counts, so its folder is not 0.
-  A folder made before `made` was recorded has only the other rules.
+- Build output a tool neither marks nor documents as rebuilt from a manifest counts, so its
+  folder is not 0 until the tool marks it or the project names it.
+- A file written between the last look at a folder and its move to `.deleting` is not seen.
 - A repository below the folder gives `nested-repo` unless it has no `.jj`, stash, local change,
-  ignored work, hook, linked worktree, submodule or LFS store, every branch has a remote one and
-  every commit, reflog ones too, is on a remote. Remote-tracking refs of a network remote are
-  taken at their word. `destroy` keeps
-  such a folder unless given `--no-save`.
+  ignored work, hook, linked worktree, submodule or LFS store; its `.git` holds only what git
+  writes there, its `info/exclude` only comments and its configuration only git's own
+  settings (a branch description is not one); every remote is on a network; and every branch
+  and commit, reflog ones too, is on one. Remote-tracking refs are taken at their word.
+  Files put inside `objects`, `refs` or `logs` are not looked for. `destroy` keeps such a
+  folder unless given `--no-save`.
 - A jj folder's git index, and refs that belong to one git worktree, are not looked at.
 - A git worktree's earlier commits are only as old as its reflog.
 - Comparing files reads all of them, so a listing of many large folders takes as long as
-  reading them.
+  reading them. Two files are read whole into memory, at most 256 MiB each.
 
 ## Cost
 

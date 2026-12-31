@@ -13,6 +13,7 @@
 owed = []
 
 [pure]
+"src/disposable.rs" = ["a_line_covers_what_it_names_and_no_longer_name", "any_text_is_read_or_refused"]
 "src/unmerged/reflog.rs" = ["a_commit_is_dropped_only_after_an_amend_from_it", "any_text_is_read_or_refused"]
 "src/unmerged/judge.rs" = ["a_file_the_trunk_has_as_the_change_left_it_may_be_held", "any_diff_output_is_read_or_refused"]
 "src/unmerged/oplog.rs" = ["any_bytes_are_read_or_refused"]
@@ -158,7 +159,7 @@ owed = []
 "src/destroy_report.rs" = "the shape of what destroy prints as JSON"
 "src/ignored.rs" = "walks a folder's ignored files and compares their contents with other copies"
 "src/leftover.rs" = "removes and keeps folders that cannot be saved"
-"src/remade.rs" = "reads what tools left on disk to show a file can be made again; example tests cover each rule"
+"src/remade.rs" = "reads a directory's mark and the manifest beside it"
 "src/unmerged/inside.rs" = "asks git about a repository inside a folder"
 "src/unmerged/orphan.rs" = "asks jj and git what a folder holds"
 "src/for_cmd.rs" = "resolves a workspace, prints or updates its labels in .workon.json under a lock"
@@ -209,6 +210,7 @@ owed = []
 "src/vcs/trunk.rs" = "runs jj; its one pure function, unresolved_trunk, has the property the_unresolved_trunk_error_matches_what_the_repo_holds"
 "src/vcs/mod.rs" = "detects the repository's VCS and edits .git/info/exclude"
 "src/workspace.rs" = "creates, attaches and destroys worktrees: files, VCS, provisioners and zellij"
+"src/unmerged/committed.rs" = "asks git for a file on the trunk"
 "src/unmerged/folder.rs" = "reads one folder's links and files through git"
 "src/unmerged/judged.rs" = "asks git about one repository's commits"
 "src/unmerged/mod.rs" = "drives the reads over folders and repositories"

@@ -8,9 +8,10 @@ use anyhow::{Context, Result};
 use vcs_runner::RunError;
 
 use super::reader::{self, git_text, Sandbox};
+use crate::ignored::{Known, Wanted};
 
-pub(crate) fn loses_nothing(root: &Path, repository: &Path) -> bool {
-    check(root, repository).unwrap_or(false)
+pub(crate) fn loses_nothing(repository: &Path) -> bool {
+    check(repository).unwrap_or(false)
 }
 
 fn holds_files(dir: &Path, except: &str) -> Result<bool> {
@@ -36,15 +37,87 @@ fn says_none(dir: &Path, args: &[&str]) -> Result<bool> {
     }
 }
 
+/// What git writes in its own directory. Anything else in one was put there by somebody.
+const OWN_FILES: &[&str] =
+    &["HEAD", "config", "index", "packed-refs", "FETCH_HEAD", "ORIG_HEAD", "COMMIT_EDITMSG", "shallow"];
+/// The last five are asked about on their own.
+const OWN_FOLDERS: &[&str] = &["objects", "refs", "logs", "branches", "info", "hooks", "worktrees", "modules", "lfs"];
+
+fn comments_only(path: &Path) -> Result<bool> {
+    let text = std::fs::read_to_string(path)?;
+    Ok(text.lines().all(|line| line.trim().is_empty() || line.starts_with('#')))
+}
+
+/// Whether `git_dir` holds no note or setting of somebody's own.
+fn holds_only_gits_own(git_dir: &Path) -> Result<bool> {
+    for entry in std::fs::read_dir(git_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { return Ok(false) };
+        let kind = entry.file_type()?;
+        let known = if kind.is_dir() {
+            OWN_FOLDERS.contains(&name)
+        } else if name == "description" {
+            std::fs::read_to_string(entry.path())?.starts_with("Unnamed repository;")
+        } else {
+            kind.is_file() && OWN_FILES.contains(&name)
+        };
+        if !known {
+            return Ok(false);
+        }
+    }
+    let info = git_dir.join("info");
+    if !info.try_exists()? {
+        return Ok(true);
+    }
+    for entry in std::fs::read_dir(info)? {
+        let entry = entry?;
+        let known = match entry.file_name().to_str() {
+            Some("exclude") => comments_only(&entry.path())?,
+            Some("refs") => true,
+            _ => false,
+        };
+        if !known {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether git itself sets `key` in a clone. A branch's description, and any section of a
+/// person's own, is kept.
+fn is_gits_own_setting(key: &str) -> bool {
+    const SECTIONS: &[&str] = &[
+        "core.",
+        "remote.",
+        "user.",
+        "extensions.",
+        "init.",
+        "pull.",
+        "push.",
+        "fetch.",
+        "gc.",
+        "maintenance.",
+        "submodule.",
+        "lfs.",
+    ];
+    const OF_A_BRANCH: &[&str] = &[".remote", ".merge", ".rebase", ".pushremote", ".vscode-merge-base"];
+    SECTIONS.iter().any(|section| key.starts_with(section))
+        || (key.starts_with("branch.") && OF_A_BRANCH.iter().any(|end| key.ends_with(end)))
+}
+
 /// A remote on another machine, whose remote-tracking refs are taken at their word.
 fn is_network(url: &str) -> bool {
     match url.split_once("://") {
         Some((scheme, _)) => matches!(scheme, "https" | "http" | "ssh" | "git"),
-        None => url.split_once(':').is_some_and(|(host, _)| host.len() > 1 && !host.contains('/')),
+        // `helper::path` hands the address to a program, which may read a local folder.
+        None => url
+            .split_once(':')
+            .is_some_and(|(host, rest)| host.len() > 1 && !host.contains('/') && !rest.starts_with(':')),
     }
 }
 
-fn check(root: &Path, repository: &Path) -> Result<bool> {
+fn check(repository: &Path) -> Result<bool> {
     let dot = repository.join(".git");
     let bare = !dot.exists();
     let git_dir = if bare { repository.to_path_buf() } else { dot };
@@ -59,12 +132,18 @@ fn check(root: &Path, repository: &Path) -> Result<bool> {
     if holds_files(&git_dir.join("hooks"), ".sample")? {
         return Ok(false);
     }
+    if !holds_only_gits_own(&git_dir)? {
+        return Ok(false);
+    }
     let named = git_dir.to_str().context("the path is not utf-8")?;
     let base = ["--git-dir", named, "-c", "core.fsmonitor=false"];
     let with = |args: &[&'static str]| [&base[..], args].concat();
     let git = |args: &[&'static str]| git_text(repository, &with(args));
 
     if !says_none(repository, &with(&["config", "--local", "--get", "core.worktree"]))? {
+        return Ok(false);
+    }
+    if !git(&["config", "--local", "--name-only", "--list"])?.lines().all(is_gits_own_setting) {
         return Ok(false);
     }
     let remotes = git(&["config", "--local", "--get-regexp", r"^remote\..*\.url$"])?;
@@ -76,22 +155,20 @@ fn check(root: &Path, repository: &Path) -> Result<bool> {
             Some((parts.next()?, parts.next()?, parts.next()?))
         })
         .collect();
+    // Only another machine counts: a folder here may be the next one removed.
+    let mut elsewhere = Vec::new();
     for line in remotes.lines() {
         let (key, url) = line.split_once(' ').context("an unreadable remote")?;
-        if is_network(url) {
-            continue;
-        }
-        let there = std::fs::canonicalize(repository.join(url.strip_prefix("file://").unwrap_or(url)))?;
-        if there.starts_with(std::fs::canonicalize(root)?) {
+        if !is_network(url) {
             return Ok(false);
         }
         let name = key.trim_start_matches("remote.").trim_end_matches(".url");
-        let prefix = format!("refs/remotes/{name}/");
-        for (_, _, tip) in refs.iter().filter(|(found, _, _)| found.starts_with(&prefix)) {
-            if git_text(&there, &["for-each-ref", "--contains", tip])?.is_empty() {
-                return Ok(false);
-            }
-        }
+        elsewhere.push(format!("refs/remotes/{name}/"));
+    }
+    // A tracking ref left by a remote that is no longer named says nothing about where it was.
+    let stale = |found: &str| found.starts_with("refs/remotes/") && !elsewhere.iter().any(|of| found.starts_with(of));
+    if refs.iter().any(|(found, _, _)| stale(found)) {
+        return Ok(false);
     }
     let branch_is_remote = |branch: &str| {
         refs.iter().any(|(name, _, _)| {
@@ -133,5 +210,6 @@ fn check(root: &Path, repository: &Path) -> Result<bool> {
     if !found.changed.is_empty() {
         return Ok(false);
     }
-    Ok(crate::ignored::lost(repository, &found.ignored, None, crate::ignored::Wanted::First)?.is_empty())
+    let lost = crate::ignored::lost(repository, &found.ignored, Known::Nothing, Wanted::First)?;
+    Ok(lost.is_empty())
 }

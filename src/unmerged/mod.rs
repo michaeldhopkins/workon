@@ -4,6 +4,7 @@
 //! [`count`] is the one place the number is made, for `list` and `destroy` alike. A number
 //! means everything was read; anything that failed is a reason, never 0.
 
+mod committed;
 mod folder;
 mod history;
 mod inside;
@@ -25,7 +26,7 @@ use anyhow::Result;
 use self::folder::Folder;
 pub(crate) use self::inside::loses_nothing;
 use self::judged::Judged;
-pub(crate) use self::orphan::{contents, ignored_work, is_forgotten, made_at_create};
+pub(crate) use self::orphan::{before_setup, contents, ignored_work, is_forgotten, not_rebuilt};
 use self::project::Project;
 use self::unknown::reason;
 use crate::parallel::par_map;

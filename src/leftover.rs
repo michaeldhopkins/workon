@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 
 use crate::generated::read_meta;
-use crate::ignored::Wanted;
+use crate::ignored::{Known, Wanted};
 use crate::kept::Moved;
 use crate::predestroy::Gate;
 use crate::removal::{Plan, Removal};
@@ -99,7 +99,7 @@ pub(crate) fn remove_gone(dir: &Path, repository: &Path, no_save: bool) -> Resul
         let top = std::fs::read_dir(dir)?
             .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
             .collect::<std::io::Result<Vec<_>>>()?;
-        let files = crate::ignored::lost(dir, &top, None, Wanted::All)?;
+        let files = crate::ignored::lost(dir, &top, Known::Nothing, Wanted::All)?;
         crate::nested::must_hold_none(dir).map_err(anyhow::Error::msg)?;
         if !files.is_empty() {
             // DRAFT

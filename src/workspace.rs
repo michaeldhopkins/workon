@@ -200,9 +200,8 @@ fn provision_copied(
 
     let mise_vars = crate::mise_env::mise_env("mise", &ws_dir);
 
-    // Run every provisioner that detects its project type, collecting the
-    // resources they created (for teardown) and the env vars they want written
-    // to the generated test-env file.
+    // Run every provisioner that detects its project type, collecting what they created (for
+    // teardown) and the env vars they want written to the generated test-env file.
     let ctx =
         provision::ProvisionCtx { project_dir, project_name, ws_id: &ws_id, ws_dir: &ws_dir, mise_vars: &mise_vars };
     let mut resources = Vec::new();
@@ -210,6 +209,7 @@ fn provision_copied(
     let mut session_env: Vec<(String, String)> = Vec::new();
     let mut failed_steps = Vec::new();
     let mut generated_hashes = BTreeMap::new();
+    let before = crate::unmerged::before_setup(&ws_dir, provisioners);
     for p in provisioners {
         if p.detect(&ws_dir) {
             match p.setup(&ctx) {
@@ -248,7 +248,7 @@ fn provision_copied(
         for_labels: for_labels.to_vec(),
         ..Default::default()
     };
-    match write_meta_for(&ws_dir, &ws_id, meta) {
+    match write_meta_for(&ws_dir, &ws_id, meta, before.as_ref()) {
         Ok(()) => vcs.ignore_generated_file(project_dir, &ws_dir, WORKON_JSON),
         Err(e) => eprintln!("Warning: failed to write {WORKON_JSON}: {e}"),
     }
@@ -1135,6 +1135,39 @@ mod tests {
         // env, not a file), so it is not written to the dotenv file.
         assert_eq!(meta.session_env.get("MOCK_SESSION_VAR").map(String::as_str), Some(ws.ws_id.as_str()));
         assert!(!envfile.contains("MOCK_SESSION_VAR"), "session_env must not leak into the dotenv file: {envfile}");
+    }
+
+    #[test]
+    fn only_what_setup_made_is_recorded_never_what_was_copied() {
+        struct Writes;
+        impl Provisioner for Writes {
+            fn name(&self) -> &'static str {
+                "writes"
+            }
+            fn detect(&self, _ws_dir: &Path) -> bool {
+                true
+            }
+            fn setup(&self, ctx: &provision::ProvisionCtx<'_>) -> Result<provision::Setup> {
+                std::fs::write(ctx.ws_dir.join(".env.made"), "by setup")?;
+                std::fs::write(ctx.ws_dir.join(".env"), "rewritten by setup")?;
+                Ok(provision::Setup::default())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = cloned_repo(tmp.path());
+        std::fs::write(repo.join(".gitignore"), ".env*\n").unwrap();
+        git(&repo, &["add", ".gitignore"]);
+        git(&repo, &["commit", "-q", "-m", "ignore env"]);
+        git(&repo, &["push", "-q", "origin", "main"]);
+        std::fs::write(repo.join(".env"), "copied").unwrap();
+
+        let worktrees = tmp.path().join("worktrees");
+        let provs: Vec<Box<dyn Provisioner>> = vec![Box::new(Writes)];
+        let ws = provision_in(&worktrees, &repo, "proj", false, None, None, &crate::vcs::GitBackend, &provs).unwrap();
+
+        let made: Vec<String> = read_meta(&ws.ws_dir).made.into_keys().collect();
+        assert_eq!(made, [".env.made"]);
     }
 
     #[test]

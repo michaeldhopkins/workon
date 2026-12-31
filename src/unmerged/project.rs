@@ -11,6 +11,7 @@ use vcs_runner::RunError;
 use super::history::is_commit_id;
 use super::reader::{self, git_text, jj_text};
 use super::unknown::Unknown;
+use crate::disposable::Disposable;
 use crate::vcs::trunk;
 
 /// The name, root and working-copy commit of every jj workspace.
@@ -33,6 +34,8 @@ pub(super) struct Project {
     pub(super) workspaces: Vec<Workspace>,
     /// The heads jj shows; empty without jj.
     pub(super) visible: Vec<String>,
+    /// What the trunk's `.workon-disposable` names.
+    pub(super) disposable: Disposable,
     /// git's `core.excludesFile`, when set.
     pub(super) excludes: Option<String>,
     /// What each workspace has had checked out; `None` when jj's files could not be read.
@@ -92,7 +95,7 @@ fn refs(common: &Path, wanted: &[String]) -> Result<Vec<String>> {
 
 /// Every branch that counts as the trunk: the local `main` and `master`, the remote's, and
 /// the one `create` branches from. A commit on any of them is in the repository for good.
-fn trunks(project: &Path, common: &Path) -> Result<BTreeSet<String>> {
+pub(super) fn trunks(project: &Path, common: &Path) -> Result<BTreeSet<String>> {
     let mut wanted = vec!["refs/heads/main".to_string(), "refs/heads/master".to_string()];
     if let Some(remote) = remote_of(common)? {
         wanted.extend([remote_ref(&remote, "main"), remote_ref(&remote, "master")]);
@@ -107,9 +110,6 @@ fn trunks(project: &Path, common: &Path) -> Result<BTreeSet<String>> {
         {
             found.insert(id.to_string());
         }
-    }
-    if found.is_empty() {
-        return Err(Unknown("no-trunk").into());
     }
     Ok(found)
 }
@@ -159,9 +159,14 @@ impl Project {
     pub(super) fn load(dir: &Path, since: Option<SystemTime>) -> Result<Self> {
         let common = common_dir(dir)?;
         let jj = dir.join(".jj").is_dir();
+        let trunks = trunks(dir, &common)?;
+        if trunks.is_empty() {
+            return Err(Unknown("no-trunk").into());
+        }
         Ok(Self {
             dir: dir.to_path_buf(),
-            trunks: trunks(dir, &common)?,
+            disposable: super::committed::read(dir, &common, &trunks)?,
+            trunks,
             workspaces: if jj { workspaces(dir, None)? } else { Vec::new() },
             visible: if jj { visible_heads(dir)? } else { Vec::new() },
             excludes: excludes_file(&common)?,

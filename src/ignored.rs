@@ -1,10 +1,20 @@
-//! Which gitignored files removing a folder would lose: those no tool can be shown to write
-//! again, that are not a copy still identical to the project's, and that have changed since
-//! workon made the folder.
+//! Which gitignored files removing a folder would lose. [`lost`] is the one answer to that,
+//! and an ignored file is left out of it only if
+//!
+//! 1. it holds what the project's own copy holds now, and that copy is a real file outside
+//!    the folder;
+//! 2. workon's setup made it and it is unchanged since;
+//! 3. it is in a directory its tool shows it rebuilds ([`crate::remade`]); or
+//! 4. the project names it in a committed file ([`crate::disposable`]).
+//!
+//! Anything that cannot be read, or has gone since it was listed, is work or an error.
 
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Error, ErrorKind};
 use std::path::Path;
 
+use crate::disposable::Disposable;
+use crate::generated::{WorkspaceMeta, WORKON_JSON};
 use crate::remade;
 
 /// How many of the lost files a caller asks for.
@@ -15,67 +25,138 @@ pub(crate) enum Wanted {
     All,
 }
 
-fn same_contents(one: &Path, other: &Path) -> bool {
-    let size = |path: &Path| std::fs::symlink_metadata(path).ok().filter(std::fs::Metadata::is_file).map(|m| m.len());
-    let (Some(a), Some(b)) = (size(one), size(other)) else {
-        return false;
-    };
-    a == b && matches!((std::fs::read(one), std::fs::read(other)), (Ok(a), Ok(b)) if a == b)
+/// What there is to ask about a folder's files beyond the folder itself.
+#[derive(Clone, Copy)]
+pub(crate) enum Known<'a> {
+    /// Nothing: its repository is gone, or it is a repository inside a folder. Only rule 3.
+    Nothing,
+    Repository {
+        project: &'a Path,
+        disposable: &'a Disposable,
+    },
+}
+
+/// A larger file is not compared or recorded, so it is work.
+const LARGEST: u64 = 256 * 1024 * 1024;
+
+fn read_whole(path: &Path) -> Option<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    (meta.is_file() && meta.len() <= LARGEST).then(|| std::fs::read(path).ok()).flatten()
+}
+
+fn hash_of(path: &Path) -> Option<String> {
+    read_whole(path).map(|bytes| crate::trust::sha256_hex(&bytes))
+}
+
+#[cfg(unix)]
+fn is_within(path: &Path, folder: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let identity = |path: &Path| std::fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()));
+    let wanted = identity(folder);
+    path.starts_with(folder) || path.ancestors().any(|above| identity(above) == wanted)
+}
+
+#[cfg(not(unix))]
+fn is_within(path: &Path, folder: &Path) -> bool {
+    path.starts_with(folder)
+}
+
+/// Where the project's `rel` really is, when that is outside the folder being asked about. A
+/// project's link into the folder would be removed along with what it leads to.
+struct Theirs<'a> {
+    project: &'a Path,
+    project_real: std::path::PathBuf,
+    folder_real: std::path::PathBuf,
+}
+
+impl Theirs<'_> {
+    fn real(&self, rel: &str) -> Option<std::path::PathBuf> {
+        let real = std::fs::canonicalize(self.project.join(rel)).ok()?;
+        // Only a path that went through a link needs each folder above it looked at.
+        let straight = real == self.project_real.join(rel);
+        let inside = if straight { real.starts_with(&self.folder_real) } else { is_within(&real, &self.folder_real) };
+        (!inside).then_some(real)
+    }
+
+    fn holds_the_same(&self, path: &Path, rel: &str) -> bool {
+        let Some(theirs) = self.real(rel) else { return false };
+        let size =
+            |path: &Path| std::fs::symlink_metadata(path).ok().filter(std::fs::Metadata::is_file).map(|m| m.len());
+        size(path).is_some_and(|length| size(&theirs) == Some(length))
+            && matches!((read_whole(path), read_whole(&theirs)), (Some(a), Some(b)) if a == b)
+    }
+
+    /// Whether an env file workon wrote holds, besides the lines workon sets, just what the
+    /// project's copy holds now, or nothing when the project has none. workon merges into a
+    /// copied file, so its hash alone would also vouch for what was copied.
+    fn adds_only(&self, path: &Path, rel: &str, set: &BTreeMap<String, String>) -> bool {
+        let others = |path: &Path| {
+            let text = String::from_utf8(read_whole(path)?).ok()?;
+            let is_set = |line: &str| line.split_once('=').is_some_and(|(key, _)| set.contains_key(key.trim()));
+            Some(text.lines().filter(|line| !is_set(line)).map(String::from).collect::<Vec<_>>())
+        };
+        let theirs = match self.project.join(rel).symlink_metadata() {
+            Err(err) if err.kind() == ErrorKind::NotFound => Some(Vec::new()),
+            _ => self.real(rel).and_then(|real| others(&real)),
+        };
+        theirs.is_some() && others(path) == theirs
+    }
+}
+
+/// Rules 1 and 2, and workon's own record of the folder.
+fn excused(root: &Path, rel: &str, meta: &WorkspaceMeta, theirs: Option<&Theirs<'_>>) -> bool {
+    if rel == WORKON_JSON {
+        return crate::generated::is_unmodified(root, rel);
+    }
+    let Some(theirs) = theirs else { return false };
+    let path = root.join(rel);
+    (crate::generated::is_unmodified(root, rel) && theirs.adds_only(&path, rel, &meta.env))
+        || theirs.holds_the_same(&path, rel)
+        || meta.made.get(rel).is_some_and(|hash| hash_of(&path).as_ref() == Some(hash))
 }
 
 /// The files under the entries `listed` (relative to `root`, a directory ending in `/` or
-/// not) that exist only here. Links are not followed, and removing one loses nothing behind
-/// it. A repository inside is judged on its own, by [`crate::nested`].
-pub(crate) fn lost(
-    root: &Path,
-    listed: &[String],
-    project: Option<&Path>,
-    wanted: Wanted,
-) -> Result<Vec<String>, Error> {
-    let made = crate::generated::read_meta(root).made;
-    let mut judge = remade::Judge::new(root);
+/// not) that removing `root` would lose. Links are not followed, and removing one loses
+/// nothing behind it. A repository inside is judged on its own, by [`crate::nested`].
+pub(crate) fn lost(root: &Path, listed: &[String], known: Known<'_>, wanted: Wanted) -> Result<Vec<String>, Error> {
+    let meta = crate::generated::read_meta(root);
+    let (theirs, disposable) = match known {
+        Known::Nothing => (None, None),
+        Known::Repository { project, disposable } => {
+            let project_real = std::fs::canonicalize(project)?;
+            let folder_real = std::fs::canonicalize(root)?;
+            (Some(Theirs { project, project_real, folder_real }), Some(disposable))
+        }
+    };
+    let mut marked: HashMap<String, bool> = HashMap::new();
+    let mut is_marked = |rel: &str| *marked.entry(rel.to_string()).or_insert_with(|| remade::directory(root, rel));
     let mut found = Vec::new();
-    // Each with whether the directories above it are still to be judged.
-    let mut waiting: Vec<(String, bool)> =
-        listed.iter().map(|entry| (entry.trim_end_matches('/').to_string(), true)).collect();
-    while let Some((rel, unjudged)) = waiting.pop() {
+    let mut waiting: Vec<String> = listed.iter().map(|entry| entry.trim_end_matches('/').to_string()).collect();
+    while let Some(rel) = waiting.pop() {
         let parts: Vec<&str> = rel.split('/').collect();
-        if parts.iter().any(|part| matches!(*part, ".git" | ".jj")) {
+        if parts.iter().any(|part| matches!(*part, ".git" | ".jj"))
+            || disposable.is_some_and(|names| names.covers(&rel))
+            // git lists a single file inside such a directory when the pattern names the file.
+            || (1..parts.len()).any(|end| is_marked(&parts[..end].join("/")))
+        {
             continue;
         }
         let path = root.join(&rel);
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(err) => return Err(err),
-        };
-        // git lists a single file inside an output folder when the pattern names the file.
-        if unjudged && (1..parts.len()).any(|end| judge.directory(&parts[..end].join("/"))) {
-            continue;
-        }
-        if meta.is_dir() {
-            if judge.directory(&rel) || path.join(".git").exists() || path.join(".jj").exists() {
-                continue;
-            }
-            if crate::nested::is_bare(&path) {
+        let kind = std::fs::symlink_metadata(&path)?;
+        if kind.is_dir() {
+            if is_marked(&rel)
+                || path.join(".git").exists()
+                || path.join(".jj").exists()
+                || crate::nested::is_bare(&path)
+            {
                 continue;
             }
             for entry in std::fs::read_dir(&path)? {
                 let name = entry?.file_name();
                 let name = name.to_str().ok_or_else(|| Error::other("a file name is not utf-8"))?;
-                waiting.push((format!("{rel}/{name}"), false));
+                waiting.push(format!("{rel}/{name}"));
             }
-        } else if meta.is_file() {
-            // workon's own record of the workspace.
-            if rel == ".workon.json" || judge.file(&rel) {
-                continue;
-            }
-            if crate::generated::is_unmodified(root, &rel)
-                || project.is_some_and(|project| same_contents(&path, &project.join(&rel)))
-                || made.get(&rel).is_some_and(|hash| hash_of(&path).as_ref() == Some(hash))
-            {
-                continue;
-            }
+        } else if kind.is_file() && !excused(root, &rel, &meta, theirs.as_ref()) {
             found.push(rel);
             if wanted == Wanted::First {
                 break;
@@ -86,11 +167,79 @@ pub(crate) fn lost(
     Ok(found)
 }
 
-fn hash_of(path: &Path) -> Option<String> {
-    std::fs::read(path).ok().map(|bytes| crate::trust::sha256_hex(&bytes))
+/// What each of `files` holds, to know later whether anyone changed it.
+pub(crate) fn hashes<'a>(root: &Path, files: impl Iterator<Item = &'a String>) -> BTreeMap<String, String> {
+    files.filter_map(|rel| Some((rel.clone(), hash_of(&root.join(rel))?))).collect()
 }
 
-/// What each of `files` holds, to know later whether anyone changed it.
-pub(crate) fn hashes(root: &Path, files: &[String]) -> std::collections::BTreeMap<String, String> {
-    files.iter().filter_map(|rel| Some((rel.clone(), hash_of(&root.join(rel))?))).collect()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(root: &Path, rel: &str, contents: &str) {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+
+    struct Two {
+        folder: tempfile::TempDir,
+        project: tempfile::TempDir,
+    }
+
+    impl Two {
+        fn new() -> Self {
+            Self { folder: tempfile::tempdir().unwrap(), project: tempfile::tempdir().unwrap() }
+        }
+
+        fn lost(&self, rel: &str) -> Vec<String> {
+            let none = Disposable::default();
+            let known = Known::Repository { project: self.project.path(), disposable: &none };
+            lost(self.folder.path(), &[rel.to_string()], known, Wanted::All).unwrap()
+        }
+    }
+
+    #[test]
+    fn what_setup_made_is_not_work_until_changed_and_never_without_a_repository() {
+        let two = Two::new();
+        write(two.folder.path(), "made", "by setup");
+        let made = hashes(two.folder.path(), ["made".to_string()].iter());
+        let meta = WorkspaceMeta { made, ..Default::default() };
+        crate::generated::write_meta(two.folder.path(), &meta).unwrap();
+        assert!(two.lost("made").is_empty());
+        let gone = lost(two.folder.path(), &["made".to_string()], Known::Nothing, Wanted::All).unwrap();
+        assert_eq!(gone, ["made"]);
+        write(two.folder.path(), "made", "by hand");
+        assert_eq!(two.lost("made"), ["made"]);
+    }
+
+    #[test]
+    fn a_merged_env_file_is_not_work_only_while_the_projects_copy_holds_the_rest() {
+        let two = Two::new();
+        let name = crate::generated::ENV_TESTING;
+        write(two.project.path(), name, "SECRET=old\nDATABASE_URL=theirs\n");
+        let text = "SECRET=old\nDATABASE_URL=mine\n";
+        write(two.folder.path(), name, text);
+        let meta = WorkspaceMeta {
+            env: BTreeMap::from([("DATABASE_URL".to_string(), "mine".to_string())]),
+            generated_hashes: BTreeMap::from([(name.to_string(), crate::trust::sha256_hex(text.as_bytes()))]),
+            ..Default::default()
+        };
+        crate::generated::write_meta(two.folder.path(), &meta).unwrap();
+        assert!(two.lost(name).is_empty());
+        write(two.project.path(), name, "SECRET=rotated\n");
+        assert_eq!(two.lost(name), [name]);
+        std::fs::remove_file(two.project.path().join(name)).unwrap();
+        assert_eq!(two.lost(name), [name], "SECRET is only here");
+    }
+
+    #[test]
+    fn a_huge_file_is_work_and_a_vanished_one_is_an_error() {
+        let two = Two::new();
+        for root in [two.folder.path(), two.project.path()] {
+            std::fs::File::create(root.join("huge")).unwrap().set_len(LARGEST + 1).unwrap();
+        }
+        assert_eq!(two.lost("huge"), ["huge"]);
+        assert!(lost(two.folder.path(), &["gone".to_string()], Known::Nothing, Wanted::All).is_err());
+    }
 }

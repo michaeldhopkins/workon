@@ -6,7 +6,7 @@
 //! so a user edit or user-created file with the same name is treated as user
 //! work.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::Result;
@@ -33,7 +33,7 @@ pub(crate) const FILES: &[&str] = &[ENV_TEST_LOCAL, ENV_TESTING, WORKON_JSON];
 /// (an older or partial file) decode to `None`.
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WorkspaceMeta {
-    /// Ignored files as `create` left them, each with its hash: copied in or made by setup.
+    /// Ignored files setup made, each with its hash. Never one that was copied in.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub made: BTreeMap<String, String>,
     #[serde(default)]
@@ -93,6 +93,8 @@ impl WorkspaceMeta {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StrictMeta {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    made: BTreeMap<String, String>,
     #[serde(default)]
     base: Option<String>,
     #[serde(default)]
@@ -145,13 +147,23 @@ pub(crate) fn verified_generated_hashes(raw: &[u8]) -> Option<BTreeMap<String, S
 
 /// Stamp `ws_id` and canonical `ws_dir` onto `meta` and atomically write
 /// `.workon.json` into the worktree.
-pub(crate) fn write_meta_for(ws_dir: &Path, ws_id: &str, mut meta: WorkspaceMeta) -> Result<()> {
+///
+/// `before` is what [`crate::unmerged::not_rebuilt`] listed once the copy was done and before
+/// setup ran; with none, nothing is recorded as made.
+pub(crate) fn write_meta_for(
+    ws_dir: &Path,
+    ws_id: &str,
+    mut meta: WorkspaceMeta,
+    before: Option<&BTreeSet<String>>,
+) -> Result<()> {
     let canonical = std::fs::canonicalize(ws_dir).unwrap_or_else(|_| ws_dir.to_path_buf());
     meta.ws_id = Some(ws_id.to_string());
     meta.ws_dir = Some(crate::workspace::path_str(&canonical));
     // Best effort: without it these files count as work, and the folder is kept.
-    let made = crate::unmerged::made_at_create(ws_dir).unwrap_or_default();
-    meta.made = crate::ignored::hashes(ws_dir, &made);
+    let after = before.and_then(|before| Some((before, crate::unmerged::not_rebuilt(ws_dir).ok()?)));
+    if let Some((before, after)) = after {
+        meta.made = crate::ignored::hashes(ws_dir, after.difference(before));
+    }
     write_meta(ws_dir, &meta)
 }
 
@@ -270,6 +282,36 @@ mod tests {
 
     use super::*;
 
+    /// Every field set, so one a reader does not know fails here. No `..Default::default()`:
+    /// a new field has to be added to this list.
+    #[test]
+    fn every_reader_accepts_a_record_with_every_field_set() {
+        let one = BTreeMap::from([("k".to_string(), "v".to_string())]);
+        let meta = WorkspaceMeta {
+            made: one.clone(),
+            base: Some("deadbeef".into()),
+            config: Some("c".into()),
+            name: Some("n".into()),
+            ws_id: Some("ws-111111".into()),
+            ws_dir: Some("/w".into()),
+            resources: vec![Resource::PostgresDb { name: "db".into() }],
+            env: one.clone(),
+            session_env: one.clone(),
+            created_db: Some("old".into()),
+            generated_hashes: one.clone(),
+            for_labels: vec!["PR-1".into()],
+            meta_sha256: None,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        write_meta(tmp.path(), &meta).unwrap();
+        let read = read_meta(tmp.path());
+        assert_eq!(WorkspaceMeta { meta_sha256: None, ..read }, meta);
+        assert!(has_regular_meta(tmp.path()));
+        assert!(is_unmodified(tmp.path(), WORKON_JSON));
+        let raw = std::fs::read(tmp.path().join(WORKON_JSON)).unwrap();
+        assert_eq!(verified_generated_hashes(&raw), Some(one));
+        assert_eq!(update_meta(tmp.path(), |_| Ok(())).unwrap().for_labels, meta.for_labels);
+    }
     #[test]
     fn a_record_that_is_a_link_is_never_updated() {
         let tmp = tempfile::tempdir().unwrap();
