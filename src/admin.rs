@@ -86,6 +86,9 @@ pub(crate) fn unclaimed(admin: &Path) -> Result<Option<PathBuf>, Error> {
         let kind = entry.file_type()?;
         let name = entry.file_name();
         let claimed = match name.to_str() {
+            // The socket and cookies of git's file watcher, there while it runs.
+            Some("fsmonitor--daemon.ipc") if !kind.is_dir() => true,
+            Some("fsmonitor--daemon") if kind.is_dir() => true,
             Some(name) if kind.is_file() => FILES.contains(&name) || name.starts_with("sharedindex."),
             Some("logs") if kind.is_dir() => holds_only(&path, &["HEAD"])?,
             // A ref of this worktree's own may be all that keeps a commit.
@@ -134,6 +137,9 @@ mod tests {
     #[test]
     fn only_what_git_keeps_of_the_checkout_itself_is_claimed() {
         for path in ["HEAD", "index", "sharedindex.abc", "logs/HEAD", "info/exclude", "info/sparse-checkout"] {
+            assert!(with(path), "{path}");
+        }
+        for path in ["fsmonitor--daemon.ipc", "fsmonitor--daemon/cookies/1"] {
             assert!(with(path), "{path}");
         }
         for path in [

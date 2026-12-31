@@ -255,7 +255,7 @@ fn execute_destroy(reference: Option<&str>, no_save: bool, counted: Option<&mut 
             return DestroyOutcome::Kept { report: DestroyReport::kept(Some(ws_id), reason, Vec::new()), err };
         }
     };
-    let vcs = match crate::vcs::detect(&ws.project_dir) {
+    let vcs = match crate::vcs::detect_for_removal(&ws.project_dir, !no_save) {
         Ok(vcs) => vcs,
         Err(err) => {
             let reason = err.to_string();

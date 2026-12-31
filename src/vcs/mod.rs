@@ -173,6 +173,20 @@ pub fn detect(project_dir: &Path) -> Result<Box<dyn Vcs>> {
     Ok(Box::new(GitBackend))
 }
 
+/// [`detect`] for taking a workspace apart, which may refuse it: a project without jj is
+/// not given it. With `keep` the folder's work is saved first, which where jj is installed
+/// takes the folder's own `.jj`; without one, saving fails and nothing has changed.
+pub(crate) fn detect_for_removal(project_dir: &Path, keep: bool) -> Result<Box<dyn Vcs>> {
+    let has_jj = project_dir.join(".jj").is_dir();
+    if !has_jj && !project_dir.join(".git").is_dir() {
+        bail!("not a git or jj repository");
+    }
+    if has_jj || (keep && jj_available()) {
+        return Ok(Box::new(JjBackend));
+    }
+    Ok(Box::new(GitBackend))
+}
+
 pub(crate) fn path_str(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }

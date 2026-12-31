@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use super::{git_folder, listed, replaced};
 use crate::support::World;
+use crate::JjRepo;
 
 fn write(dir: &Path, name: &str, text: impl AsRef<[u8]>) {
     let path = dir.join(name);
@@ -195,5 +196,56 @@ fn each_thing_only_a_repository_inside_has_keeps_the_folder() {
         let (world, proj, dir, inner) = pushed_inside();
         change(&world, &inner);
         assert_eq!(listed(&world, &proj, &dir), Value::Null, "{what}");
+    }
+}
+
+#[test]
+fn a_worktree_without_jj_is_refused_before_anything_changes() {
+    let Some(jj) = crate::jj_bin() else { return };
+    let (world, proj, dir) = git_folder();
+    world.stubs.set("jj", &format!("exec '{}' \"$@\"", jj.display()));
+    let refused = world.workon(&proj).arg("destroy").arg(&dir).assert().failure();
+    let said = String::from_utf8_lossy(&refused.get_output().stderr).into_owned();
+    assert!(said.contains("missing .jj directory"), "{said}");
+    assert!(dir.join("app.txt").exists());
+    assert!(!proj.join(".jj").exists());
+    world.workon(&proj).args(["destroy", "--no-save"]).arg(&dir).assert().success();
+    assert!(!proj.join(".jj").exists());
+    crate::assert_removed_soon(&dir);
+}
+
+/// The git directory a folder's `.git` file names.
+fn admin_of(dir: &Path) -> PathBuf {
+    let text = std::fs::read_to_string(dir.join(".git")).unwrap();
+    PathBuf::from(text.trim_end().strip_prefix("gitdir: ").unwrap())
+}
+
+/// Until 0.33 a workspace made from inside another had its git directory inside the
+/// other's.
+#[test]
+fn a_workspace_made_inside_another_can_go_and_then_so_can_the_other() {
+    let Some(repo) = JjRepo::new() else { return };
+    let create =
+        |cwd: &Path, name: &str| PathBuf::from(crate::create_json(&repo.world, cwd, name)["path"].as_str().unwrap());
+    let outer = create(&repo.proj, "outer");
+    let inner = create(&outer, "inner");
+    let made = admin_of(&inner);
+    assert_eq!(made.parent(), admin_of(&outer).parent(), "registered with the project");
+
+    let nested = admin_of(&outer).join("worktrees").join(made.file_name().unwrap());
+    std::fs::create_dir_all(&nested).unwrap();
+    for name in ["gitdir", "HEAD"] {
+        std::fs::copy(made.join(name), nested.join(name)).unwrap();
+    }
+    std::fs::write(nested.join("commondir"), "../..\n").unwrap();
+    std::fs::remove_dir_all(&made).unwrap();
+    std::fs::write(inner.join(".git"), format!("gitdir: {}\n", nested.display())).unwrap();
+    write(&inner, "edit.txt", "work");
+
+    destroy_keeps(&repo.world, &repo.proj, &outer, &nested.join("gitdir"));
+    assert!(outer.join(".git").exists() && inner.join("edit.txt").exists());
+    for dir in [&inner, &outer] {
+        repo.world.workon(&repo.proj).arg("destroy").arg(dir).assert().success();
+        crate::assert_removed_soon(dir);
     }
 }

@@ -91,12 +91,15 @@ pub(crate) fn must_hold_none(root: &Path) -> Result<(), String> {
             Err(format!("it holds another repository at {}, which workon cannot save", at.display()))
         }
         // DRAFT
-        Ok(Some(Held::Admin(at))) => Err(format!("removing it would delete {}, which workon cannot save", at.display())),
+        Ok(Some(Held::Admin(at))) => {
+            Err(format!("removing it would delete {}, which workon cannot save", at.display()))
+        }
         Err(err) => Err(format!("cannot look for repositories in it: {err}")),
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
     use crate::ignored::{Known, Wanted};

@@ -171,4 +171,23 @@ mod tests {
         assert!(!worktrees.join("gone").exists());
         assert!(worktrees.join("kept").join("HEAD").is_file());
     }
+
+    #[test]
+    fn a_directory_that_holds_something_else_is_not_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let admin = tmp.path().join(".git/worktrees/gone");
+        std::fs::create_dir_all(tmp.path().join(".git/objects")).unwrap();
+        std::fs::create_dir_all(admin.join("refs/worktree")).unwrap();
+        std::fs::write(tmp.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(admin.join("gitdir"), format!("{}\n", tmp.path().join("nowhere/.git").display())).unwrap();
+        std::fs::write(admin.join("refs/worktree/keep"), "0".repeat(40)).unwrap();
+
+        remove_admin_dir(tmp.path(), "gone");
+        remove_if_checkout_gone(&admin).unwrap();
+        assert!(admin.join("refs/worktree/keep").is_file());
+
+        std::fs::remove_file(admin.join("refs/worktree/keep")).unwrap();
+        remove_if_checkout_gone(&admin).unwrap();
+        assert!(!admin.exists());
+    }
 }
