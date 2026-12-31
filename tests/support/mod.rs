@@ -239,7 +239,10 @@ impl World {
 
     /// The real git, run by the test (not by workon), with the world's HOME.
     pub fn git(&self, dir: &Path, args: &[&str]) -> String {
+        // git maintains a repository after a commit in the background, and that run prunes
+        // a worktree entry a test writes by hand afterwards.
         let out = Command::new("/usr/bin/git")
+            .args(["-c", "maintenance.auto=false"])
             .args(args)
             .current_dir(dir)
             .env("HOME", self.home())

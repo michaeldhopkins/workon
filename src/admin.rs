@@ -56,6 +56,42 @@ fn holds_only(dir: &Path, allowed: &[&str]) -> Result<bool, Error> {
     Ok(true)
 }
 
+/// A file of a worktree entry without its line end. One that cannot be read is an error.
+fn line_of(entry: &Path, name: &str) -> Result<String, Error> {
+    Ok(std::fs::read_to_string(entry.join(name))?.trim_end_matches(['\r', '\n']).to_string())
+}
+
+/// The folder a worktree entry says it is checked out in.
+fn checkout_of(entry: &Path) -> Result<Option<PathBuf>, Error> {
+    let link = entry.join(line_of(entry, "gitdir")?);
+    Ok(link.file_name().filter(|name| *name == ".git").and_then(|_| link.parent()).map(Path::to_path_buf))
+}
+
+/// Whether the worktree entry at `entry` can be read in full and says its checkout is gone.
+/// Anything missing or odd is not known to be gone, and `locked` is git's word for a checkout
+/// that may only be out of reach.
+fn checkout_is_gone(entry: &Path) -> Result<bool, Error> {
+    let head = line_of(entry, "HEAD")?;
+    let commit = matches!(head.len(), 40 | 64) && head.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let common = line_of(entry, "commondir")?;
+    Ok((commit || head.starts_with("ref: refs/"))
+        && !common.is_empty()
+        && entry.join(common).is_dir()
+        && !entry.join("locked").try_exists()?
+        // The whole folder: one without its `.git` is not known to be what went.
+        && match checkout_of(entry)? {
+            Some(checkout) => !checkout.try_exists()?,
+            None => false,
+        })
+}
+
+/// A checkout still there among the entries of `worktrees`, to name in a refusal.
+pub(crate) fn live_checkout(worktrees: &Path) -> Option<PathBuf> {
+    let mut checkouts =
+        std::fs::read_dir(worktrees).ok()?.flatten().filter_map(|entry| checkout_of(&entry.path()).ok()?);
+    checkouts.find(|checkout| checkout.join(".git").exists())
+}
+
 /// Whether every entry of `worktrees` belongs to a checkout that is gone and holds nothing
 /// of its own.
 fn only_gone_checkouts(worktrees: &Path) -> Result<bool, Error> {
@@ -65,8 +101,7 @@ fn only_gone_checkouts(worktrees: &Path) -> Result<bool, Error> {
             return Ok(false);
         }
         let admin = entry.path();
-        let checkout = std::fs::read_to_string(admin.join("gitdir"))?;
-        if admin.join(checkout.trim_end_matches(['\r', '\n'])).try_exists()? || unclaimed(&admin)?.is_some() {
+        if !checkout_is_gone(&admin)? || unclaimed(&admin)?.is_some() {
             return Ok(false);
         }
     }
@@ -156,16 +191,89 @@ mod tests {
         }
     }
 
+    /// The entry of a nested worktree whose checkout is gone, complete as git wrote it.
+    fn entry(tmp: &Path) -> (PathBuf, PathBuf) {
+        let admin = tmp.join("admin");
+        let child = admin.join("worktrees/child");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(child.join("gitdir"), format!("{}\n", tmp.join("checkout/.git").display())).unwrap();
+        std::fs::write(child.join("commondir"), "../..\n").unwrap();
+        std::fs::write(child.join("HEAD"), format!("{}\n", "a".repeat(40))).unwrap();
+        (admin, child)
+    }
+
+    fn set(child: &Path, name: &str, text: &[u8]) {
+        std::fs::write(child.join(name), text).unwrap();
+    }
+
+    #[test]
+    fn a_complete_entry_whose_checkout_is_gone_goes() {
+        for head in ["a".repeat(40), "b".repeat(64), "ref: refs/heads/topic".to_string()] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (admin, child) = entry(tmp.path());
+            set(&child, "HEAD", format!("{head}\n").as_bytes());
+            assert_eq!(unclaimed(&admin).unwrap(), None, "{head}");
+        }
+    }
+
+    /// Unknown keeps: an error or a name, never `None`.
+    #[test]
+    fn an_entry_that_cannot_be_read_in_full_keeps_the_folder() {
+        type Change = fn(&Path, &Path);
+        let changes: [(&str, Change); 17] = [
+            ("no gitdir", |_, c| std::fs::remove_file(c.join("gitdir")).unwrap()),
+            ("an empty gitdir", |_, c| set(c, "gitdir", b"")),
+            ("a garbled gitdir", |_, c| set(c, "gitdir", b"x\n")),
+            ("a gitdir that is not text", |_, c| set(c, "gitdir", &[0xff, 0xfe])),
+            ("a gitdir to a folder that is not a worktree", |t, _| {
+                std::fs::create_dir_all(t.join("checkout")).unwrap();
+            }),
+            ("a gitdir to itself", |_, c| set(c, "gitdir", b"gitdir\n")),
+            ("a gitdir to its own entry", |_, c| set(c, "gitdir", b".\n")),
+            ("no commondir", |_, c| std::fs::remove_file(c.join("commondir")).unwrap()),
+            ("an empty commondir", |_, c| set(c, "commondir", b"\n")),
+            ("a commondir to nowhere", |_, c| set(c, "commondir", b"../nowhere\n")),
+            ("no HEAD", |_, c| std::fs::remove_file(c.join("HEAD")).unwrap()),
+            ("an empty HEAD", |_, c| set(c, "HEAD", b"")),
+            ("a garbled HEAD", |_, c| set(c, "HEAD", b"x")),
+            ("a HEAD cut short", |_, c| set(c, "HEAD", b"abc123\n")),
+            ("a HEAD that is not text", |_, c| set(c, "HEAD", &[0xff, 0xfe])),
+            ("locked", |_, c| set(c, "locked", b"on a drive that is not here\n")),
+            ("a checkout that is there", |t, _| {
+                std::fs::create_dir_all(t.join("checkout/.git")).unwrap();
+            }),
+        ];
+        for (what, change) in changes {
+            let tmp = tempfile::tempdir().unwrap();
+            let (admin, child) = entry(tmp.path());
+            change(tmp.path(), &child);
+            assert!(!matches!(unclaimed(&admin), Ok(None)), "{what}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_file_in_an_entry_keeps_the_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        for name in ["gitdir", "commondir", "HEAD"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (admin, child) = entry(tmp.path());
+            std::fs::set_permissions(child.join(name), std::fs::Permissions::from_mode(0o000)).unwrap();
+            // Root reads it anyway.
+            if std::fs::read(child.join(name)).is_err() {
+                assert!(!matches!(unclaimed(&admin), Ok(None)), "{name}");
+            }
+        }
+    }
+
     #[test]
     fn another_worktrees_directory_goes_only_when_its_checkout_is_gone() {
         let tmp = tempfile::tempdir().unwrap();
-        let child = tmp.path().join("admin/worktrees/child");
-        std::fs::create_dir_all(&child).unwrap();
-        let checkout = tmp.path().join("checkout");
-        std::fs::write(child.join("gitdir"), format!("{}\n", checkout.display())).unwrap();
-        let admin = tmp.path().join("admin");
+        let (admin, _) = entry(tmp.path());
         assert_eq!(unclaimed(&admin).unwrap(), None);
-        std::fs::write(&checkout, "x").unwrap();
+        assert_eq!(live_checkout(&admin.join("worktrees")), None);
+        std::fs::create_dir_all(tmp.path().join("checkout/.git")).unwrap();
         assert_eq!(unclaimed(&admin).unwrap(), Some(admin.join("worktrees")));
+        assert_eq!(live_checkout(&admin.join("worktrees")), Some(tmp.path().join("checkout")));
     }
 }

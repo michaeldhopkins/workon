@@ -91,9 +91,14 @@ pub(crate) fn must_hold_none(root: &Path) -> Result<(), String> {
             Err(format!("it holds another repository at {}, which workon cannot save", at.display()))
         }
         // DRAFT
-        Ok(Some(Held::Admin(at))) => {
-            Err(format!("removing it would delete {}, which workon cannot save", at.display()))
-        }
+        Ok(Some(Held::Admin(at))) => Err(match crate::admin::live_checkout(&at) {
+            Some(inner) => format!(
+                "the workspace at {} keeps its git directory inside this one's. Remove that one first: workon destroy {}",
+                inner.display(),
+                crate::teardown_words::shell_word(&inner.display().to_string())
+            ),
+            None => format!("removing it would delete {}, which workon cannot save", at.display()),
+        }),
         Err(err) => Err(format!("cannot look for repositories in it: {err}")),
     }
 }

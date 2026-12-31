@@ -173,7 +173,7 @@ If a package manager installed `workon`'s shipped completion files into your she
 
 Structure is inferred live from jj/git and the `~/.worktrees/<project>-<ws_id>` layout — there's no registry to go stale. The only persisted state is a small `.workon.json` inside each worktree recording what can't be inferred (the workspace id and original path, the pinned base commit, the config, the nickname, the created DB); `rm -rf` on the worktree takes it with it.
 
-A workspace whose project directory has been deleted can't be removed with `destroy` (its structure is no longer inferable) — remove its `~/.worktrees/` directory by hand.
+A workspace whose project directory has been deleted goes with `workon destroy <path>` when every file in it is in a rebuilt directory, such as `target` or `node_modules`; otherwise `destroy` keeps it and names the files, and `--no-save` deletes them.
 
 ## Custom configs
 

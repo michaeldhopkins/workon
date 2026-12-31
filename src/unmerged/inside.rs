@@ -323,4 +323,59 @@ mod tests {
             assert!(!is_network(url), "{url}");
         }
     }
+
+    #[cfg(unix)]
+    fn git(dir: &Path, args: &[&str]) {
+        let settings = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "maintenance.auto=false"];
+        let mut command = std::process::Command::new("git");
+        command.args(settings).args(args).current_dir(dir).env("GIT_CONFIG_NOSYSTEM", "1");
+        assert!(command.output().unwrap().status.success(), "git {args:?}");
+    }
+
+    /// Git's own entry for a worktree holds `gitdir`, `commondir` and `HEAD`. Whatever is
+    /// left of one, or wrong with it, the repository that holds it is kept.
+    #[cfg(unix)]
+    #[test]
+    fn a_repository_with_any_worktree_entry_is_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let repository = tmp.path();
+        git(repository, &["init", "-q", "-b", "main"]);
+        std::fs::write(repository.join("a"), "a").unwrap();
+        git(repository, &["add", "a"]);
+        git(repository, &["commit", "-qm", "a"]);
+        git(repository, &["remote", "add", "origin", "https://example.invalid/r.git"]);
+        git(repository, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        assert!(loses_nothing(repository), "pushed, with no entry");
+
+        type Change = fn(&Path);
+        let changes: [(&str, Change); 12] = [
+            ("HEAD alone", |entry| std::fs::write(entry.join("HEAD"), "x").unwrap()),
+            ("nothing in it", |_| {}),
+            ("no gitdir", |entry| std::fs::write(entry.join("commondir"), "../..\n").unwrap()),
+            ("no commondir", |entry| std::fs::write(entry.join("gitdir"), "/nowhere/.git\n").unwrap()),
+            ("an empty HEAD", |entry| std::fs::write(entry.join("HEAD"), "").unwrap()),
+            ("a garbled HEAD", |entry| std::fs::write(entry.join("HEAD"), [0xff, 0xfe]).unwrap()),
+            ("a gitdir to a missing folder", |entry| std::fs::write(entry.join("gitdir"), "/nowhere/.git\n").unwrap()),
+            ("a gitdir to a folder that is no worktree", |entry| std::fs::write(entry.join("gitdir"), "/\n").unwrap()),
+            ("a gitdir to itself", |entry| std::fs::write(entry.join("gitdir"), "gitdir\n").unwrap()),
+            ("locked", |entry| std::fs::write(entry.join("locked"), "").unwrap()),
+            ("an unreadable file", |entry| {
+                std::fs::write(entry.join("HEAD"), "x").unwrap();
+                std::fs::set_permissions(entry.join("HEAD"), std::fs::Permissions::from_mode(0o000)).unwrap();
+            }),
+            ("an unreadable entry", |entry| {
+                std::fs::set_permissions(entry, std::fs::Permissions::from_mode(0o000)).unwrap();
+            }),
+        ];
+        let entry = repository.join(".git/worktrees/w");
+        for (what, change) in changes {
+            std::fs::create_dir_all(&entry).unwrap();
+            change(&entry);
+            assert!(!loses_nothing(repository), "{what}");
+            std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::remove_dir_all(&entry).unwrap();
+        }
+        assert!(loses_nothing(repository), "with the entries gone again");
+    }
 }

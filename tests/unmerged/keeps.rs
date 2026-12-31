@@ -243,9 +243,52 @@ fn a_workspace_made_inside_another_can_go_and_then_so_can_the_other() {
     write(&inner, "edit.txt", "work");
 
     destroy_keeps(&repo.world, &repo.proj, &outer, &nested.join("gitdir"));
+    let refused = repo.world.workon(&repo.proj).arg("destroy").arg(&outer).assert().failure();
+    let said = String::from_utf8_lossy(&refused.get_output().stderr).into_owned();
+    let first = format!("Remove that one first: workon destroy {}", inner.display());
+    assert!(said.contains(&first), "{said}");
     assert!(outer.join(".git").exists() && inner.join("edit.txt").exists());
     for dir in [&inner, &outer] {
         repo.world.workon(&repo.proj).arg("destroy").arg(dir).assert().success();
         crate::assert_removed_soon(dir);
     }
+}
+
+/// The time a removal compares against is taken before the folder is read.
+#[test]
+fn a_file_written_while_a_forgotten_folder_is_read_keeps_it() {
+    let Some(repo) = JjRepo::new() else { return };
+    let made = crate::create_json(&repo.world, &repo.proj, "late");
+    let dir = PathBuf::from(made["path"].as_str().unwrap());
+    let name = dir.file_name().unwrap().to_str().unwrap().strip_prefix("proj-").unwrap().to_string();
+    crate::jj_in(&repo.world, &repo.proj, &["workspace", "forget", &name]);
+    assert!(!crate::jj_in(&repo.world, &repo.proj, &["workspace", "list"]).contains(&name), "{name}");
+    // Written as git's answer about the folder's files is on its way back.
+    let late = format!("[ -d '{0}' ] && [ ! -e '{0}/late.txt' ] && echo late > '{0}/late.txt'", dir.display());
+    repo.world.stubs.set(
+        "git",
+        &format!("/usr/bin/git \"$@\"; code=$?\ncase \" $* \" in *' status '*) {late} ;; esac\nexit $code"),
+    );
+    let refused = repo.world.workon(&repo.proj).arg("destroy").arg(&dir).assert().failure();
+    let said = String::from_utf8_lossy(&refused.get_output().stderr).into_owned();
+    assert!(said.contains("late.txt was written after"), "{said}");
+}
+
+/// A removal of a folder whose repository is gone records when it was read.
+#[cfg(unix)]
+#[test]
+fn a_gone_repositorys_removal_records_when_the_folder_was_read() {
+    let (world, proj, dir) = git_folder();
+    std::fs::remove_file(dir.join("app.txt")).unwrap();
+    std::fs::rename(&proj, proj.with_extension("elsewhere")).unwrap();
+    world.stubs.set("rm", "echo 'rm: held' >&2; exit 1");
+    world.workon(&world.home()).arg("destroy").arg(&dir).assert().success();
+    let records = world.worktrees().join(".teardown");
+    let record = std::fs::read_dir(&records)
+        .unwrap()
+        .flatten()
+        .find(|entry| entry.path().extension().is_some_and(|extension| extension == "json"));
+    let text = std::fs::read_to_string(record.expect("the removal's record").path()).unwrap();
+    let record: Value = serde_json::from_str(&text).unwrap();
+    assert!(!record["read_from"].is_null(), "{text}");
 }
