@@ -5,6 +5,7 @@
 mod support;
 mod teardown;
 mod tui;
+mod unmerged;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -2001,16 +2002,24 @@ fn list_scales_with_projects_not_workspaces_and_keeps_divergence_accurate() {
     let non_version_jj = || {
         world.stubs.calls("jj").into_iter().filter(|c| c.args.first().map(String::as_str) != Some("--version")).count()
     };
-    let git_calls = world.stubs.calls("git").len();
-    let jj_calls = non_version_jj();
+    // `--json` also reads each folder for `unmerged`, so the listing itself is measured
+    // with the table, which does not.
+    let git = || world.stubs.calls("git").len();
+    let (git_before, jj_before) = (git(), non_version_jj());
+    world.workon(&world.path()).arg("list").assert().success();
+    let (git_calls, jj_calls) = (git() - git_before, non_version_jj() - jj_before);
     assert!(git_calls <= 2, "expected O(1) git calls (fast .git resolution), got {git_calls}");
     assert!(jj_calls <= 5, "expected O(projects) jj calls across 2 jj projects, got {jj_calls}");
+    let jj_before = non_version_jj();
+    world.workon(&world.path()).args(["list", "--json"]).assert().success();
+    let unmerged_jj = non_version_jj() - jj_before - jj_calls;
+    assert!(unmerged_jj <= 2 * 6, "unmerged asks jj per project, never per workspace, got {unmerged_jj}");
 
-    let scoped = world.workon(&proj_clean).args(["list", "--json"]).assert().success().get_output().stdout.clone();
-    let scoped_rows: Vec<serde_json::Value> = serde_json::from_slice(&scoped).expect("scoped list --json");
-    assert_eq!(scoped_rows.len(), 7, "6 clean workspaces + 1 stale dir: {scoped_rows:?}");
-    let jj_delta = non_version_jj() - jj_calls;
-    let git_delta = world.stubs.calls("git").len() - git_calls;
+    let (git_before, jj_before) = (git(), non_version_jj());
+    let scoped = world.workon(&proj_clean).arg("list").assert().success().get_output().stdout.clone();
+    let scoped = String::from_utf8_lossy(&scoped);
+    assert_eq!(scoped.lines().count(), 8, "a heading, 6 clean workspaces and 1 stale dir: {scoped}");
+    let (git_delta, jj_delta) = (git() - git_before, non_version_jj() - jj_before);
     assert!(git_delta <= 1, "expected <= 1 git call for scoped list, got {git_delta}");
     assert!(jj_delta <= 2, "expected <= 2 jj calls for 1 clean project in scope, got {jj_delta}");
 }

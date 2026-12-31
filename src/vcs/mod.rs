@@ -4,7 +4,7 @@ pub(crate) mod jj;
 mod jj_stack;
 pub(crate) mod parse;
 pub(crate) mod record;
-mod trunk;
+pub(crate) mod trunk;
 pub use self::trunk::PinnedBase;
 
 use std::path::Path;

@@ -46,6 +46,7 @@ mod spawn_retry;
 mod stale;
 mod teardown_words;
 pub mod trust;
+mod unmerged;
 pub mod vcs;
 pub mod workspace;
 mod ws_write;

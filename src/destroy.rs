@@ -122,12 +122,24 @@ pub(crate) struct DestroyReport {
     pub(crate) saved: Vec<String>,
     pub(crate) dropped: Vec<String>,
     pub(crate) kept: Vec<String>,
+    /// As `list` gives it, read before anything was saved or moved.
+    pub(crate) unmerged: Option<u64>,
 }
 
 impl DestroyReport {
     fn removed(ws_id: String, saved: Vec<String>, dropped: Vec<String>, kept: Vec<String>) -> Self {
         let bookmark = saved.first().cloned();
-        Self { ws_id: Some(ws_id), removed: true, already_gone: false, bookmark, reason: None, saved, dropped, kept }
+        Self {
+            ws_id: Some(ws_id),
+            removed: true,
+            already_gone: false,
+            bookmark,
+            reason: None,
+            saved,
+            dropped,
+            kept,
+            unmerged: None,
+        }
     }
 
     fn already_gone(ws_id: String) -> Self {
@@ -140,6 +152,7 @@ impl DestroyReport {
             saved: Vec::new(),
             dropped: Vec::new(),
             kept: Vec::new(),
+            unmerged: None,
         }
     }
 
@@ -154,6 +167,7 @@ impl DestroyReport {
             saved,
             dropped: Vec::new(),
             kept: Vec::new(),
+            unmerged: None,
         }
     }
 }
@@ -169,12 +183,23 @@ enum DestroyOutcome {
     Kept { report: DestroyReport, err: anyhow::Error },
 }
 
+impl DestroyOutcome {
+    fn report_mut(&mut self) -> &mut DestroyReport {
+        match self {
+            Self::Removed(report) | Self::AlreadyGone(report) | Self::Kept { report, .. } => report,
+        }
+    }
+}
+
 /// `workon destroy [REF]`: tear down a workspace. Saves rescued work by default;
 /// `--no-save` discards it. Destroying one that is already gone succeeds and
 /// says so. With `--json`, prints one JSON report object on every outcome while
 /// keeping exit codes unchanged.
 pub fn cmd_destroy(reference: Option<&str>, no_save: bool, json: bool) -> Result<()> {
-    match execute_destroy(reference, no_save) {
+    let mut unmerged = None;
+    let mut outcome = execute_destroy(reference, no_save, json.then_some(&mut unmerged));
+    outcome.report_mut().unmerged = unmerged;
+    match outcome {
         DestroyOutcome::Removed(report) => {
             if json {
                 crate::emit_out!("{}", serde_json::to_string(&report)?);
@@ -198,7 +223,8 @@ pub fn cmd_destroy(reference: Option<&str>, no_save: bool, json: bool) -> Result
     }
 }
 
-fn execute_destroy(reference: Option<&str>, no_save: bool) -> DestroyOutcome {
+/// `unmerged`, when asked for, is filled in while the folder is still as it was found.
+fn execute_destroy(reference: Option<&str>, no_save: bool, unmerged: Option<&mut Option<u64>>) -> DestroyOutcome {
     let fallback_id = reference.map(String::from);
     match removal::find(reference) {
         Ok(Some(pending)) => return finish_recorded(pending, no_save),
@@ -219,6 +245,9 @@ fn execute_destroy(reference: Option<&str>, no_save: bool) -> DestroyOutcome {
         DestroyTarget::AlreadyGone(id) => return DestroyOutcome::AlreadyGone(DestroyReport::already_gone(id)),
         DestroyTarget::Found(dir) => dir,
     };
+    if let Some(unmerged) = unmerged {
+        *unmerged = crate::unmerged::count(std::slice::from_ref(&ws_dir)).remove(&ws_dir).flatten();
+    }
     let ws = match workspace::load_workspace_at(ws_dir) {
         Ok(ws) => ws,
         Err(err) => {

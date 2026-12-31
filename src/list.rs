@@ -51,6 +51,7 @@ pub fn cmd_list(for_label: Option<&str>, json: bool) -> Result<()> {
     crate::registered::report_unmanaged(&census.unmanaged);
 
     if json {
+        let unmerged = crate::unmerged::count(&rows.iter().map(|r| r.ws_dir.clone()).collect::<Vec<_>>());
         let arr: Vec<serde_json::Value> = rows
             .iter()
             .map(|r| {
@@ -62,6 +63,7 @@ pub fn cmd_list(for_label: Option<&str>, json: bool) -> Result<()> {
                     "ws_dir": path_str(&r.ws_dir),
                     "status": r.status,
                     "for": r.for_labels,
+                    "unmerged": unmerged.get(&r.ws_dir).copied().flatten(),
                 })
             })
             .collect();

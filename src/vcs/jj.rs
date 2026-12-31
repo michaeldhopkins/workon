@@ -11,6 +11,21 @@ use super::{
 
 pub struct JjBackend;
 
+/// The trunk queries as `create` runs them: a query that fails is one that found nothing.
+struct Snapshotting<'a>(&'a Path);
+
+impl trunk::Queries for Snapshotting<'_> {
+    fn bookmark(&self, revset: &str) -> Result<Option<String>> {
+        Ok(jj_trunk_bookmark(self.0, revset))
+    }
+
+    fn git_commit(&self) -> Result<Option<String>> {
+        let (branch, remote) = detect_trunk_git(self.0);
+        let id = run_git_utf8(self.0, &["rev-parse", "--verify", &format!("{remote}/{branch}")]);
+        Ok(id.ok().map(|id| id.trim().to_string()).filter(|id| !id.is_empty()))
+    }
+}
+
 impl JjBackend {
     /// Resolve a revset to a single immutable commit id. Read-only
     /// (`--ignore-working-copy`), so it works even when the working copy is
@@ -127,12 +142,6 @@ fn detect_trunk_git(project_dir: &Path) -> (String, String) {
     (branch.into(), remote)
 }
 
-/// Revset matching a bookmark by exact name on the `origin` remote only, so a
-/// stale deploy-mirror remote can't shadow the canonical trunk.
-fn remote_scoped(name: &str) -> String {
-    format!(r#"remote_bookmarks(exact:"{name}", remote=exact:"origin")"#)
-}
-
 /// Resolve a single trunk revset to its first real bookmark, or `None` when the
 /// revset is empty / errors. Kept separate so `detect_trunk` reads as a plain
 /// priority list of candidates.
@@ -145,45 +154,7 @@ pub(super) fn jj_trunk_bookmark(project_dir: &Path, revset: &str) -> Option<Stri
 
 impl Vcs for JjBackend {
     fn detect_trunk(&self, project_dir: &Path) -> Result<String> {
-        // Candidates in priority order. Every jj step is origin-scoped so a
-        // deploy-mirror remote can never win: the old fallback ranked
-        // `remote_bookmarks("master") | remote_bookmarks("main")` across *all*
-        // remotes with `latest()`, i.e. by commit timestamp, so a deploy mirror
-        // (e.g. a heroku remote) whose `main` was pushed after origin's `master`
-        // froze every workspace on the wrong trunk. `trunk()` covers the common
-        // case; the explicit origin/main|master|trunk lookups rescue repos where
-        // jj's `trunk()` alias doesn't resolve but the bookmarks are known.
-        let origin_revsets =
-            ["trunk()".to_string(), remote_scoped("main"), remote_scoped("master"), remote_scoped("trunk")];
-        for revset in &origin_revsets {
-            if let Some(bookmark) = jj_trunk_bookmark(project_dir, revset) {
-                return Ok(bookmark);
-            }
-        }
-
-        // jj's bookmark view can lag git's: a repo first initialized against a
-        // deploy mirror never learned origin's bookmark, so none of the revsets
-        // above resolve. Consult git's remote-tracking refs directly
-        // (origin-preferring, via detect_trunk_git) and pin to the commit id,
-        // which resolves in jj even when the bookmark was never tracked.
-        let (branch, remote) = detect_trunk_git(project_dir);
-        if let Ok(cid) = run_git_utf8(project_dir, &["rev-parse", "--verify", &format!("{remote}/{branch}")]) {
-            let cid = cid.trim();
-            if !cid.is_empty() {
-                return Ok(cid.to_string());
-            }
-        }
-
-        // Last resort — any remote's master, then main. Only reached when
-        // neither jj nor git can point at an origin/deploy trunk; a
-        // single-non-origin-remote repo whose git refs weren't consulted above.
-        for revset in [r#"latest(remote_bookmarks(exact:"master"))"#, r#"latest(remote_bookmarks(exact:"main"))"#] {
-            if let Some(bookmark) = jj_trunk_bookmark(project_dir, revset) {
-                return Ok(bookmark);
-            }
-        }
-
-        Ok(trunk::local_trunk_bookmark(project_dir).unwrap_or_else(|| "main".into()))
+        trunk::find(&Snapshotting(project_dir))
     }
 
     fn resolve_base(&self, project_dir: &Path, rev: &str) -> Result<String> {

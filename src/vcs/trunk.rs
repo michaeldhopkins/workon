@@ -6,7 +6,6 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use vcs_runner::run_jj_utf8;
 
-use super::jj::jj_trunk_bookmark;
 use super::Vcs;
 
 /// The error for a trunk revision that does not resolve. A repo that has commits is not
@@ -39,12 +38,43 @@ pub(crate) fn repo_has_commits(project_dir: &Path) -> bool {
     .is_ok_and(|out| !out.trim().is_empty())
 }
 
-/// A repo with no remote can still name its trunk with a local `main` or `master` bookmark.
-pub(crate) fn local_trunk_bookmark(project_dir: &Path) -> Option<String> {
-    ["main", "master"]
-        .iter()
-        .find(|name| jj_trunk_bookmark(project_dir, &format!(r#"bookmarks(exact:"{name}")"#)).is_some())
-        .map(|name| (*name).to_string())
+/// What the trunk search asks a repository.
+pub(crate) trait Queries {
+    /// The first bookmark on the newest commit of `revset`, `None` when it matches none.
+    fn bookmark(&self, revset: &str) -> Result<Option<String>>;
+    /// The commit git's own remote-tracking trunk names.
+    fn git_commit(&self) -> Result<Option<String>>;
+}
+
+/// The trunk of a jj repository, as a revision. The one search order, so that what
+/// `create` branches from and what `unmerged` measures against cannot differ.
+///
+/// Every jj step before the last resort is origin-scoped, so a deploy-mirror remote can
+/// never win: ranking every remote's `master` and `main` by commit time once froze each
+/// workspace on a mirror pushed after origin. Git's remote-tracking refs are asked because
+/// jj's bookmark view can lag them.
+pub(crate) fn find(queries: &dyn Queries) -> Result<String> {
+    let on_origin = |name: &str| format!(r#"remote_bookmarks(exact:"{name}", remote=exact:"origin")"#);
+    for revset in ["trunk()".to_string(), on_origin("main"), on_origin("master"), on_origin("trunk")] {
+        if let Some(bookmark) = queries.bookmark(&revset)? {
+            return Ok(bookmark);
+        }
+    }
+    if let Some(commit) = queries.git_commit()? {
+        return Ok(commit);
+    }
+    for revset in [r#"latest(remote_bookmarks(exact:"master"))"#, r#"latest(remote_bookmarks(exact:"main"))"#] {
+        if let Some(bookmark) = queries.bookmark(revset)? {
+            return Ok(bookmark);
+        }
+    }
+    // A repo with no remote can still name its trunk with a local bookmark.
+    for name in ["main", "master"] {
+        if queries.bookmark(&format!(r#"bookmarks(exact:"{name}")"#))?.is_some() {
+            return Ok(name.to_string());
+        }
+    }
+    Ok("main".into())
 }
 
 /// Resolve `--base REV` to the one commit it names. A working-copy commit is refused: the
@@ -301,7 +331,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let repo = remoteless_repo(tmp.path());
         jj(&repo, &["bookmark", "create", "alpha", "main", "-r", "@-"]);
-        assert_eq!(local_trunk_bookmark(&repo), Some("main".to_string()));
+        assert_eq!(JjBackend.detect_trunk(&repo).unwrap(), "main");
     }
 
     #[test]
@@ -332,7 +362,7 @@ mod tests {
         }
         let tmp = tempfile::tempdir().unwrap();
         let repo = remoteless_repo(tmp.path());
-        assert_eq!(local_trunk_bookmark(&repo), None);
+        assert_eq!(JjBackend.detect_trunk(&repo).unwrap(), "main", "the name creation then fails to resolve");
         jj(&repo, &["bookmark", "create", "master", "-r", "@-"]);
         assert_eq!(JjBackend.detect_trunk(&repo).unwrap(), "master");
         jj(&repo, &["bookmark", "create", "main", "-r", "@--"]);
