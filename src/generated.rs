@@ -121,6 +121,26 @@ struct StrictMeta {
     meta_sha256: Option<String>,
 }
 
+/// The record as workon 0.24 to 0.31 wrote it, before there was a digest: every one of these
+/// fields, in this order, pretty-printed. `created_db` was never written by those releases.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UndigestedMeta {
+    base: Option<String>,
+    config: Option<String>,
+    name: Option<String>,
+    resources: Vec<Resource>,
+    env: BTreeMap<String, String>,
+    session_env: BTreeMap<String, String>,
+}
+
+/// Whether writing `raw`'s values back as those releases did gives `raw` again. They wrote
+/// their maps in no fixed order, so one with keys out of order is taken as edited.
+fn is_undigested_original(raw: &[u8]) -> bool {
+    let written = |meta: UndigestedMeta| serde_json::to_string_pretty(&meta).ok();
+    serde_json::from_slice(raw).ok().and_then(written).is_some_and(|written| written.as_bytes() == raw)
+}
+
 /// Serialize `meta` with its integrity digest `meta_sha256` computed over the
 /// canonical pretty-printed JSON of all other fields.
 pub(crate) fn seal_meta(meta: &WorkspaceMeta) -> Result<String> {
@@ -131,11 +151,13 @@ pub(crate) fn seal_meta(meta: &WorkspaceMeta) -> Result<String> {
     Ok(serde_json::to_string_pretty(&sealed)?)
 }
 
-/// Verify that `raw` is byte-for-byte what [`seal_meta`] wrote, returning the
-/// recorded `generated_hashes` map on match.
+/// Verify that `raw` is byte-for-byte what [`seal_meta`] wrote, or what an older release
+/// wrote with no digest, returning the recorded `generated_hashes` map (none for the older).
 pub(crate) fn verified_generated_hashes(raw: &[u8]) -> Option<BTreeMap<String, String>> {
     let mut strict: StrictMeta = serde_json::from_slice(raw).ok()?;
-    let expected = strict.meta_sha256.take()?;
+    let Some(expected) = strict.meta_sha256.take() else {
+        return is_undigested_original(raw).then(BTreeMap::new);
+    };
     let canonical = serde_json::to_string_pretty(&strict).ok()?;
     if sha256_hex(canonical.as_bytes()) != expected {
         return None;
@@ -503,6 +525,40 @@ mod tests {
         let expected: Vec<String> = (0..16).map(|i| format!("t-{i:02}")).collect();
         assert_eq!(got, expected);
         assert!(is_unmodified(tmp.path(), WORKON_JSON));
+    }
+
+    #[test]
+    fn a_record_from_before_the_digest_is_unedited_only_byte_for_byte() {
+        // As 0.24 to 0.31 wrote it.
+        let written = r#"{
+  "base": "598869a",
+  "config": null,
+  "name": "n",
+  "resources": [
+    {
+      "type": "postgres_db",
+      "name": "db"
+    }
+  ],
+  "env": {
+    "A": "1"
+  },
+  "session_env": {}
+}"#;
+        assert_eq!(verified_generated_hashes(written.as_bytes()), Some(BTreeMap::new()));
+        let edits = [
+            format!("{written}\n"),
+            written.replace("\"config\": null", "\"config\":null"),
+            written.replace("  \"config\": null,\n", ""),
+            written.replace("\"config\": null,", "\"config\": null,\n  \"note\": \"mine\","),
+            written.replace("\"name\": \"db\"", "\"name\": \"db\",\n      \"note\": \"mine\""),
+            written.replace("\"A\": \"1\"", "\"A\": \"0\",\n    \"A\": \"1\""),
+            written.replace("\"session_env\": {}", "\"session_env\": {},\n  \"created_db\": \"x\""),
+        ];
+        for edited in edits {
+            assert_ne!(edited, written);
+            assert_eq!(verified_generated_hashes(edited.as_bytes()), None, "{edited}");
+        }
     }
 
     proptest! {

@@ -37,7 +37,9 @@ counts only if each has it. A file with any line that is not a path or name, or 
 or not UTF-8, names nothing, and workon says so.
 
 With the repository gone, and for a repository inside a folder, only the third rule applies.
-`.workon.json` is still left out while nobody has edited it.
+`.workon.json` is still left out while nobody has edited it. DRAFT. A record from workon 0.24 to
+0.31 has no digest; it is unedited when writing its values back as those releases did gives the
+same bytes.
 A file over 256 MiB is neither compared nor recorded. A file that cannot be read is work; a
 directory that cannot be read, or anything that goes while it is being read, leaves no
 number, and `destroy` keeps the folder. Links are not work. `destroy` moves ignored work to
