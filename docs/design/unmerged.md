@@ -13,7 +13,7 @@ still off the trunk, and survives the removal there.
 
 ## Ignored files
 
-DRAFT. An ignored file is uncommitted work, unless one of these is true of it:
+An ignored file is uncommitted work, unless one of these is true of it:
 
 1. It holds what the project's own copy holds now, and that copy is a real file outside the
    folder.
@@ -37,7 +37,7 @@ counts only if each has it. A file with any line that is not a path or name, or 
 or not UTF-8, names nothing, and workon says so.
 
 With the repository gone, and for a repository inside a folder, only the third rule applies.
-`.workon.json` is still left out while nobody has edited it. DRAFT. A record from workon 0.24 to
+`.workon.json` is still left out while nobody has edited it. A record from workon 0.24 to
 0.31 has no digest; it is unedited when writing its values back as those releases did gives the
 same bytes.
 A file over 256 MiB is neither compared nor recorded. A file that cannot be read is work; a
@@ -148,11 +148,11 @@ else one folder. `list` still lists every folder when jj cannot load one of the 
 | `gone` | `destroy` found the workspace already gone |
 | `finishing` | the folder is being removed, or was in a removal that did not finish |
 | `not-read` | `destroy` stopped before reading the folder |
-| `not-counted` | DRAFT. `list` was asked not to count this folder |
+| `not-counted` | `list` was asked not to count this folder |
 
 `list` and `destroy` use one function, so they agree.
 
-DRAFT. `list --json --no-count` counts nothing, and `list --json --count <WS>`, repeatable,
+`list --json --no-count` counts nothing, and `list --json --count <WS>`, repeatable,
 counts only the workspaces named by id or directory. Every workspace is still listed; one
 not counted reads `null`, `not-counted`, never 0.
 
@@ -169,7 +169,7 @@ Each thing in them has one judge, and what none claims keeps the folder.
 - The git admin directory: git's own files for the checkout. A submodule's repository
   (`modules`), a ref or its log of the worktree's own, an unfinished rebase, another
   worktree's directory whose checkout is still there, and anything git does not write there
-  read `nested-repo`, and `destroy` keeps the folder. DRAFT.
+  read `nested-repo`, and `destroy` keeps the folder.
 
 The root's own `.jj` is jj's and is not looked at.
 
@@ -178,7 +178,7 @@ The root's own `.jj` is jj's and is not looked at.
 - Stashes are not counted.
 - Build output a tool neither marks nor documents as rebuilt from a manifest counts, so its
   folder is not 0 until the tool marks it or the project names it.
-- DRAFT. A file written, or a directory moved in, once `destroy` has started reading the
+- A file written, or a directory moved in, once `destroy` has started reading the
   folder keeps it. A directory that was changed and then moved in looks the same as one moved
   in unchanged, and both keep it.
 - A repository below the folder gives `nested-repo` unless it has no `.jj`, stash, local change,
@@ -186,7 +186,7 @@ The root's own `.jj` is jj's and is not looked at.
   writes there, its `info/exclude` only comments and its configuration only git's own
   settings (a branch description is not one); every remote is on a network; and every branch
   and commit, reflog ones too, is on one. Remote-tracking refs are taken at their word.
-  DRAFT. An address is this machine when it is a loopback address or a name the hosts file
+  An address is this machine when it is a loopback address or a name the hosts file
   gives one, or this machine's hostname with or without `.local`. An SSH alias, or any other
   name that only this machine's lookups turn back into it, is taken for another machine.
   Files put inside `objects`, `refs` or `logs` are not looked for. `destroy` keeps such a
@@ -194,7 +194,7 @@ The root's own `.jj` is jj's and is not looked at.
 - A jj folder's git index, and refs that belong to one git worktree, are not looked at.
 - A git worktree's earlier commits are only as old as its reflog.
 - Comparing files reads all of them, so a listing of many large folders takes as long as
-  reading them. DRAFT. A folder's files are compared on 8 threads, two chunks of 64 KiB at a
+  reading them. A folder's files are compared on 8 threads, two chunks of 64 KiB at a
   time each; hashing what setup made reads one file whole, at most 256 MiB.
 
 ## Cost

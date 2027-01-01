@@ -90,7 +90,6 @@ pub(crate) fn must_hold_none(root: &Path) -> Result<(), String> {
         Ok(Some(Held::Repository(at))) => {
             Err(format!("it holds another repository at {}, which workon cannot save", at.display()))
         }
-        // DRAFT
         Ok(Some(Held::Admin(at))) => Err(match crate::admin::live_checkout(&at) {
             Some(inner) => format!(
                 "the workspace at {} keeps its git directory inside this one's. Remove that one first: workon destroy {}",

@@ -1,58 +1,24 @@
 # Changelog
 
-## [0.37.0] - 2026-12-30
+## [0.37.0] - 2027-01-01
 
-### Features
+### New
 
-- A gitignored file is work: `unmerged` is not 0, and `destroy` moves it to `~/.worktrees/.kept/`. It is not when it is the same as the project's copy now, workon's setup made it and it is unchanged, its directory carries a `CACHEDIR.TAG` or is `target`, `node_modules` or `vendor/bundle` beside its manifest, or the project names it.
-- A project names what is disposable in a committed `.workon-disposable`, one exact path or name per line.
-- DRAFT. `list --json --no-count` lists every workspace without counting `unmerged`, and `--count <WS>` counts only those named; the rest read `null`, `not-counted`.
-- A repository inside a folder no longer keeps it when everything in that repository is on a remote on another machine. A loopback address, or one git rewrites to a folder, does not count. A bare repository inside is noticed.
-- A folder jj has forgotten, or whose repository is gone, is removed when that loses nothing, and is otherwise kept with its files named.
+- `workon destroy` keeps an ignored file that exists only in the workspace. It moves the file to `~/.worktrees/.kept/` before deleting the folder. Files that match the project's copy, and rebuilt folders such as `target` and `node_modules`, are deleted as before.
+- A project can list files that are safe to delete in `.workon-disposable`, one path or name per line.
+- A project can list files that must never be copied into a workspace in `.workon-nocopy`, one path per line.
+- `workon list --json` and `workon destroy --json` have a new field, `unmerged`. It says how much in a workspace isn't on the main branch. `0` means deleting the workspace loses nothing. `null` means workon couldn't tell, and `unmerged_unknown` says why.
+- `workon list --json --no-count` skips that check, and `--count <WS>` checks only the workspaces you name. A long list is much faster this way.
+- `require_for = true` in the config file makes `workon create` and `workon -w` refuse to start without `--for`. Add `for_prefix_number = "P"` to accept only labels such as `P12`.
 
-### Fixes
+### Fixed
 
-- A folder is kept when the directory git keeps for it holds something only it has, such as the repository of a deinitialized submodule, and when a directory inside it looks like a repository but has a linked `objects` or `refs`.
-- This machine's own hostname, and the other names of the loopback address, are not taken for a remote on another machine.
-- `destroy` keeps a folder when a file is written, or a directory moved in, after it has started reading it.
-- `destroy` no longer sets jj up in a project that has none. A git worktree made by hand in one is refused with nothing changed, or removed with `--no-save`.
-- A `.workon.json` written by workon 0.24 to 0.31 is known as workon's own while it is byte for byte what those releases wrote.
-- `unmerged` is `changed` when jj records a commit in a folder while it is being judged.
-- Finishing a stopped removal keeps files moved in with an old modification time, runs the `before-destroy` hook, and keeps the record when the folder cannot be put back. A file written after the work was saved keeps the folder, whatever it is called. An unreadable removal record is named, and one naming a folder outside `.deleting/` is not followed.
-- `list` shows every removal that did not finish, with its labels, and a `removal` field in its JSON. Before, the workspace was missing from the list, so a program that looked for it there never finished it. `destroy <ws_id>` also reaches one whose old path has been taken again.
-
-## [0.36.1] - 2026-12-30
-
-### Fixes
-
-- `unmerged` no longer reads 0 for a commit made with git in a jj folder and then left, or for one kept by a rebase that was aborted. A git worktree with no reflog is `history-unread`, and a folder whose `HEAD` or reflog changes while it is judged is `changed`.
-- A folder with another repository inside it, ignored or tracked, is `nested-repo`, and `destroy` keeps it unless given `--no-save`.
-- A repository jj cannot load no longer empties `list`: its folders are listed, with `unmerged` null, and the others as usual.
-
-## [0.36.0] - 2026-12-30
-
-### Features
-
-- `list --json` and `destroy --json` carry `unmerged`: the commits in a folder that the trunk does not hold, plus one for uncommitted work, or `null` with a word in `unmerged_unknown` when it could not be told. The trunk is the local `main` or `master`, the remote's, and the one `create` branches from. A commit whose change merges into the trunk without changing anything (rebased, duplicated or squashed there) is not counted. The listing snapshots no working copy and fetches nothing.
-
-## [0.35.0] - 2026-12-30
-
-### Features
-
-- `require_for = true` in `~/.config/workon/config.toml` makes `create` and `workon -w` refuse to start without `--for` (exit 2). workon has no regular-expression dependency, so `for_prefix_number = "P"` requires each label to be that prefix followed by digits only. `workon for --add` checks it too. A prefix that cannot be used is an error naming the config file, and a `[projects]` table cannot turn the setting off.
-
-## [0.34.1] - 2026-12-30
-
-### Fixes
-
-- A `workon destroy` that was stopped partway, by a crash or a delete that failed, is finished by running it again. The folder is moved to `~/.worktrees/.deleting/` before the repository forgets the workspace, and a file written there afterwards is not deleted without `--no-save`. Every command names an unfinished removal and the command that finishes it.
-- `workon destroy` finishes when its output is closed, as in `destroy … | head`.
-- Saving again in a git worktree moves the `workon/<ws_id>` branch forward instead of failing because it exists.
-- `workon run --command` waits for a new zellij session's shell before typing. zellij dropped text sent earlier and reported success.
-- `workon destroy NAME` finds a folder of that name under the workspaces folder, including one that starts with a dot. A name that is not there says it was not found.
-- The commands `workon` prints work from any directory: they give paths, and `jj` and `git` commands name the project.
-- A git worktree whose entry under `.git/worktrees` is gone can be removed with `--no-save`.
-- A repository can list paths in `.workon-nocopy`, one relative path per line and no globs. Those paths are never copied into a workspace, however deep, even when `.worktreeinclude` or a project `copy` entry would take them. workon prints `Left out <path> (named in .workon-nocopy)` for each one it leaves. A file it cannot read or parse, or a name with `[` that is not there, copies no gitignored files.
+- If `workon destroy` is interrupted, running it again finishes the job. Until then, `workon list` shows the workspace and other commands tell you how to finish.
+- `workon destroy` keeps a workspace if a file is written to it while it is being deleted.
+- `workon destroy` keeps a workspace that has another repository inside it, unless everything in that repository has been pushed to another machine.
+- `workon destroy` can remove a workspace whose project was deleted, if that loses nothing.
+- `workon destroy` with a name that doesn't exist now says it wasn't found and exits with 1.
+- One repository that can't be read no longer makes `workon list` come back empty.
 
 ## [0.34.0] - 2026-12-30
 

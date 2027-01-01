@@ -40,7 +40,6 @@ pub(super) fn read(project: &Path, common: &Path, trunks: &BTreeSet<String>) -> 
     let mut said: Option<Disposable> = None;
     for tip in git_text(common, &args)?.lines() {
         let Some(named) = named_at(common, tip)? else {
-            // DRAFT
             eprintln!(
                 "workon: {FILE_NAME} committed in {} cannot be used, so nothing it names is left out",
                 sanitize_single_line(&project.display().to_string())

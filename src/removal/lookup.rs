@@ -91,8 +91,6 @@ pub(crate) fn find(reference: Option<&str>) -> Result<Option<Pending>> {
     }
     Ok(hits.pop())
 }
-
-/// DRAFT wording.
 fn unreadable_line(record: &Path) -> String {
     format!(
         "cannot read the removal record {}, so nothing was removed; its files may be under {}",

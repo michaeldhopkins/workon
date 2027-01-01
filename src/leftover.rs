@@ -1,6 +1,5 @@
 //! What `destroy` does where saving cannot run: a folder jj has forgotten or whose
-//! repository is gone, and ignored files that no save holds. Sentences marked DRAFT await
-//! the owner's wording.
+//! repository is gone, and ignored files that no save holds.
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -50,7 +49,6 @@ pub(crate) fn forgotten_without_work(
         Some(Ok(number)) => number.to_string(),
         _ => "unknown".to_string(),
     };
-    // DRAFT
     bail!(
         "jj has forgotten this workspace and removing it would lose work (unmerged: {commits}; files: {files}), so \
          it was kept.\n{}",
@@ -69,7 +67,6 @@ pub(crate) fn keep_ignored(ws_id: &str, ws_dir: &Path) -> Result<Vec<String>> {
     let done = crate::discover::worktrees_dir()
         .and_then(|root| crate::kept::move_out(&root, ws_dir, ws_id, &files, &mut moved));
     if !moved.files.is_empty() {
-        // DRAFT
         crate::emit!("Kept ignored files in {}:", sanitize_single_line(&moved.folder.display().to_string()));
         for file in &moved.files {
             crate::emit!("    {}", sanitize_single_line(&file.name));
@@ -110,7 +107,6 @@ pub(crate) fn remove_gone(dir: &Path, repository: &Path, no_save: bool) -> Resul
         let files = crate::ignored::lost(dir, &top, Known::Nothing, Wanted::All)?;
         crate::nested::must_hold_none(dir).map_err(anyhow::Error::msg)?;
         if !files.is_empty() {
-            // DRAFT
             bail!(
                 "its repository is gone, so nothing shows these files are anywhere else: {}. The folder was \
                  kept.\n{}",
